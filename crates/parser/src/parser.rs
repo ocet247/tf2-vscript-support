@@ -1937,6 +1937,8 @@ impl Parser {
             self.error_at_token("Expected '=' before expression".to_owned());
             self.parse_expression(TokenSet::STATEMENT_WITH_SEMICOLON);
             self.finish(m, SyntaxKind::Initialiser);
+        } else {
+            self.error_at_token("Expected '='".to_owned());
         }
 
         self.finish(m, SyntaxKind::ConstStatement);
