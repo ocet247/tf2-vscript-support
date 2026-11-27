@@ -5,9 +5,9 @@ use lsp_types::{
     MarkupKind, TextEdit,
 };
 use resolver::{
-    DisplayType, ExpressionKind, FindSymbol, FunctionBack, FunctionId, ImportMembers, ParamsState,
-    Primitive, ScopeId, Source, SourceCtx, StringKind, Symbol, SymbolFlags, SymbolKind, Type,
-    TypeFlags, VScriptDatabase, can_use_identifier, parse,
+    DisplayType, ExpressionKind, FindSymbol, FunctionBack, FunctionId, HasTypeFlags, ImportMembers,
+    ParamsState, Primitive, ScopeId, Source, SourceCtx, StringKind, Symbol, SymbolFlags,
+    SymbolKind, Type, TypeFlags, VScriptDatabase, can_use_identifier, parse,
 };
 use sq_3_parser::{
     AstNode, SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -1019,7 +1019,7 @@ fn completions_from_qualified_name(
                 return None;
             }
 
-            if !symbol.typ.type_flags().intersects(TypeFlags::HAS_MEMBERS) {
+            if !symbol.typ.intersects_flags(TypeFlags::HAS_MEMBERS) {
                 return None;
             }
 

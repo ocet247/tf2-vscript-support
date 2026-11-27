@@ -108,6 +108,7 @@ pub enum Type {
     Primitive(Primitive),
     Enum(EnumId),
     Union(Union),
+    Never,
 }
 
 impl Default for Type {
@@ -160,7 +161,7 @@ impl TryFrom<&Type> for Primitive {
                     .ok_or(())
             }
             Type::Primitive(prim) => Ok(*prim),
-            Type::Enum(_) => Err(()),
+            Type::Enum(_) | Type::Never => Err(()),
         }
     }
 }
@@ -171,22 +172,86 @@ pub enum ToPrimitiveError {
     NotSpecific,
 }
 
-impl Type {
+pub trait HasTypeFlags {
     #[must_use]
-    pub const fn type_flags(&self) -> TypeFlags {
+    fn type_flags(&self) -> TypeFlags;
+
+    #[must_use]
+    fn intersects_flags(&self, flags: TypeFlags) -> bool;
+
+    #[must_use]
+    fn is_strict(&self) -> bool {
+        !self.intersects_flags(TypeFlags::ANY)
+    }
+}
+
+impl HasTypeFlags for Primitive {
+    fn type_flags(&self) -> TypeFlags {
         match self {
-            Self::Enum(_) => TypeFlags::empty(),
-            Self::Primitive(prim) => prim.type_flags(),
-            Self::Union(union) => union.flags,
+            Self::Any => TypeFlags::ANY,
+            Self::Integer(_) => TypeFlags::INTEGER,
+            Self::Float(_) => TypeFlags::FLOAT,
+            Self::String { .. } => TypeFlags::STRING,
+            Self::Bool(_) => TypeFlags::BOOL,
+            Self::Null => TypeFlags::NULL,
+            Self::Instance(_) => TypeFlags::INSTANCE,
+            Self::Array(_) => TypeFlags::ARRAY,
+            Self::Table(_) => TypeFlags::TABLE,
+            Self::Class(_) => TypeFlags::CLASS,
+            Self::Function(_) => TypeFlags::FUNCTION,
+            Self::Generator(_) => TypeFlags::GENERATOR,
+            Self::Thread(_) => TypeFlags::THREAD,
+            Self::Weakref => TypeFlags::WEAKREF,
+            Self::This => TypeFlags::THIS,
         }
     }
 
+    fn intersects_flags(&self, flags: TypeFlags) -> bool {
+        self.type_flags().intersects(flags)
+    }
+}
+
+impl HasTypeFlags for Union {
+    fn type_flags(&self) -> TypeFlags {
+        self.primitives
+            .iter()
+            .fold(TypeFlags::empty(), |flags, primitive| {
+                flags | primitive.type_flags()
+            })
+    }
+
+    fn intersects_flags(&self, flags: TypeFlags) -> bool {
+        self.primitives
+            .iter()
+            .any(|primitive| flags.intersects(primitive.type_flags()))
+    }
+}
+
+impl HasTypeFlags for Type {
+    fn type_flags(&self) -> TypeFlags {
+        match self {
+            Self::Never | Self::Enum(_) => TypeFlags::empty(),
+            Self::Primitive(prim) => prim.type_flags(),
+            Self::Union(union) => union.type_flags(),
+        }
+    }
+
+    fn intersects_flags(&self, flags: TypeFlags) -> bool {
+        match self {
+            Self::Never | Self::Enum(_) => false,
+            Self::Primitive(prim) => prim.intersects_flags(flags),
+            Self::Union(union) => union.intersects_flags(flags),
+        }
+    }
+}
+
+impl Type {
     pub fn find<T, U>(&self, func: T) -> Option<U>
     where
         T: Fn(Primitive) -> Option<U>,
     {
         match self {
-            Self::Enum(_) => None,
+            Self::Never | Self::Enum(_) => None,
             Self::Union(union) => union.primitives.iter().find_map(|p| func(*p)),
             Self::Primitive(prim) => func(*prim),
         }
@@ -198,7 +263,7 @@ impl Type {
         V: Fn(Primitive) -> bool,
     {
         match self {
-            Self::Enum(_) => None,
+            Self::Never | Self::Enum(_) => None,
             Self::Union(union) => union
                 .primitives
                 .iter()
@@ -230,12 +295,11 @@ impl Type {
                     .copied()
                     .filter(|p| *p != Primitive::This)
                     .collect();
-                let flags = union.flags.difference(TypeFlags::THIS);
                 Some(Self::Union(Union {
-                    flags,
                     primitives: new.into(),
                 }))
             }
+            Self::Never => None,
         }
     }
 
@@ -250,12 +314,12 @@ impl Type {
     }
 
     #[must_use]
-    pub const fn is_useful(&self) -> bool {
+    pub fn is_useful(&self) -> bool {
         !TypeFlags::ANY_OR_NULL.contains(self.type_flags())
     }
 
     #[must_use]
-    pub const fn null_to_any(&self) -> &Self {
+    pub fn null_to_any(&self) -> &Self {
         if self.is_useful() { self } else { &Self::ANY }
     }
 
@@ -361,32 +425,8 @@ pub enum Primitive {
     // Signature(Option<SignatureId>),
 }
 
-impl Primitive {
-    #[must_use]
-    pub const fn type_flags(&self) -> TypeFlags {
-        match self {
-            Self::Any => TypeFlags::ANY,
-            Self::Integer(_) => TypeFlags::INTEGER,
-            Self::Float(_) => TypeFlags::FLOAT,
-            Self::String { .. } => TypeFlags::STRING,
-            Self::Bool(_) => TypeFlags::BOOL,
-            Self::Null => TypeFlags::NULL,
-            Self::Instance(_) => TypeFlags::INSTANCE,
-            Self::Array(_) => TypeFlags::ARRAY,
-            Self::Table(_) => TypeFlags::TABLE,
-            Self::Class(_) => TypeFlags::CLASS,
-            Self::Function(_) => TypeFlags::FUNCTION,
-            Self::Generator(_) => TypeFlags::GENERATOR,
-            Self::Thread(_) => TypeFlags::THREAD,
-            Self::Weakref => TypeFlags::WEAKREF,
-            Self::This => TypeFlags::THIS,
-        }
-    }
-}
-
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct Union {
-    pub flags: TypeFlags,
     pub primitives: Arc<[Primitive]>,
 }
 
@@ -505,7 +545,9 @@ pub fn merge_primitives(left: Primitive, right: Primitive) -> Option<Primitive> 
 
 pub fn merge_types(left: &Type, right: &Type) -> Type {
     match (left, right) {
-        (Type::Enum(_), other) | (other, Type::Enum(_)) => other.clone(),
+        (Type::Enum(_) | Type::Never, other) | (other, Type::Enum(_) | Type::Never) => {
+            other.clone()
+        }
         (Type::Union(left), Type::Union(right)) => {
             let mut primitives = Vec::new();
             let mut right_used = vec![false; right.primitives.len()];
@@ -540,7 +582,6 @@ pub fn merge_types(left: &Type, right: &Type) -> Type {
 
             Type::Union(Union {
                 primitives: primitives.into(),
-                flags: left.flags | right.flags,
             })
         }
 
@@ -548,7 +589,6 @@ pub fn merge_types(left: &Type, right: &Type) -> Type {
         | (Type::Union(union), Type::Primitive(other)) => {
             let mut primitives = Vec::new();
             let mut iter = union.primitives.iter();
-            let flags = union.flags | other.type_flags();
 
             while let Some(typ) = iter.next() {
                 let Some(merged_type) = merge_primitives(*typ, *other) else {
@@ -561,14 +601,12 @@ pub fn merge_types(left: &Type, right: &Type) -> Type {
                 // with the remaining types from the iterator
                 primitives.extend(iter);
                 return Type::Union(Union {
-                    flags,
                     primitives: primitives.into(),
                 });
             }
             // No merge was successful -> just add a new type to the end of the list
             primitives.push(*other);
             Type::Union(Union {
-                flags,
                 primitives: primitives.into(),
             })
         }
@@ -578,9 +616,7 @@ pub fn merge_types(left: &Type, right: &Type) -> Type {
             }
 
             let primitives = Arc::new([*left, *right]);
-            let flags = left.type_flags() | right.type_flags();
-
-            Type::Union(Union { flags, primitives })
+            Type::Union(Union { primitives })
         }
     }
 }

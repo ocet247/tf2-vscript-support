@@ -25,19 +25,20 @@ use crate::{
         top_source_and_root_members, top_source_members,
     },
     function::FunctionImpl,
+    resolver::narrowing::FlowTypes,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     table::TableData,
 };
 
-pub use arena::{ArenaId, Container, FunctionId, ScopeId, SymbolId};
+pub use arena::{AllowedFlowStatements, ArenaId, Container, FunctionId, ScopeId, SymbolId};
 pub use db::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
     VScriptDbInitConfig, parse, source_symbol,
 };
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
 pub use symbol::{
-    DisplayType, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable,
-    ToPrimitiveError, Type, TypeFlags,
+    DisplayType, HasTypeFlags, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind,
+    SymbolTable, ToPrimitiveError, Type, TypeFlags,
 };
 
 const MARKDOWN_MEMBER_LIMIT: usize = 5;
@@ -251,6 +252,7 @@ pub trait Source {
     fn source_table(&self) -> TableId;
     fn root_table(&self) -> TableId;
     fn const_table(&self) -> TableId;
+    fn flow_types(&self) -> &FlowTypes;
     fn range_to_expr(&self) -> &FxHashMap<TextRange, ExpressionKind>;
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
     fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
@@ -283,26 +285,28 @@ pub trait Source {
     fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
         typ.find(|p| match p {
             Primitive::Class(id) => {
-                let Some(member) = self.find_member(Container::Class(id?), "constructor", offset)
+                let Some(member) =
+                    self.find_member_id(Container::Class(id?), "constructor", offset)
                 else {
                     return Some(FunctionIdResolution::DefaultConstructor);
                 };
 
-                self.to_function_id(&member.typ, offset)
+                self.to_function_id(&self.symbol_type_at(member, offset), offset)
             }
             Primitive::Function(id) => Some(FunctionIdResolution::Function(id?)),
             Primitive::Table(id) => {
                 let table = self.get(id?);
                 let delegate_idx = table.delegate?;
 
-                let member = self.find_member(Container::Table(delegate_idx), "_call", offset)?;
+                let member =
+                    self.find_member_id(Container::Table(delegate_idx), "_call", offset)?;
 
-                self.to_function_id(&member.typ, offset)
+                self.to_function_id(&self.symbol_type_at(member, offset), offset)
             }
             Primitive::Instance(id) => {
-                let member = self.find_member(Container::Instance(id?), "_call", offset)?;
+                let member = self.find_member_id(Container::Instance(id?), "_call", offset)?;
 
-                self.to_function_id(&member.typ, offset)
+                self.to_function_id(&self.symbol_type_at(member, offset), offset)
             }
             _ => None,
         })
@@ -565,7 +569,9 @@ pub trait Source {
             Primitive::Thread(_) => thread_members(self.db()),
             Primitive::Weakref => weakref_members(self.db()),
             Primitive::Null => null_members(self.db()),
-            Primitive::Any | Primitive::This => return FlatSymbolTable::default(),
+            Primitive::Any | Primitive::This => {
+                return FlatSymbolTable::default();
+            }
         };
 
         if !hide_unnecessary {
@@ -585,6 +591,7 @@ pub trait Source {
         hide_unnecessary: bool,
     ) -> FlatSymbolTable {
         match typ {
+            Type::Never => FlatSymbolTable::default(),
             Type::Enum(id) => self.enum_members(id),
             Type::Primitive(prim) => self.members_of_primitive(prim, settings, hide_unnecessary),
             Type::Union(union) => union
@@ -828,13 +835,6 @@ pub trait Source {
         last
     }
 
-    /// The vector is in order of symbols being added, therefore the last symbol that passes the condition
-    /// must be the symbol we're looking for
-    fn find_member(&self, from: Container, name: &str, offset: TextSize) -> Option<&Symbol> {
-        self.find_member_id(from, name, offset)
-            .map(|id| self.get(id))
-    }
-
     fn type_to_symbol(&self, typ: &Type) -> Option<SymbolId> {
         typ.find_with_filter(
             |prim| {
@@ -876,13 +876,12 @@ pub trait Source {
     }
 
     fn symbol_type_at(&self, symbol: SymbolId, offset: TextSize) -> Type {
-        let mut scope = Some(self.scope(offset));
-
-        while let Some(current_scope) = scope {
-            if let Some(typ) = self.arena()[current_scope].flow_types.get(&symbol) {
-                return typ.clone();
-            }
-            scope = self.arena()[current_scope].parent;
+        if symbol.file() != self.file()
+            && let Some(typ) = self.flow_types().last(symbol)
+        {
+            return typ.clone();
+        } else if let Some(typ) = self.flow_types().get_at(symbol, offset) {
+            return typ.clone();
         }
 
         self.get(symbol).typ.clone()
@@ -902,6 +901,13 @@ pub trait Source {
 
     fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
         match primitive {
+            Primitive::Integer(Some(v)) => v.to_string().into(),
+            Primitive::Float(Some(v)) => format!("{v:?}").into(),
+            Primitive::Bool(Some(v)) => v.to_string().into(),
+            Primitive::String {
+                literal: Some(literal),
+                ..
+            } => format!("\"{}\"", self.get(*literal).text).into(),
             Primitive::Instance(id) => {
                 if let Some(id) = id
                     && let Some(symbol) = self.get(*id).symbol
@@ -962,6 +968,7 @@ pub trait Source {
         prim_to_str: impl Fn(&Primitive) -> Box<str>,
     ) -> Box<str> {
         match typ {
+            Type::Never => "never".into(),
             Type::Enum(_) => "enum".into(),
             Type::Primitive(prim) => prim_to_str(prim),
             Type::Union(id) => id
@@ -1083,20 +1090,7 @@ pub trait Source {
                         finish(&mut str);
                         return str;
                     }
-                    Type::Primitive(Primitive::Integer(Some(value))) => value.to_string(),
-                    Type::Primitive(Primitive::Float(Some(value))) => format!("{value:?}"),
-                    Type::Primitive(Primitive::Bool(Some(value))) => value.to_string(),
-                    Type::Primitive(Primitive::String {
-                        literal: Some(literal),
-                        ..
-                    }) => {
-                        format!("\"{}\"", self.get(literal).text)
-                    }
-                    _ => {
-                        let _ = write!(str, "const {name}");
-                        finish(&mut str);
-                        return str;
-                    }
+                    _ => self.type_to_str(&typ),
                 };
 
                 let _ = write!(&mut str, "const {name}: {type_text}");
@@ -1320,6 +1314,10 @@ impl Source for SourceCtx<'_> {
     fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
         &self.source().extensions
     }
+
+    fn flow_types(&self) -> &FlowTypes {
+        &self.source().flow_types
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1332,6 +1330,7 @@ pub struct SourceSymbol {
     source_table: Idx<TableData>,
     extensions: FxHashMap<ImportTarget, SymbolTable>,
 
+    flow_types: FlowTypes,
     range_to_expr: FxHashMap<TextRange, ExpressionKind>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
     doc_to_symbol: FxHashMap<TextRange, SymbolId>,

@@ -366,6 +366,38 @@
     "doc-type": {
       "patterns": [
         {
+          "begin": "\"",
+          "beginCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.begin.squirrel"
+            }
+          },
+          "end": "\"|\\n",
+          "endCaptures": {
+            "0": {
+              "name": "punctuation.definition.string.end.squirrel"
+            }
+          },
+          "name": "string.quoted.double.squirrel",
+          "patterns": [
+            {
+              "include": "#string-escape-sequences"
+            }
+          ]
+        },
+        {
+          "name": "constant.numeric.integer.hexadecimal.squirrel",
+          "match": "-?\\b0[xX][\\da-fA-F]+\\b"
+        },
+        {
+          "name": "constant.numeric.float.squirrel",
+          "match": "-?\\b\\d+(\\.\\d+([eE][+-]?\\d+)?|[eE][+-]?\\d+)\\b"
+        },
+        {
+          "name": "constant.numeric.integer.decimal.squirrel",
+          "match": "-?\\b\\d+\\b"
+        },
+        {
           "match": "@(?=\\()",
           "name": "storage.type.function.squirrel"
         },

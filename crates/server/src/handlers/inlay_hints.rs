@@ -4,8 +4,8 @@ use lsp_types::{
     InlayHintTooltip, Location, MarkupContent, MarkupKind,
 };
 use resolver::{
-    ArenaId, ExpressionKind, FunctionBack, FunctionIdResolution, LocalKind, Primitive, Source,
-    SourceCtx, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
+    ArenaId, ExpressionKind, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
+    Primitive, Source, SourceCtx, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
 };
 use sq_3_parser::{
     AstNode as _, SyntaxNode,

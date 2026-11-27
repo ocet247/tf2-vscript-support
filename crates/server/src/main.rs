@@ -55,6 +55,8 @@ fn main() -> Result<()> {
 
     let (id, init_result) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(init_result)?;
+    let a = &params.capabilities.general;
+    eprintln!("{a:?}");
 
     let init_config = extract_init_config(&params);
     let mut db = Database::new(init_config);

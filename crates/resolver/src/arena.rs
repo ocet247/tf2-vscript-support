@@ -2,7 +2,6 @@ use std::cmp::Reverse;
 
 use la_arena::{Arena, Idx};
 use line_index::{TextRange, TextSize};
-use rustc_hash::FxHashMap;
 
 use crate::{
     File, FunctionFlags, VScriptDatabase,
@@ -182,13 +181,21 @@ pub struct StringLiteralData {
     pub unquoted_range: TextRange,
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+bitflags::bitflags! {
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct AllowedFlowStatements: u8 {
+        const BREAK    = 0b01;
+        const CONTINUE = 0b10;
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Scope {
     pub range: TextRange,
     pub locals: SymbolTable,
     pub parent: Option<Idx<Self>>,
     pub function: Option<Idx<FunctionData>>,
-    pub flow_types: FxHashMap<SymbolId, Type>,
+    pub allowed_flow: AllowedFlowStatements,
 }
 
 pub type ScopeId = Idx<Scope>;

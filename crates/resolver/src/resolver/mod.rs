@@ -1,3 +1,5 @@
+pub mod narrowing;
+
 use la_arena::Idx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sq_3_parser::{
@@ -29,9 +31,9 @@ use crate::{
     FunctionFlags, FunctionIdResolution, ImportMembers, NullableExprKind, ParamsState, Source,
     SourceSymbol, TypeWithRange, UnreachableCode, UnusedVariables, VScriptDatabase,
     arena::{
-        ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId, FunctionId, GeneratorId,
-        ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData, StringLiteralId, SymbolId,
-        TableId, TypeConversionError,
+        AllowedFlowStatements, ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId,
+        FunctionId, GeneratorId, ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData,
+        StringLiteralId, SymbolId, TableId, TypeConversionError,
     },
     array::ArrayData,
     class::{ClassData, Inherits},
@@ -39,9 +41,10 @@ use crate::{
     enum_::EnumData,
     function::FunctionImpl,
     generator::GeneratorData,
+    resolver::narrowing::{FlowTypes, remove_falsy_from_type},
     symbol::{
-        LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable,
-        ToPrimitiveError, Type, TypeFlags, Union, insert_symbol, merge_types,
+        HasTypeFlags, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind,
+        SymbolTable, ToPrimitiveError, Type, TypeFlags, Union, insert_symbol, merge_types,
     },
     table::TableData,
 };
@@ -50,6 +53,10 @@ macro_rules! dispatch_union {
     // For methods returning Option<T>
     ($self:ident, $operand:expr, $error_keyword:expr, $single_method:ident $(, $extra:expr)*) => {{
         match &$operand.kind {
+            Type::Never => {
+                $self.no_support("never", $error_keyword, $operand.range);
+                None
+            }
             Type::Enum(_) => {
                 $self.no_support("enum", $error_keyword, $operand.range);
                 None
@@ -70,7 +77,7 @@ macro_rules! dispatch_union {
                         });
                     }
                 }
-                if merged.is_none() && !union.flags.intersects(TypeFlags::ANY) {
+                if merged.is_none() && union.is_strict() {
                     $self.no_support(&$self.type_to_str(&$operand.kind), $error_keyword, $operand.range);
                 }
                 merged
@@ -217,6 +224,25 @@ struct SymbolDocInfo {
     range: TextRange,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+enum DeadCodeStatus {
+    #[default]
+    NotDead,
+    DeadNotReported,
+    DeadReported,
+}
+
+impl DeadCodeStatus {
+    fn is_dead(self) -> bool {
+        self != Self::NotDead
+    }
+}
+
+struct BreakTarget {
+    start: TextSize,
+    snapshots: Vec<FxHashMap<SymbolId, Type>>,
+}
+
 pub struct Resolver<'db> {
     db: &'db dyn VScriptDatabase,
     file: File,
@@ -235,24 +261,27 @@ pub struct Resolver<'db> {
     /// be acquired via .`execution_container()`
     container: Container,
 
-    can_break: bool,
-    can_continue: bool,
-    dead_code: bool,
+    allowed_flow: AllowedFlowStatements,
+    break_targets: Vec<BreakTarget>,
+    dead_code_status: DeadCodeStatus,
 
     function: Option<Idx<FunctionData>>,
-    /// Persists for the lifetime of the resolver — a function's trace gets checked
+    /// Persists for the lifetime of the resolver - a function's trace gets checked
     /// out (removed) while its body is being resolved and checked back in when done.
     /// Never deleted, so a function can be re-resolved as many times as a call site
     /// genuinely widens one of its parameters.
     traces: FxHashMap<Idx<FunctionData>, DeferredFunctionTrace>,
     /// Whether a function's @doc tags have been folded into its param types yet.
-    /// This must happen exactly once — see `resolve_deferred_function_entry`.
+    /// This must happen exactly once - see `resolve_deferred_function_entry`.
     resolved_once: FxHashSet<Idx<FunctionData>>,
     /// Insertion order, used only for the end-of-file backstop pass over functions
     /// that were never called from anywhere (dead code, or values only ever handed
     /// to an opaque native sink).
     pending_functions: Vec<Idx<FunctionData>>,
     pending_signature_checks: Vec<(FunctionId, FunctionId, TextRange)>,
+
+    flow_types: FlowTypes,
+    flow_stack: Vec<SymbolId>,
 
     range_to_expr: FxHashMap<TextRange, ExpressionKind>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
@@ -332,6 +361,10 @@ impl Source for Resolver<'_> {
     fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
         &self.extensions
     }
+
+    fn flow_types(&self) -> &FlowTypes {
+        &self.flow_types
+    }
 }
 
 impl<'db> Resolver<'db> {
@@ -390,9 +423,9 @@ impl<'db> Resolver<'db> {
             imports,
             scope,
             container,
-            can_break: false,
-            can_continue: false,
-            dead_code: false,
+            allowed_flow: AllowedFlowStatements::empty(),
+            dead_code_status: DeadCodeStatus::default(),
+            break_targets: Vec::new(),
             arena,
             source_table,
             const_table,
@@ -402,6 +435,8 @@ impl<'db> Resolver<'db> {
             resolved_once: FxHashSet::default(),
             pending_functions: Vec::new(),
             pending_signature_checks: Vec::new(),
+            flow_types: FlowTypes::default(),
+            flow_stack: Vec::new(),
             range_to_expr: FxHashMap::default(),
             range_to_symbol: FxHashMap::default(),
             doc_to_symbol: FxHashMap::default(),
@@ -473,6 +508,7 @@ impl<'db> Resolver<'db> {
             const_table,
             root_table,
             source_table,
+            flow_types: this.flow_types,
             range_to_expr: this.range_to_expr,
             range_to_symbol: this.range_to_symbol,
             doc_to_symbol: this.doc_to_symbol,
@@ -513,21 +549,20 @@ impl<'db> Resolver<'db> {
 
     fn symbol(&mut self, symbol: Symbol) -> SymbolId {
         let name_range = symbol.name_range;
-        if let Some(&id) = self.range_to_symbol.get(&name_range) {
-            // Same declaration site as a prior walk — update in place instead
-            // of allocating a duplicate. Identity (SymbolId) stays stable across
-            // re-resolution, so anything holding a reference to it stays valid.
+        let typ = symbol.typ.clone();
+        let id = if let Some(&id) = self.range_to_symbol.get(&name_range) {
             if let Some(existing) = self.get_mut(id) {
                 existing.typ = symbol.typ;
                 existing.is_type_explicit = symbol.is_type_explicit;
                 existing.flags = symbol.flags;
                 existing.description = symbol.description;
             }
-            self.new_reference(name_range, id);
-            return id;
-        }
+            id
+        } else {
+            SymbolId::new(self.file, self.arena.alloc(symbol))
+        };
 
-        let id = SymbolId::new(self.file, self.arena.alloc(symbol));
+        self.apply_narrowing(id, name_range.start(), typ);
         self.new_reference(name_range, id);
         id
     }
@@ -690,15 +725,17 @@ impl<'db> Resolver<'db> {
             locals: SymbolTable::default(),
             range,
             function: self.function,
-            flow_types: FxHashMap::default(),
+            allowed_flow: self.allowed_flow,
         });
     }
 
-    fn exit_scope(&mut self) {
-        self.dead_code = false;
+    fn exit_scope(&mut self) -> DeadCodeStatus {
+        let save_status = self.dead_code_status;
+        self.dead_code_status = DeadCodeStatus::NotDead;
         self.scope = self.arena[self.scope]
             .parent
             .expect("We shouldn't use exit_scope without enter_scope first");
+        save_status
     }
 
     fn execution_container(&self) -> Container {
@@ -771,7 +808,7 @@ impl<'db> Resolver<'db> {
     }
 
     fn no_member_error(&mut self, obj: &Type, member_name: &str, error_range: TextRange) {
-        if obj.type_flags().intersects(TypeFlags::HAS_MEMBERS_OR_ANY) {
+        if obj.intersects_flags(TypeFlags::HAS_MEMBERS_OR_ANY) {
             return;
         }
 
@@ -874,11 +911,11 @@ impl<'db> Resolver<'db> {
                                 return Some(Type::ANY);
                             };
 
-                            let Ok(id) = &self.get(id).typ.to_class() else {
+                            let Ok(id) = self.symbol_type_at(id, offset).to_class() else {
                                 return Some(Type::ANY);
                             };
 
-                            Type::Primitive(Primitive::Instance(Some(*id)))
+                            Type::Primitive(Primitive::Instance(Some(id)))
                         }
                     }
                 };
@@ -1221,10 +1258,7 @@ impl<'db> Resolver<'db> {
                     result.push(*left);
                 }
 
-                if !matched
-                    && !doc.flags.intersects(TypeFlags::ANY)
-                    && !other.flags.intersects(TypeFlags::ANY)
-                {
+                if !matched && doc.is_strict() && other.is_strict() {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
                         range: error_range,
@@ -1232,13 +1266,8 @@ impl<'db> Resolver<'db> {
                     });
                 }
 
-                let flags = result
-                    .iter()
-                    .fold(TypeFlags::empty(), |f, p| f | p.type_flags());
-
                 Type::Union(Union {
                     primitives: result.into(),
-                    flags,
                 })
             }
 
@@ -1252,16 +1281,13 @@ impl<'db> Resolver<'db> {
 
                         return Type::Union(Union {
                             primitives: result.into(),
-                            flags: doc.flags,
                         });
                     }
 
                     result.push(*left);
                 }
 
-                if !doc.flags.intersects(TypeFlags::ANY)
-                    && !matches!(other, Primitive::Null | Primitive::Any)
-                {
+                if doc.is_strict() && !matches!(other, Primitive::Null | Primitive::Any) {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
                         range: error_range,
@@ -1279,7 +1305,7 @@ impl<'db> Resolver<'db> {
                     }
                 }
 
-                if *doc != Primitive::Any && !other.flags.intersects(TypeFlags::ANY) {
+                if *doc != Primitive::Any && other.is_strict() {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
                         range: error_range,
@@ -1368,9 +1394,7 @@ impl<'db> Resolver<'db> {
     }
 
     fn type_accepts(&self, target: &Type, source: &Type) -> bool {
-        if target.type_flags().intersects(TypeFlags::ANY)
-            || source.type_flags().intersects(TypeFlags::ANY)
-        {
+        if !target.is_strict() || !source.is_strict() {
             return true;
         }
         match (target, source) {
@@ -1454,7 +1478,7 @@ impl<'db> Resolver<'db> {
             // Contravariant: the caller will pass `exp` values in; `act`'s
             // declared param type must be able to accept them.
             let exp_typ = self.get(exp_param).typ.clone();
-            let act_typ = self.get(act_param).typ.clone();
+            let act_typ = self.symbol_type_at(act_param, error_range.start());
             if !self.type_accepts(&act_typ, &exp_typ) {
                 self.diagnostics.push(Diagnostic {
                 message: format!(
@@ -1695,7 +1719,7 @@ impl<'db> Resolver<'db> {
 
                 // possibly change error_range.start() to the real offset parameter?
                 let Some(member) =
-                    self.find_member(Container::Table(delegate_idx), metamethod, range.end())
+                    self.find_member_id(Container::Table(delegate_idx), metamethod, range.end())
                 else {
                     if let Some(keyword) = error_keyword {
                         self.diagnostics.push(Diagnostic {
@@ -1710,7 +1734,7 @@ impl<'db> Resolver<'db> {
                 self.callable(
                     &Type::Primitive(callable),
                     &TypeWithRange {
-                        kind: member.typ.clone(),
+                        kind: self.symbol_type_at(member, range.start()),
                         range,
                     },
                     arguments,
@@ -1722,7 +1746,7 @@ impl<'db> Resolver<'db> {
                 };
 
                 let Some(member) =
-                    self.find_member(Container::Instance(id), metamethod, range.start())
+                    self.find_member_id(Container::Instance(id), metamethod, range.start())
                 else {
                     if let Some(keyword) = error_keyword {
                         let repr = self.primitive_to_str(&callable);
@@ -1739,7 +1763,7 @@ impl<'db> Resolver<'db> {
                 self.callable(
                     &Type::Primitive(callable),
                     &TypeWithRange {
-                        kind: member.typ.clone(),
+                        kind: self.symbol_type_at(member, range.start()),
                         range,
                     },
                     arguments,
@@ -1765,8 +1789,9 @@ impl<'db> Resolver<'db> {
         error_keyword: &str,
     ) -> Option<Type> {
         match &operand.kind {
+            Type::Never => None,
             Type::Enum(_) => {
-                self.no_support("enum", error_keyword, operand.range);
+                self.no_support("never", error_keyword, operand.range);
                 None
             }
             Type::Primitive(prim) => self.call_metamethod_primitive(
@@ -1788,7 +1813,7 @@ impl<'db> Resolver<'db> {
                         return Some(result);
                     }
                 }
-                if should_error && !union.flags.intersects(TypeFlags::ANY) {
+                if should_error && union.is_strict() {
                     self.no_support(
                         &self.type_to_str_generic(&operand.kind),
                         error_keyword,
@@ -1844,6 +1869,10 @@ impl<'db> Resolver<'db> {
 
     fn new_slot(&mut self, operand: &TypeWithRange, arguments: &[TypeWithRange]) -> NewSlotResult {
         match &operand.kind {
+            Type::Never => {
+                self.no_support("never", "new slot operator", operand.range);
+                NewSlotResult::NotAllowed
+            }
             Type::Enum(_) => {
                 self.no_support("enum", "new slot operator", operand.range);
                 NewSlotResult::NotAllowed
@@ -1863,7 +1892,7 @@ impl<'db> Resolver<'db> {
                     return NewSlotResult::Allowed;
                 }
 
-                if !union.flags.intersects(TypeFlags::ANY) {
+                if union.is_strict() {
                     self.no_support(
                         &self.type_to_str_generic(&operand.kind),
                         "new slot operator",
@@ -2034,8 +2063,8 @@ impl<'db> Resolver<'db> {
                 self.no_support(
                     &format!(
                         "{}' and '{}",
-                        &self.primitive_to_str_generic(&operand),
-                        &self.type_to_str_generic(&with.kind)
+                        self.primitive_to_str_generic(&operand),
+                        self.type_to_str_generic(&with.kind)
                     ),
                     keyword,
                     with.range,
@@ -2106,6 +2135,10 @@ impl<'db> Resolver<'db> {
 
     fn iterable(&mut self, iterable: &TypeWithRange) -> Option<(Type, Type)> {
         match &iterable.kind {
+            Type::Never => {
+                self.no_support("never", "iterating", iterable.range);
+                None
+            }
             Type::Enum(_) => {
                 self.no_support("enum", "iterating", iterable.range);
                 None
@@ -2121,7 +2154,7 @@ impl<'db> Resolver<'db> {
                         });
                     }
                 }
-                if merged.is_none() && !union.flags.intersects(TypeFlags::ANY) {
+                if merged.is_none() && union.is_strict() {
                     self.no_support(
                         &self.type_to_str_generic(&iterable.kind),
                         "iterating",
@@ -2167,7 +2200,7 @@ impl<'db> Resolver<'db> {
                                 message: format!(
                                     "Passing {} parameters when only {} is possible",
                                     count + 1,
-                                    &self.get(id).params.len()
+                                    self.get(id).params.len()
                                 ),
                                 range: argument.range,
                                 ..Default::default()
@@ -2316,51 +2349,7 @@ impl<'db> Resolver<'db> {
     }
 
     fn check_constant(&mut self, expr: &Expr) {
-        fn is_numeric_literal(expr: &Expr) -> bool {
-            let Expr::Literal(lit) = expr else {
-                return false;
-            };
-            matches!(
-                lit.token(),
-                Some((
-                    LiteralExpressionKind::DecimalInteger
-                        | LiteralExpressionKind::OctalInteger
-                        | LiteralExpressionKind::HexInteger
-                        | LiteralExpressionKind::Character
-                        | LiteralExpressionKind::Float,
-                    _
-                ))
-            )
-        }
-
-        let is_valid = match expr {
-            Expr::Literal(lit) => matches!(
-                lit.token(),
-                Some((
-                    LiteralExpressionKind::DecimalInteger
-                        | LiteralExpressionKind::OctalInteger
-                        | LiteralExpressionKind::HexInteger
-                        | LiteralExpressionKind::Character
-                        | LiteralExpressionKind::Float
-                        | LiteralExpressionKind::String
-                        | LiteralExpressionKind::VerbatimString
-                        | LiteralExpressionKind::True
-                        | LiteralExpressionKind::False,
-                    _
-                ))
-            ),
-            // Only a literal number may be negated; "-x" for a non-literal, or negating
-            // a string/bool, is not a constant scalar
-            Expr::PrefixUnary(unary) => {
-                matches!(unary.operator(), Some((PrefixUnaryOperator::Negation, _)))
-                    && unary
-                        .operand()
-                        .is_some_and(|operand| is_numeric_literal(&operand))
-            }
-            _ => false,
-        };
-
-        if !is_valid {
+        if !is_literal(expr) {
             self.diagnostics.push(Diagnostic {
                 message:
                     "Constant can only hold value of literal 'integer', 'float', 'string' or 'bool'"
@@ -2384,7 +2373,7 @@ impl<'db> Resolver<'db> {
                 if let Ok(container) = Container::try_from(&typ) {
                     Some(container)
                 } else {
-                    if !typ.type_flags().intersects(TypeFlags::ANY) {
+                    if typ.is_strict() {
                         self.diagnostics.push(Diagnostic {
                             message: format!(
                                 "Trying to use '{}' as function's environment",
@@ -2734,7 +2723,7 @@ impl<'db> Resolver<'db> {
 
         if let Ok(container) = Container::try_from(&doc_type) {
             self.imp_mut(idx).bindenv = Some(container);
-        } else if !doc_type.type_flags().intersects(TypeFlags::ANY) {
+        } else if doc_type.is_strict() {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Trying to use '{}' as function's environment",
@@ -2818,21 +2807,25 @@ impl<'db> Resolver<'db> {
         self.scope = trace.scope;
         let save_function = self.function;
         self.function = Some(idx);
-        let save_dead_code = self.dead_code;
-        self.dead_code = false;
-        let save_break = self.can_break;
-        self.can_break = false;
-        let save_continue = self.can_continue;
-        self.can_continue = false;
+        let save_dead_code = self.dead_code_status;
+        self.dead_code_status = DeadCodeStatus::NotDead;
+        let save_allowed_flow = self.allowed_flow;
+        self.allowed_flow = AllowedFlowStatements::empty();
+
+        let range = self.arena[self.scope].range;
+        let changes = self.enter_function_flow(range);
 
         self.process_deferred_function_body(&body, idx);
+
+        for (symbol, ty) in changes {
+            self.apply_narrowing(symbol, range.end(), ty);
+        }
 
         self.container = save_container;
         self.scope = save_scope;
         self.function = save_function;
-        self.dead_code = save_dead_code;
-        self.can_break = save_break;
-        self.can_continue = save_continue;
+        self.dead_code_status = save_dead_code;
+        self.allowed_flow = save_allowed_flow;
 
         self.resolved_once.insert(idx);
         self.traces.insert(idx, trace);
@@ -3021,20 +3014,20 @@ impl<'db> Resolver<'db> {
         };
 
         let found = self
-            .find_member(Container::Class(base_id), name, name_range.start())
+            .find_member_id(Container::Class(base_id), name, name_range.start())
             .is_some()
             || self
-                .find_member(Container::Instance(base_id), name, name_range.start())
+                .find_member_id(Container::Instance(base_id), name, name_range.start())
                 .is_some();
 
         if !found {
             self.diagnostics.push(Diagnostic {
-            message: format!(
-                "Member '{name}' is marked as '@override' but does not override any base class member"
-            ),
-            range: name_range,
-            severity: DiagnosticSeverity::Warning,
-        });
+                message: format!(
+                    "Member '{name}' is marked as '@override' but does not override any base class member"
+                ),
+                range: name_range,
+                severity: DiagnosticSeverity::Warning,
+            });
         }
     }
 
@@ -3308,7 +3301,9 @@ impl<'db> Resolver<'db> {
     }
 
     fn collect_stmt(&mut self, stmt: &Stmt) {
-        if self.dead_code && !matches!(stmt, Stmt::Empty(_)) {
+        if self.dead_code_status == DeadCodeStatus::DeadNotReported
+            && !matches!(stmt, Stmt::Empty(_))
+        {
             match self.db.config().unreachable_code {
                 UnreachableCode::Off => {}
                 UnreachableCode::Hint => {
@@ -3326,7 +3321,7 @@ impl<'db> Resolver<'db> {
                     });
                     // For warnings produce the diagnostic only once to not
                     // create a lot of noise
-                    self.dead_code = false;
+                    self.dead_code_status = DeadCodeStatus::DeadReported;
                 }
             }
         }
@@ -3371,7 +3366,7 @@ impl<'db> Resolver<'db> {
             let kind = SymbolKind::Local(LocalKind::Variable);
             let node = SyntaxNodePtr::new(var.syntax());
             let Some(expr) = var.initialiser().and_then(|i| i.expression()) else {
-                let typ = Type::NULL.add_any();
+                let typ = Type::NULL;
 
                 let id = if let Some(info) = self
                     .resolve_variable_doc(&var, &name, name_range)
@@ -3407,7 +3402,7 @@ impl<'db> Resolver<'db> {
             };
 
             let expr_type = self.expr_to_type_with_range(&expr);
-            let typ = expr_type.kind.add_any();
+            let typ = expr_type.kind.clone();
             let id = if let Some(info) = self
                 .resolve_variable_doc(&var, &name, name_range)
                 .or_else(|| self.resolve_variable_doc(decl, &name, name_range))
@@ -3484,7 +3479,8 @@ impl<'db> Resolver<'db> {
         for stmt in stmt.statements() {
             self.collect_stmt(&stmt);
         }
-        self.exit_scope();
+        let status = self.exit_scope();
+        self.dead_code_status = status;
     }
 
     fn const_statement(&mut self, stmt: &ConstStatement) {
@@ -3517,14 +3513,23 @@ impl<'db> Resolver<'db> {
     }
 
     fn for_each_statement(&mut self, stmt: &ForEachStatement) {
-        let save_break_continue = (self.can_break, self.can_continue);
-        self.can_break = true;
-        self.can_continue = true;
+        let save_allow_flow =
+            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
+
+        let stmt_range = stmt.syntax().text_range();
+        let loop_end = stmt_range.end();
+
         if let Some(body) = stmt.body() {
             self.enter_scope(body.syntax().text_range());
         } else {
-            self.enter_scope(TextRange::empty(stmt.syntax().text_range().end()));
+            self.enter_scope(TextRange::empty(loop_end));
         }
+
+        let iterable = stmt.iterable();
+        let head = iterable
+            .as_ref()
+            .map_or_else(|| stmt_range.start(), |i| i.syntax().text_range().end());
+        let flow_stack_index = self.flow_stack.len();
 
         let (key_type, value_type) = stmt
             .iterable()
@@ -3582,15 +3587,32 @@ impl<'db> Resolver<'db> {
             self.collect_stmt(&body);
         }
 
+        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
+
         self.exit_scope();
-        (self.can_break, self.can_continue) = save_break_continue;
+        self.allowed_flow = save_allow_flow;
+
+        for (symbol, body_ty) in body_types {
+            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
+                continue;
+            };
+            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
+        }
     }
 
     fn for_statement(&mut self, stmt: &ForStatement) {
-        let save_break_continue = (self.can_break, self.can_continue);
-        self.can_break = true;
-        self.can_continue = true;
+        let save_allow_flow =
+            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
+        let stmt_range = stmt.syntax().text_range();
+        let loop_end = stmt_range.end();
+
         self.enter_scope(stmt.syntax().text_range());
+
+        let head = stmt
+            .initialiser()
+            .map_or_else(|| stmt_range.start(), |i| i.syntax().text_range().end());
+
+        let flow_stack_index = self.flow_stack.len();
         match stmt.initialiser().and_then(|i| i.kind()) {
             Some(ForInitialiserKind::LocalVariableDeclaration(decl)) => self.local_variable(&decl),
             Some(ForInitialiserKind::LocalFunctionDeclaration(decl)) => self.local_function(&decl),
@@ -3601,7 +3623,7 @@ impl<'db> Resolver<'db> {
         }
         if let Some(condition) = stmt.condition().and_then(|c| c.expression()) {
             self.collect_expr(&condition);
-            self.apply_condition_narrowing(&condition, true);
+            self.apply_condition_narrowing(&condition, true, condition.syntax().text_range().end());
         }
         if let Some(increment) = stmt.increment().and_then(|i| i.expression()) {
             self.collect_expr(&increment);
@@ -3609,8 +3631,17 @@ impl<'db> Resolver<'db> {
         if let Some(body) = stmt.body() {
             self.collect_stmt(&body);
         }
+
+        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
         self.exit_scope();
-        (self.can_break, self.can_continue) = save_break_continue;
+        self.allowed_flow = save_allow_flow;
+
+        for (symbol, body_ty) in body_types {
+            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
+                continue;
+            };
+            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
+        }
     }
 
     fn class_statement(&mut self, stmt: &ClassStatement) {
@@ -3844,6 +3875,7 @@ impl<'db> Resolver<'db> {
 
         self.collect_expr(&expr);
         self.check_no_discard(&expr);
+        // self.erase_range(expr.syntax().text_range());
     }
 
     fn check_no_discard(&mut self, expr: &Expr) {
@@ -3875,7 +3907,7 @@ impl<'db> Resolver<'db> {
                 |s| {
                     format!(
                         "Return value of '{}' is marked '@nodiscard' and should not be ignored",
-                        &self.get(s).name
+                        self.get(s).name
                     )
                 },
             )
@@ -3891,55 +3923,147 @@ impl<'db> Resolver<'db> {
 
     fn if_statement(&mut self, stmt: &IfStatement) {
         let condition = stmt.condition();
-        if let Some(condition) = condition.as_ref() {
-            self.collect_expr(condition);
+        if let Some(c) = condition.as_ref() {
+            self.collect_expr(c);
         }
 
+        let mut then_changes = FxHashMap::default();
+        let mut else_changes = FxHashMap::default();
+        let mut then_status = DeadCodeStatus::NotDead;
+        let mut else_status = DeadCodeStatus::NotDead;
+
         if let Some(then_stmt) = stmt.statement() {
-            self.enter_scope(then_stmt.syntax().text_range());
-            if let Some(condition) = condition.as_ref() {
-                self.apply_condition_narrowing(condition, true);
+            let range = then_stmt.syntax().text_range();
+            self.enter_scope(range);
+
+            let flow_stack_index = self.flow_stack.len();
+            if let Some(c) = condition.as_ref() {
+                self.apply_condition_narrowing(c, true, range.start());
             }
             self.collect_stmt(&then_stmt);
-            self.exit_scope();
+            then_changes = self.erase_changes(
+                flow_stack_index,
+                TextRange::new(
+                    stmt.syntax().text_range().start(),
+                    then_stmt.syntax().text_range().end(),
+                ),
+            );
+
+            then_status = self.exit_scope();
         }
 
         if let Some(else_stmt) = stmt.else_branch().and_then(|e| e.statement()) {
-            self.enter_scope(else_stmt.syntax().text_range());
-            if let Some(condition) = condition.as_ref() {
-                self.apply_condition_narrowing(condition, false);
+            let range = else_stmt.syntax().text_range();
+            self.enter_scope(range);
+
+            let flow_stack_index = self.flow_stack.len();
+            if let Some(c) = condition.as_ref() {
+                self.apply_condition_narrowing(c, false, range.start());
             }
             self.collect_stmt(&else_stmt);
-            self.exit_scope();
+            else_changes = self.erase_changes(flow_stack_index, else_stmt.syntax().text_range());
+
+            else_status = self.exit_scope();
+        }
+
+        let end = stmt.syntax().text_range().end();
+
+        match (then_status.is_dead(), else_status.is_dead()) {
+            // Both paths diverge: everything after the `if` is unreachable.
+            (true, true) => {
+                self.dead_code_status = DeadCodeStatus::DeadNotReported;
+            }
+
+            // Only the else path continues.
+            (true, false) => {
+                for (symbol, ty) in else_changes {
+                    self.apply_narrowing(symbol, end, ty);
+                }
+
+                if let Some(c) = condition.as_ref() {
+                    // `if (x == null) return;` -> x is non-null afterwards
+                    self.apply_condition_narrowing(c, false, end);
+                }
+            }
+
+            // Only the then path continues.
+            (false, true) => {
+                for (symbol, ty) in then_changes {
+                    self.apply_narrowing(symbol, end, ty);
+                }
+            }
+
+            // Both continue: union as before.
+            (false, false) => {
+                let symbols: FxHashSet<SymbolId> = then_changes
+                    .keys()
+                    .chain(else_changes.keys())
+                    .copied()
+                    .collect();
+
+                for symbol in symbols {
+                    let before = self
+                        .flow_types
+                        .get_at(symbol, end)
+                        .cloned()
+                        .unwrap_or(Type::ANY);
+                    let t = then_changes.get(&symbol).unwrap_or(&before);
+                    let e = else_changes.get(&symbol).unwrap_or(&before);
+                    let joined = merge_types(t, e);
+                    self.apply_narrowing(symbol, end, joined);
+                }
+            }
         }
     }
 
     fn while_statement(&mut self, stmt: &WhileStatement) {
-        if let Some(condition) = stmt.condition() {
-            self.collect_expr(&condition);
-            self.apply_condition_narrowing(&condition, true);
+        let condition = stmt.condition();
+        if let Some(condition) = &condition {
+            self.collect_expr(condition);
         }
 
-        if let Some(body) = stmt.body() {
-            let save_break_continue = (self.can_break, self.can_continue);
-            self.can_break = true;
-            self.can_continue = true;
-            self.enter_scope(body.syntax().text_range());
-            self.collect_stmt(&body);
-            self.exit_scope();
-            (self.can_break, self.can_continue) = save_break_continue;
+        let Some(body) = stmt.body() else { return };
+
+        let stmt_range = stmt.syntax().text_range();
+        let loop_end = stmt_range.end();
+
+        let head = condition
+            .as_ref()
+            .map_or_else(|| stmt_range.start(), |c| c.syntax().text_range().end());
+
+        let save_allow_flow =
+            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
+
+        let body_range = body.syntax().text_range();
+        self.enter_scope(body_range);
+
+        let flow_stack_index = self.flow_stack.len();
+        if let Some(condition) = &condition {
+            self.apply_condition_narrowing(condition, true, body_range.start());
+        }
+        self.collect_stmt(&body);
+
+        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
+
+        self.exit_scope();
+        self.allowed_flow = save_allow_flow;
+
+        for (symbol, body_ty) in body_types {
+            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
+                continue;
+            };
+            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
         }
     }
 
     fn do_while_statement(&mut self, stmt: &DoWhileStatement) {
         if let Some(body) = stmt.body() {
-            let save_break_continue = (self.can_break, self.can_continue);
-            self.can_break = true;
-            self.can_continue = true;
+            let save_allow_flow =
+                std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
             self.enter_scope(body.syntax().text_range());
             self.collect_stmt(&body);
             self.exit_scope();
-            (self.can_break, self.can_continue) = save_break_continue;
+            self.allowed_flow = save_allow_flow;
         }
 
         if let Some(condition) = stmt.condition() {
@@ -3971,10 +4095,22 @@ impl<'db> Resolver<'db> {
 
         let discriminant_flags = typ.as_ref().map(Type::type_flags);
 
-        let save_break = self.can_break;
-        self.can_break = true;
+        let stmt_range = stmt.syntax().text_range();
+        let end = stmt_range.end();
+
+        let can_break = self.allowed_flow.intersects(AllowedFlowStatements::BREAK);
+        self.allowed_flow.insert(AllowedFlowStatements::BREAK);
+        self.break_targets.push(BreakTarget {
+            start: stmt_range.start(),
+            snapshots: Vec::new(),
+        });
+
+        let mut incoming: Option<FxHashMap<SymbolId, Type>> = None;
+        let mut has_default = false;
+        let mut last: Option<(FxHashMap<SymbolId, Type>, DeadCodeStatus)> = None;
+
         for clause in stmt.clauses() {
-            match clause {
+            let (range, body) = match clause {
                 SwitchClause::Case(case) => {
                     if let Some(test) = case.test() {
                         let case_type = self.expr_to_type_with_range(&test);
@@ -3997,23 +4133,87 @@ impl<'db> Resolver<'db> {
                             });
                         }
                     }
-
-                    self.enter_scope(case.syntax().text_range());
-                    for stmt in case.body() {
-                        self.collect_stmt(&stmt);
-                    }
-                    self.exit_scope();
+                    (case.syntax().text_range(), case.body().collect::<Vec<_>>())
                 }
                 SwitchClause::Default(default) => {
-                    self.enter_scope(default.syntax().text_range());
-                    for stmt in default.body() {
-                        self.collect_stmt(&stmt);
-                    }
-                    self.exit_scope();
+                    has_default = true;
+                    (
+                        default.syntax().text_range(),
+                        default.body().collect::<Vec<_>>(),
+                    )
                 }
-            }
+            };
+
+            let (changes, status) = self.run_switch_clause(range, &body, incoming.take());
+            // Non-dead clause falls into the next one.
+            incoming = (!status.is_dead()).then(|| changes.clone());
+            last = Some((changes, status));
         }
-        self.can_break = save_break;
+
+        if !can_break {
+            self.allowed_flow.remove(AllowedFlowStatements::BREAK);
+        }
+        let target = self.break_targets.pop().expect("pushed above");
+
+        let mut paths: Vec<FxHashMap<SymbolId, Type>> = target.snapshots;
+        match last {
+            Some((changes, status)) if !status.is_dead() => paths.push(changes), // falls off the end
+            None => paths.push(FxHashMap::default()),                            // no clauses
+            _ => {}
+        }
+        if !has_default {
+            paths.push(FxHashMap::default()); // no case matched: pre-switch types
+        }
+
+        if paths.is_empty() {
+            self.dead_code_status = DeadCodeStatus::DeadNotReported;
+            return;
+        }
+
+        let symbols: FxHashSet<SymbolId> = paths.iter().flat_map(|p| p.keys().copied()).collect();
+        for symbol in symbols {
+            let before = self
+                .flow_types
+                .get_at(symbol, end)
+                .cloned()
+                .unwrap_or(Type::ANY);
+            let joined = paths
+                .iter()
+                .map(|p| p.get(&symbol).unwrap_or(&before))
+                .cloned()
+                .reduce(|a, b| merge_types(&a, &b))
+                .expect("paths is non-empty");
+            self.apply_narrowing(symbol, end, joined);
+        }
+    }
+
+    fn run_switch_clause(
+        &mut self,
+        range: TextRange,
+        body: &[Stmt],
+        incoming: Option<FxHashMap<SymbolId, Type>>,
+    ) -> (FxHashMap<SymbolId, Type>, DeadCodeStatus) {
+        self.enter_scope(range);
+
+        let flow_stack_index = self.flow_stack.len();
+
+        // Fallthrough from the previous clause: pre-switch types ∪ its end types.
+        for (symbol, ty) in incoming.into_iter().flatten() {
+            let before = self
+                .flow_types
+                .get_at(symbol, range.start())
+                .cloned()
+                .unwrap_or(Type::ANY);
+            self.apply_narrowing(symbol, range.start(), merge_types(&before, &ty));
+        }
+
+        for s in body {
+            self.collect_stmt(s);
+        }
+
+        let changes = self.erase_changes(flow_stack_index, range);
+        let status = self.exit_scope();
+        (changes, status)
     }
 
     fn return_statement(&mut self, stmt: &ReturnStatement) {
@@ -4025,7 +4225,7 @@ impl<'db> Resolver<'db> {
             |v| self.expr_to_type_with_range(&v),
         );
 
-        self.dead_code = true;
+        self.dead_code_status = DeadCodeStatus::DeadNotReported;
 
         let Some(function) = self.function else {
             if stmt.value().is_some() {
@@ -4121,31 +4321,50 @@ impl<'db> Resolver<'db> {
     }
 
     fn continue_statement(&mut self, stmt: &ContinueStatement) {
-        if !self.can_continue {
+        if !self
+            .allowed_flow
+            .intersects(AllowedFlowStatements::CONTINUE)
+        {
             self.diagnostics.push(Diagnostic {
                 message: "'continue' has to be in a loop block".to_owned(),
                 range: stmt.syntax().text_range(),
                 ..Default::default()
             });
         }
-        self.dead_code = true;
+        self.dead_code_status = DeadCodeStatus::DeadNotReported;
     }
 
     fn break_statement(&mut self, stmt: &BreakStatement) {
-        if !self.can_break {
+        let at = stmt.syntax().text_range().end();
+        if let Some(start) = self.break_targets.last().map(|t| t.start) {
+            // Last entry before `at` per symbol is the current type; erased clauses
+            // have restore entries, so earlier clauses don't leak in.
+            let snap = self.flow_types.changes_in(TextRange::new(start, at));
+            self.break_targets
+                .last_mut()
+                .expect("The .last() returns Some in this branch")
+                .snapshots
+                .push(snap);
+        }
+
+        if !self.allowed_flow.contains(AllowedFlowStatements::BREAK) {
             self.diagnostics.push(Diagnostic {
                 message: "'break' has to be in a loop or 'switch' block".to_owned(),
                 range: stmt.syntax().text_range(),
                 ..Default::default()
             });
         }
-        self.dead_code = true;
+        self.dead_code_status = DeadCodeStatus::DeadNotReported;
     }
 
     fn try_statement(&mut self, stmt: &TryStatement) {
         if let Some(body) = stmt.body() {
             self.enter_scope(body.syntax().text_range());
+
+            let flow_stack_index = self.flow_stack.len();
             self.collect_stmt(&body);
+            self.erase_changes(flow_stack_index, body.syntax().text_range());
+
             self.exit_scope();
         }
 
@@ -4182,7 +4401,9 @@ impl<'db> Resolver<'db> {
         }
 
         if let Some(body) = catch.body() {
+            let flow_stack_index = self.flow_stack.len();
             self.collect_stmt(&body);
+            self.erase_changes(flow_stack_index, body.syntax().text_range());
         }
 
         self.exit_scope();
@@ -4192,7 +4413,7 @@ impl<'db> Resolver<'db> {
         // mark current function as exception throwing
         let value = stmt.value().map_or(Type::ANY, |v| self.expr_to_type(&v));
 
-        self.dead_code = true;
+        self.dead_code_status = DeadCodeStatus::DeadNotReported;
         let Some(function) = self.function else {
             return;
         };
@@ -4223,154 +4444,6 @@ impl<'db> Resolver<'db> {
     fn expr_to_type(&mut self, expr: &Expr) -> Type {
         let kind = self.collect_expr(expr);
         self.expr_kind_to_type(kind.as_ref(), expr.syntax().text_range().end())
-    }
-
-    fn apply_condition_narrowing(&mut self, condition: &Expr, truthy: bool) {
-        match condition {
-            Expr::Parenthesised(expr) => {
-                if let Some(inner) = expr.inner() {
-                    self.apply_condition_narrowing(&inner, truthy);
-                }
-            }
-
-            // !x -> flip truthiness and recurse into the operand
-            Expr::PrefixUnary(expr) => {
-                if let Some((PrefixUnaryOperator::LogicalNot, _)) = expr.operator()
-                    && let Some(operand) = expr.operand()
-                {
-                    self.apply_condition_narrowing(&operand, !truthy);
-                }
-            }
-
-            Expr::Binary(expr) => {
-                let Some((operator, _)) = expr.operator() else {
-                    return;
-                };
-
-                match operator {
-                    // a && b: only the *truthy* branch is safe to narrow conjunctively.
-                    // If it's false we don't know which operand failed.
-                    BinaryOperator::LogicalAnd if truthy => {
-                        if let Some(lhs) = expr.lhs() {
-                            self.apply_condition_narrowing(&lhs, true);
-                        }
-                        if let Some(rhs) = expr.rhs() {
-                            self.apply_condition_narrowing(&rhs, true);
-                        }
-                    }
-                    // a || b: mirror image, only the falsy branch (both false) is safe.
-                    BinaryOperator::LogicalOr if !truthy => {
-                        if let Some(lhs) = expr.lhs() {
-                            self.apply_condition_narrowing(&lhs, false);
-                        }
-                        if let Some(rhs) = expr.rhs() {
-                            self.apply_condition_narrowing(&rhs, false);
-                        }
-                    }
-                    BinaryOperator::Equals | BinaryOperator::NotEquals => {
-                        self.apply_equality_narrowing(expr, operator, truthy);
-                    }
-                    BinaryOperator::InstanceOf => {
-                        self.apply_instanceof_narrowing(expr, truthy);
-                    }
-                    BinaryOperator::Assign | BinaryOperator::NewSlot => {
-                        if let Some(lhs) = expr.lhs() {
-                            self.apply_condition_narrowing(&lhs, truthy);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-
-            // Bare `if (x)` / leaf of `&&`/`||` recursion — plain truthiness check
-            _ => self.apply_truthy_narrowing(condition, truthy),
-        }
-    }
-
-    fn apply_equality_narrowing(
-        &mut self,
-        expr: &BinaryExpression,
-        operator: BinaryOperator,
-        truthy: bool,
-    ) {
-        let (Some(lhs), Some(rhs)) = (expr.lhs(), expr.rhs()) else {
-            return;
-        };
-        let is_eq = (operator == BinaryOperator::Equals) == truthy;
-
-        // x == null / null == x / x != null / null != x
-        if is_null_literal(&lhs) || is_null_literal(&rhs) {
-            let symbol_expr = if is_null_literal(&lhs) { rhs } else { lhs };
-            let Some(symbol) = self.condition_symbol(&symbol_expr) else {
-                return;
-            };
-            let current = self.symbol_type_at(symbol, symbol_expr.syntax().text_range().end());
-
-            let narrowed = if is_eq {
-                Type::NULL
-            } else {
-                remove_null_from_type(&current)
-            };
-            self.current_scope().flow_types.insert(symbol, narrowed);
-            return;
-        }
-
-        // typeof x == "string" / "string" == typeof x
-        if let Some((operand, text_expr)) = typeof_pair(lhs, rhs) {
-            let Some(symbol) = self.condition_symbol(&operand) else {
-                return;
-            };
-            let Some(text) = self.literal_string_text(&text_expr) else {
-                return;
-            };
-            let current = self.symbol_type_at(symbol, operand.syntax().text_range().end());
-
-            let narrowed = if is_eq {
-                typeof_name_to_type(&text).unwrap_or(current)
-            } else {
-                remove_typeof_from_type(&current, &text)
-            };
-            self.current_scope().flow_types.insert(symbol, narrowed);
-        }
-    }
-
-    fn apply_instanceof_narrowing(&mut self, expr: &BinaryExpression, truthy: bool) {
-        // Falsy branch of `instanceof` doesn't pin down a precise type generically so
-        // only narrow the truthy side.
-        if !truthy {
-            return;
-        }
-        let (Some(lhs), Some(rhs)) = (expr.lhs(), expr.rhs()) else {
-            return;
-        };
-        let Some(symbol) = self.condition_symbol(&lhs) else {
-            return;
-        };
-
-        // rhs was already resolved during normal expr collection of the binary
-        // expression, so pull its recorded type instead of re-evaluating it.
-        let class_type = self.type_at(rhs.syntax().text_range());
-        let Ok(class_id) = class_type.to_class() else {
-            return;
-        };
-
-        self.current_scope()
-            .flow_types
-            .insert(symbol, Type::Primitive(Primitive::Instance(Some(class_id))));
-    }
-
-    fn apply_truthy_narrowing(&mut self, expr: &Expr, truthy: bool) {
-        let Some(symbol) = self.condition_symbol(expr) else {
-            return;
-        };
-        let current = self.symbol_type_at(symbol, expr.syntax().text_range().end());
-
-        let narrowed = if truthy {
-            remove_falsy_from_type(&current)
-        } else {
-            remove_truthy_from_type(&current)
-        };
-        self.current_scope().flow_types.insert(symbol, narrowed);
     }
 
     fn literal_string_text(&mut self, expr: &Expr) -> Option<Box<str>> {
@@ -5474,17 +5547,22 @@ impl<'db> Resolver<'db> {
                     return right_kind;
                 }
 
-                let new = self.update_type(
-                    &self.get(symbol).typ.clone(),
-                    self.get(symbol).is_type_explicit,
-                    right,
-                    CheckTypeSource::Variable,
-                );
+                let is_explicit = self.get(symbol).is_type_explicit;
+                let declared = self.get(symbol).typ.clone();
+                let assigned = right.kind.clone();
+                let new =
+                    self.update_type(&declared, is_explicit, right, CheckTypeSource::Variable);
 
                 if let Some(symbol) = self.get_mut(symbol) {
                     symbol.typ = new.clone();
                 }
-                self.current_scope().flow_types.insert(symbol, new);
+
+                let flow = if is_explicit {
+                    self.narrow_to_assigned(&new, &assigned)
+                } else {
+                    assigned.add_any()
+                };
+                self.apply_narrowing(symbol, expr_range.end(), flow);
             }
             Some(AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -5716,12 +5794,26 @@ impl<'db> Resolver<'db> {
     }
 
     fn logical_operator(&mut self, expr: &BinaryExpression) -> ExpressionKind {
-        let (left, right) = self.extract_lhs_and_rhs(expr);
+        let is_and = matches!(expr.operator(), Some((BinaryOperator::LogicalAnd, _)));
 
-        ExpressionKind::Literal(merge_types(
-            &left.map_or(Type::ANY, |l| l.kind),
-            &right.map_or(Type::ANY, |r| r.kind),
-        ))
+        // lhs first: the rhs is only evaluated under the lhs's outcome.
+        let lhs_expr = expr.lhs();
+        let left = lhs_expr.as_ref().map(|l| self.expr_to_type_with_range(l));
+        let right = expr
+            .rhs()
+            .map(|r| self.narrowed_expr(lhs_expr.as_ref(), is_and, &r));
+
+        let left_kind = left.map_or(Type::ANY, |l| l.kind);
+        let right_kind = right.map_or(Type::ANY, |r| r.kind);
+
+        // Squirrel's `||` yields an operand, not a bool: `x || 5` is never null.
+        let left_kind = if is_and {
+            left_kind
+        } else {
+            remove_falsy_from_type(&left_kind)
+        };
+
+        ExpressionKind::Literal(merge_types(&left_kind, &right_kind))
     }
 
     fn arithmetic_operator(
@@ -5769,7 +5861,7 @@ impl<'db> Resolver<'db> {
                 self.new_reference(name_range, symbol);
                 let typ = self.arithmetic(
                     &TypeWithRange {
-                        kind: self.get(symbol).typ.clone(),
+                        kind: self.symbol_type_at(symbol, expr_range.start()),
                         range: name_range,
                     },
                     &right,
@@ -5807,17 +5899,26 @@ impl<'db> Resolver<'db> {
                     return Some(typ);
                 }
 
+                let is_explicit = self.get(symbol).is_type_explicit;
+                let declared = self.get(symbol).typ.clone();
+                let assigned = right.kind.clone();
                 let new = self.update_type(
-                    &self.get(symbol).typ.clone(),
-                    self.get(symbol).is_type_explicit,
+                    &declared,
+                    is_explicit,
                     type_with_range,
                     CheckTypeSource::Variable,
                 );
 
-                if let Some(symbol) = self.get_mut(symbol) {
-                    symbol.typ = new.clone();
+                if let Some(s) = self.get_mut(symbol) {
+                    s.typ = new.clone();
                 }
-                self.current_scope().flow_types.insert(symbol, new);
+                let flow = if is_explicit {
+                    self.narrow_to_assigned(&new, &assigned)
+                } else {
+                    assigned.add_any()
+                };
+                self.apply_narrowing(symbol, expr_range.end(), flow);
+
                 Some(typ)
             }
             Some(AssignmentLeftHandSide::NonStringName {
@@ -5870,19 +5971,34 @@ impl<'db> Resolver<'db> {
     }
 
     fn conditional_expression(&mut self, expr: &ConditionalExpression) -> ExpressionKind {
-        if let Some(expr) = expr.condition() {
-            self.collect_expr(&expr);
+        let condition = expr.condition();
+        let mut then_type = Type::ANY;
+        let mut else_type = Type::ANY;
+        if let Some(condition) = &condition {
+            let range = condition.syntax().text_range();
+            let flow_stack_index = self.flow_stack.len();
+
+            self.collect_expr(condition);
+            if let Some(then_expr) = expr.then_branch().and_then(|b| b.expression()) {
+                let then_range = then_expr.syntax().text_range();
+                let flow_stack_index = self.flow_stack.len();
+
+                self.apply_condition_narrowing(condition, true, then_range.start());
+                then_type = self.expr_to_type(&then_expr);
+
+                self.erase_changes(flow_stack_index, then_range);
+
+                self.apply_condition_narrowing(condition, false, then_range.end());
+            } else {
+                self.apply_condition_narrowing(condition, false, range.end());
+            }
+
+            if let Some(else_expr) = expr.else_branch().and_then(|b| b.expression()) {
+                else_type = self.expr_to_type(&else_expr);
+            }
+
+            self.erase_changes(flow_stack_index, expr.syntax().text_range());
         }
-
-        let then_type = expr
-            .then_branch()
-            .and_then(|b| b.expression())
-            .map_or(Type::ANY, |expr| self.expr_to_type(&expr));
-
-        let else_type = expr
-            .else_branch()
-            .and_then(|b| b.expression())
-            .map_or(Type::ANY, |expr| self.expr_to_type(&expr));
 
         ExpressionKind::Literal(merge_types(&then_type, &else_type))
     }
@@ -6470,176 +6586,48 @@ fn parent_doc(node: &SyntaxNode) -> Option<DocComment> {
                     LocalVariableDeclaration::cast(parent.parent()?)?.doc())
 }
 
-fn is_null_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(expr) => expr
-            .token()
-            .and_then(|(kind, _)| match kind {
-                LiteralExpressionKind::Null => Some(()),
-                _ => None,
-            })
-            .is_some(),
-        _ => false,
-    }
-}
-
-fn remove_null_from_type(typ: &Type) -> Type {
-    match typ {
-        Type::Primitive(Primitive::Null | Primitive::Any) => Type::ANY,
-        Type::Union(union) => {
-            let mut primitives = Vec::with_capacity(union.primitives.len());
-            for primitive in union.primitives.iter() {
-                if !matches!(primitive, Primitive::Null) {
-                    primitives.push(*primitive);
-                }
-            }
-
-            match primitives.as_slice() {
-                [] => Type::ANY,
-                [primitive] => Type::Primitive(*primitive),
-                _ => Type::Union(Union {
-                    flags: union.flags & !TypeFlags::NULL,
-                    primitives: primitives.into(),
-                }),
-            }
-        }
-        _ => typ.clone(),
-    }
-}
-
-fn unwrap_parens(mut expr: Expr) -> Expr {
-    while let Expr::Parenthesised(paren) = &expr {
-        let Some(inner) = paren.inner() else { break };
-        expr = inner;
-    }
-    expr
-}
-
-/// If either side of an equality is `typeof <operand>`, returns `(operand, other_side)`.
-fn typeof_pair(lhs: Expr, rhs: Expr) -> Option<(Expr, Expr)> {
-    if let Expr::TypeOf(t) = unwrap_parens(lhs.clone()) {
-        return Some((t.operand()?, rhs));
-    }
-    if let Expr::TypeOf(t) = unwrap_parens(rhs) {
-        return Some((t.operand()?, lhs));
-    }
-    None
-}
-
-fn typeof_name_to_type(text: &str) -> Option<Type> {
-    Some(match text {
-        "null" => Type::NULL,
-        "integer" => Type::INTEGER,
-        "float" => Type::FLOAT,
-        "string" => Type::STRING,
-        "bool" => Type::BOOL,
-        "table" => Type::TABLE,
-        "array" => Type::ARRAY,
-        "class" => Type::CLASS,
-        "instance" => Type::INSTANCE,
-        "generator" => Type::GENERATOR,
-        "thread" => Type::THREAD,
-        "weakref" => Type::WEAKREF,
-        "native function" | "function" => Type::FUNCTION,
-        _ => return None,
-    })
-}
-
-fn primitive_matches_typeof(prim: &Primitive, text: &str) -> bool {
+fn is_numeric_literal(expr: &Expr) -> bool {
+    let Expr::Literal(lit) = expr else {
+        return false;
+    };
     matches!(
-        (prim, text),
-        (Primitive::Null, "null")
-            | (Primitive::Integer(_), "integer")
-            | (Primitive::Float(_), "float")
-            | (Primitive::String { .. }, "string")
-            | (Primitive::Bool(_), "bool")
-            | (Primitive::Table(_), "table")
-            | (Primitive::Array(_), "array")
-            | (Primitive::Class(_), "class")
-            | (Primitive::Instance(_), "instance")
-            | (Primitive::Generator(_), "generator")
-            | (Primitive::Thread(_), "thread")
-            | (Primitive::Weakref, "weakref")
-            | (Primitive::Function(_), "nativefunction" | "function")
+        lit.token(),
+        Some((
+            LiteralExpressionKind::DecimalInteger
+                | LiteralExpressionKind::OctalInteger
+                | LiteralExpressionKind::HexInteger
+                | LiteralExpressionKind::Character
+                | LiteralExpressionKind::Float,
+            _
+        ))
     )
 }
 
-fn remove_typeof_from_type(typ: &Type, text: &str) -> Type {
-    match typ {
-        Type::Primitive(prim) if primitive_matches_typeof(prim, text) => Type::ANY,
-        Type::Union(union) => {
-            let primitives: Vec<_> = union
-                .primitives
-                .iter()
-                .copied()
-                .filter(|p| !primitive_matches_typeof(p, text))
-                .collect();
-            rebuild_union(primitives)
+fn is_literal(expr: &Expr) -> bool {
+    match expr {
+        Expr::Literal(lit) => matches!(
+            lit.token(),
+            Some((
+                LiteralExpressionKind::DecimalInteger
+                    | LiteralExpressionKind::OctalInteger
+                    | LiteralExpressionKind::HexInteger
+                    | LiteralExpressionKind::Character
+                    | LiteralExpressionKind::Float
+                    | LiteralExpressionKind::String
+                    | LiteralExpressionKind::VerbatimString
+                    | LiteralExpressionKind::True
+                    | LiteralExpressionKind::False,
+                _
+            ))
+        ),
+        // Only a literal number may be negated; "-x" for a non-literal, or negating
+        // a string/bool, is not a constant scalar
+        Expr::PrefixUnary(unary) => {
+            matches!(unary.operator(), Some((PrefixUnaryOperator::Negation, _)))
+                && unary
+                    .operand()
+                    .is_some_and(|operand| is_numeric_literal(&operand))
         }
-        _ => typ.clone(),
-    }
-}
-
-fn is_falsy_primitive(prim: &Primitive) -> bool {
-    matches!(
-        prim,
-        Primitive::Null | Primitive::Bool(Some(false)) | Primitive::Integer(Some(0))
-    ) || matches!(prim, Primitive::Float(Some(f)) if *f == 0.0) // covers -0.0 too
-}
-
-fn remove_falsy_from_type(typ: &Type) -> Type {
-    match typ {
-        Type::Primitive(prim) if is_falsy_primitive(prim) => Type::ANY,
-        Type::Union(union) => {
-            let primitives = union
-                .primitives
-                .iter()
-                .filter_map(|p| match p {
-                    _ if is_falsy_primitive(p) => None,
-                    // known-falsy-or-not scalars collapse to their nonzero/true state
-                    Primitive::Bool(None) => Some(Primitive::Bool(Some(true))),
-                    Primitive::Integer(None) => Some(Primitive::Integer(None)), // can't pin to nonzero
-                    Primitive::Float(None) => Some(Primitive::Float(None)),
-                    other => Some(*other),
-                })
-                .collect();
-            rebuild_union(primitives)
-        }
-        _ => typ.clone(),
-    }
-}
-
-fn remove_truthy_from_type(typ: &Type) -> Type {
-    match typ {
-        Type::Primitive(prim) if is_falsy_primitive(prim) => Type::ANY,
-        Type::Union(union) => {
-            let primitives = union
-                .primitives
-                .iter()
-                .filter_map(|p| match p {
-                    _ if !is_falsy_primitive(p) => None,
-                    // known-falsy-or-not scalars collapse to their nonzero/true state
-                    Primitive::Bool(None) => Some(Primitive::Bool(Some(false))),
-                    Primitive::Integer(None) => Some(Primitive::Integer(Some(0))),
-                    Primitive::Float(None) => Some(Primitive::Float(Some(0.0))),
-                    other => Some(*other),
-                })
-                .collect();
-            rebuild_union(primitives)
-        }
-        _ => typ.clone(),
-    }
-}
-
-fn rebuild_union(primitives: Vec<Primitive>) -> Type {
-    match primitives.as_slice() {
-        [] => Type::ANY,
-        [p] => Type::Primitive(*p),
-        _ => Type::Union(Union {
-            flags: primitives
-                .iter()
-                .fold(TypeFlags::empty(), |f, p| f | p.type_flags()),
-            primitives: primitives.into(),
-        }),
+        _ => false,
     }
 }
