@@ -34,7 +34,7 @@ pub fn handle_go_to_type_definition<Db: VScriptDatabase>(
     };
 
     let symbol = ctx.get(symbol_id);
-    let Some(type_id) = ctx.type_to_symbol(&symbol.typ) else {
+    let Some(type_id) = ctx.type_to_symbol(&symbol.ty) else {
         return Ok(None);
     };
 

@@ -27,9 +27,9 @@ use sq_3_parser::{
 use string_literals::CLASSNAMES_TO_CLASSES;
 
 use crate::{
-    Diagnostic, DiagnosticSeverity, ExpressionKind, File, FindSymbol, FunctionBack, FunctionData,
-    FunctionFlags, FunctionIdResolution, ImportMembers, NullableExprKind, ParamsState, Source,
-    SourceSymbol, TypeWithRange, UnreachableCode, UnusedVariables, VScriptDatabase,
+    Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionBack, FunctionData, FunctionFlags,
+    FunctionIdResolution, ImportMembers, ParamsState, Source, SourceSymbol, TypeWithRange,
+    UnusedVariables, VScriptDatabase,
     arena::{
         AllowedFlowStatements, ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId,
         FunctionId, GeneratorId, ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData,
@@ -41,33 +41,35 @@ use crate::{
     enum_::EnumData,
     function::FunctionImpl,
     generator::GeneratorData,
-    resolver::narrowing::{FlowTypes, remove_falsy_from_type},
+    resolver::narrowing::remove_falsy_from_type,
     symbol::{
         HasTypeFlags, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind,
         SymbolTable, ToPrimitiveError, Type, TypeFlags, Union, insert_symbol, merge_types,
     },
     table::TableData,
+    token_name_range,
 };
 
 macro_rules! dispatch_union {
     // For methods returning Option<T>
-    ($self:ident, $operand:expr, $error_keyword:expr, $single_method:ident $(, $extra:expr)*) => {{
-        match &$operand.kind {
+    ($self:ident, $env: expr,  $operand:expr, $error_keyword:expr, $single_method:ident $(, $extra:expr)*) => {{
+        match &$operand.0 {
             Type::Never => {
-                $self.no_support("never", $error_keyword, $operand.range);
+                $self.no_support("never", $error_keyword, $operand.1);
                 None
             }
             Type::Enum(_) => {
-                $self.no_support("enum", $error_keyword, $operand.range);
+                $self.no_support("enum", $error_keyword, $operand.1);
                 None
             }
-            Type::Primitive(prim) => $self.$single_method( prim.clone(), $operand.range, $($extra,)* true),
+            Type::Primitive(prim) => $self.$single_method($env, prim.clone(), $operand.1, $($extra,)* true),
             Type::Union(union) =>  {
                 let mut merged: Option<Type> = None;
                 for prim in union.primitives.iter() {
                     if let Some(result) = $self.$single_method(
+                        $env,
                         prim.clone(),
-                        $operand.range,
+                        $operand.1,
                         $($extra,)*
                         false,
                     ) {
@@ -78,7 +80,7 @@ macro_rules! dispatch_union {
                     }
                 }
                 if merged.is_none() && union.is_strict() {
-                    $self.no_support(&$self.type_to_str(&$operand.kind), $error_keyword, $operand.range);
+                    $self.no_support(&$self.type_to_str(&$operand.0), $error_keyword, $operand.1);
                 }
                 merged
             }
@@ -106,7 +108,7 @@ enum AssignmentLeftHandSide {
         expr_range: TextRange,
         name: TypeWithRange,
     },
-    Invalid(NullableExprKind),
+    Invalid(Type),
 }
 
 const fn to_operand_and_arguments(
@@ -115,18 +117,8 @@ const fn to_operand_and_arguments(
     name_range: TextRange,
     argument: TypeWithRange,
 ) -> (TypeWithRange, [TypeWithRange; 2]) {
-    let operand = TypeWithRange {
-        kind: parent,
-        range: expr_range,
-    };
-
-    let arguments = [
-        TypeWithRange {
-            kind: Type::STRING,
-            range: name_range,
-        },
-        argument,
-    ];
+    let operand = TypeWithRange(parent, expr_range);
+    let arguments = [TypeWithRange(Type::STRING, name_range), argument];
 
     (operand, arguments)
 }
@@ -142,17 +134,6 @@ fn lhs_container(lhs: Option<&AssignmentLeftHandSide>) -> Option<Container> {
     };
 
     parent.find(|prim| Container::try_from(prim).ok())
-}
-
-impl From<&AssignmentLeftHandSide> for NullableExprKind {
-    fn from(value: &AssignmentLeftHandSide) -> Self {
-        match value {
-            AssignmentLeftHandSide::Exists { symbol, .. } => Some(ExpressionKind::Symbol(*symbol)),
-            AssignmentLeftHandSide::Invalid(key) => key.clone(),
-            AssignmentLeftHandSide::CanCreate { .. }
-            | AssignmentLeftHandSide::NonStringName { .. } => None,
-        }
-    }
 }
 
 fn get_name<T: HasName>(node: &T) -> Option<(TextRange, Box<str>)> {
@@ -219,23 +200,59 @@ enum FunctionContainerError {
 #[derive(Debug, Default)]
 struct SymbolDocInfo {
     description: Option<String>,
-    typ: Option<Type>,
+    ty: Option<Type>,
     flags: SymbolFlags,
     range: TextRange,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-enum DeadCodeStatus {
-    #[default]
-    NotDead,
-    DeadNotReported,
-    DeadReported,
+#[derive(Debug, Clone, PartialEq)]
+struct Env {
+    narrowed: FxHashMap<SymbolId, Type>,
+    reachable: bool,
 }
 
-impl DeadCodeStatus {
-    fn is_dead(self) -> bool {
-        self != Self::NotDead
+impl Env {
+    fn new() -> Self {
+        Self {
+            narrowed: FxHashMap::default(),
+            reachable: true,
+        }
     }
+
+    fn unreachable() -> Self {
+        Self {
+            narrowed: FxHashMap::default(),
+            reachable: false,
+        }
+    }
+}
+
+enum SpecialScopeCtx {
+    Switch {
+        breaks: Vec<Env>,
+    },
+    Loop {
+        breaks: Vec<Env>,
+        continues: Vec<Env>,
+    },
+}
+
+impl SpecialScopeCtx {
+    const fn new(is_loop: bool) -> Self {
+        if is_loop {
+            Self::Loop {
+                breaks: Vec::new(),
+                continues: Vec::new(),
+            }
+        } else {
+            Self::Switch { breaks: Vec::new() }
+        }
+    }
+}
+
+struct LoopOutcome {
+    back_edge: Env,
+    exit: Env,
 }
 
 struct BreakTarget {
@@ -243,7 +260,7 @@ struct BreakTarget {
     snapshots: Vec<FxHashMap<SymbolId, Type>>,
 }
 
-pub struct Resolver<'db> {
+pub struct Analyser<'db> {
     db: &'db dyn VScriptDatabase,
     file: File,
 
@@ -261,9 +278,7 @@ pub struct Resolver<'db> {
     /// be acquired via .`execution_container()`
     container: Container,
 
-    allowed_flow: AllowedFlowStatements,
-    break_targets: Vec<BreakTarget>,
-    dead_code_status: DeadCodeStatus,
+    special_scopes: Vec<SpecialScopeCtx>,
 
     function: Option<Idx<FunctionData>>,
     /// Persists for the lifetime of the resolver - a function's trace gets checked
@@ -280,10 +295,7 @@ pub struct Resolver<'db> {
     pending_functions: Vec<Idx<FunctionData>>,
     pending_signature_checks: Vec<(FunctionId, FunctionId, TextRange)>,
 
-    flow_types: FlowTypes,
-    flow_stack: Vec<SymbolId>,
-
-    range_to_expr: FxHashMap<TextRange, ExpressionKind>,
+    range_to_type: FxHashMap<TextRange, Type>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
     doc_to_symbol: FxHashMap<TextRange, SymbolId>,
     symbol_to_ranges: FxHashMap<SymbolId, FxHashSet<TextRange>>,
@@ -292,7 +304,7 @@ pub struct Resolver<'db> {
     extensions: FxHashMap<ImportTarget, SymbolTable>,
 }
 
-impl Source for Resolver<'_> {
+impl Source for Analyser<'_> {
     fn file(&self) -> File {
         self.file
     }
@@ -325,8 +337,8 @@ impl Source for Resolver<'_> {
         TableId::new(self.file, self.const_table)
     }
 
-    fn range_to_expr(&self) -> &FxHashMap<TextRange, ExpressionKind> {
-        &self.range_to_expr
+    fn range_to_type(&self) -> &FxHashMap<TextRange, Type> {
+        &self.range_to_type
     }
 
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
@@ -361,13 +373,9 @@ impl Source for Resolver<'_> {
     fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
         &self.extensions
     }
-
-    fn flow_types(&self) -> &FlowTypes {
-        &self.flow_types
-    }
 }
 
-impl<'db> Resolver<'db> {
+impl<'db> Analyser<'db> {
     pub fn symbol_from_source_file(
         db: &'db dyn VScriptDatabase,
         file: File,
@@ -423,9 +431,7 @@ impl<'db> Resolver<'db> {
             imports,
             scope,
             container,
-            allowed_flow: AllowedFlowStatements::empty(),
-            dead_code_status: DeadCodeStatus::default(),
-            break_targets: Vec::new(),
+            special_scopes: Vec::new(),
             arena,
             source_table,
             const_table,
@@ -435,9 +441,7 @@ impl<'db> Resolver<'db> {
             resolved_once: FxHashSet::default(),
             pending_functions: Vec::new(),
             pending_signature_checks: Vec::new(),
-            flow_types: FlowTypes::default(),
-            flow_stack: Vec::new(),
-            range_to_expr: FxHashMap::default(),
+            range_to_type: FxHashMap::default(),
             range_to_symbol: FxHashMap::default(),
             doc_to_symbol: FxHashMap::default(),
             symbol_to_ranges: FxHashMap::default(),
@@ -445,13 +449,14 @@ impl<'db> Resolver<'db> {
             extensions: FxHashMap::default(),
         };
 
+        let mut env = Env::new();
         let mut is_native = false;
         if let Some(doc) = node.doc() {
             for tag in doc.tags() {
                 match tag {
                     Tag::Native(_) => is_native = true,
                     Tag::Var(tag) => {
-                        this.var_tag(&tag);
+                        this.var_tag(&mut env, &tag);
                     }
                     _ => {}
                 }
@@ -459,7 +464,7 @@ impl<'db> Resolver<'db> {
         }
 
         for stmt in node.statements() {
-            this.collect_stmt(&stmt);
+            this.analyse_stmt(&mut env, &stmt);
         }
 
         assert_eq!(this.arena[this.scope].parent, None);
@@ -482,7 +487,7 @@ impl<'db> Resolver<'db> {
                 function_i += 1;
                 if let Some(trace) = this.traces.remove(&idx) {
                     let entry = DeferredFunctionEntry { idx, trace };
-                    this.resolve_function_doc(&entry, offset);
+                    this.resolve_function_doc(&mut env, &entry, offset);
                     this.resolve_deferred_function_entry(entry);
                 }
                 continue;
@@ -493,7 +498,7 @@ impl<'db> Resolver<'db> {
 
         let checks = std::mem::take(&mut this.pending_signature_checks);
         for (expected, actual, range) in checks {
-            this.check_function_signature(expected, actual, range);
+            this.check_function_signature(&mut env, expected, actual, range);
         }
 
         if !is_native && this.db.config().unused_variables != UnusedVariables::Off {
@@ -508,8 +513,7 @@ impl<'db> Resolver<'db> {
             const_table,
             root_table,
             source_table,
-            flow_types: this.flow_types,
-            range_to_expr: this.range_to_expr,
+            range_to_type: this.range_to_type,
             range_to_symbol: this.range_to_symbol,
             doc_to_symbol: this.doc_to_symbol,
             symbol_to_ranges: this.symbol_to_ranges,
@@ -547,13 +551,34 @@ impl<'db> Resolver<'db> {
             .or_insert_with(|| FxHashSet::from_iter([range]));
     }
 
-    fn symbol(&mut self, symbol: Symbol) -> SymbolId {
+    fn condition_symbol(&self, expr: &Expr) -> Option<SymbolId> {
+        match expr {
+            Expr::Name(name) => self.symbol_at(name.identifier()?.text_range()),
+            Expr::RootAccess(access) => self.symbol_at(get_name(access)?.0),
+            Expr::MemberAccess(access) => self.symbol_at(get_name(&access.member_part()?)?.0),
+            Expr::ElementAccess(access) => {
+                let Expr::Literal(lit) = access.index()?.expression()? else {
+                    return None;
+                };
+                let (kind, token) = lit.token()?;
+                if !matches!(
+                    kind,
+                    LiteralExpressionKind::String | LiteralExpressionKind::VerbatimString
+                ) {
+                    return None;
+                }
+                dbg!(self.symbol_at(token_name_range(&token)))
+            }
+            _ => None,
+        }
+    }
+
+    fn symbol(&mut self, env: &mut Env, symbol: Symbol) -> SymbolId {
         let name_range = symbol.name_range;
-        let typ = symbol.typ.clone();
         let id = if let Some(&id) = self.range_to_symbol.get(&name_range) {
             if let Some(existing) = self.get_mut(id) {
-                existing.typ = symbol.typ;
-                existing.is_type_explicit = symbol.is_type_explicit;
+                existing.ty = symbol.ty;
+                existing.explicit = symbol.explicit;
                 existing.flags = symbol.flags;
                 existing.description = symbol.description;
             }
@@ -562,14 +587,15 @@ impl<'db> Resolver<'db> {
             SymbolId::new(self.file, self.arena.alloc(symbol))
         };
 
-        self.apply_narrowing(id, name_range.start(), typ);
         self.new_reference(name_range, id);
+        env.narrowed.insert(id, self.get(id).ty.clone());
         id
     }
 
     #[allow(clippy::too_many_arguments)]
     fn symbol_with_info<T: HasDoc>(
         &mut self,
+        env: &mut Env,
         node: &T,
         kind: SymbolKind,
         name: Box<str>,
@@ -578,40 +604,44 @@ impl<'db> Resolver<'db> {
         fallback_type: Type,
         check_type: Option<(TypeWithRange, CheckTypeSource)>,
     ) -> SymbolId {
-        let sym_node = SyntaxNodePtr::new(node.syntax());
-        if let Some(info) = self.resolve_variable_doc(node, &name, name_range) {
-            let typ = info.typ.as_ref().map_or(fallback_type, |doc_type| {
-                check_type.map_or_else(
-                    || doc_type.clone(),
-                    |(expr_type, source)| {
-                        self.check_type(doc_type, &expr_type.kind, source, expr_type.range)
-                    },
-                )
-            });
-            let id = self.symbol(Symbol {
-                name: name.clone(),
-                kind,
-                name_range,
-                node: sym_node,
-                is_type_explicit: info.typ.is_some(),
-                typ,
-                description: info.description,
-                flags: extra_flags | info.flags,
-            });
-            self.doc_to_symbol.insert(info.range, id);
-            id
-        } else {
-            self.symbol(Symbol {
+        let syntax_node = SyntaxNodePtr::new(node.syntax());
+        let Some(doc) = node.doc() else {
+            return self.symbol(
+                env,
+                Symbol {
+                    name,
+                    kind,
+                    name_range,
+                    node: syntax_node,
+                    explicit: false,
+                    ty: fallback_type,
+                    description: None,
+                    flags: extra_flags,
+                },
+            );
+        };
+        let info = self.resolve_variable_doc(env, &doc, &name, name_range);
+        let typ = info.ty.as_ref().map_or(fallback_type, |doc_type| {
+            check_type.map_or_else(
+                || doc_type.clone(),
+                |(expr_type, source)| self.check_type(doc_type, &expr_type.0, source, expr_type.1),
+            )
+        });
+        let id = self.symbol(
+            env,
+            Symbol {
                 name,
                 kind,
                 name_range,
-                node: sym_node,
-                is_type_explicit: false,
-                typ: fallback_type,
-                description: None,
-                flags: extra_flags,
-            })
-        }
+                node: syntax_node,
+                explicit: info.ty.is_some(),
+                ty: typ,
+                description: info.description,
+                flags: extra_flags | info.flags,
+            },
+        );
+        self.doc_to_symbol.insert(info.range, id);
+        id
     }
 
     fn set_symbol(&mut self, typ: &Type, symbol: SymbolId) {
@@ -630,11 +660,11 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn class(&mut self, class: &impl IsClass) -> ClassId {
+    fn class(&mut self, env: &mut Env, class: &impl IsClass) -> ClassId {
         let expr = class.extends().and_then(|e| e.expression());
 
         let inherits = if let Some(expr) = expr {
-            let typ = self.expr_to_type(&expr);
+            let typ = self.analyse_expr(env, &expr);
             match typ.to_class() {
                 Ok(id) => Inherits::Yes(id),
                 Err(ToPrimitiveError::WrongType) => {
@@ -725,17 +755,13 @@ impl<'db> Resolver<'db> {
             locals: SymbolTable::default(),
             range,
             function: self.function,
-            allowed_flow: self.allowed_flow,
         });
     }
 
-    fn exit_scope(&mut self) -> DeadCodeStatus {
-        let save_status = self.dead_code_status;
-        self.dead_code_status = DeadCodeStatus::NotDead;
+    fn exit_scope(&mut self) {
         self.scope = self.arena[self.scope]
             .parent
             .expect("We shouldn't use exit_scope without enter_scope first");
-        save_status
     }
 
     fn execution_container(&self) -> Container {
@@ -872,7 +898,7 @@ impl<'db> Resolver<'db> {
         locals.or_else(consts).or_else(members).or_else(root)
     }
 
-    fn doc_type_single(&mut self, typ: &DocType, offset: TextSize) -> Option<Type> {
+    fn doc_type_single(&mut self, env: &mut Env, typ: &DocType, offset: TextSize) -> Option<Type> {
         Some(match typ {
             DocType::Name(name) => {
                 let identifier = name.identifier()?;
@@ -911,7 +937,7 @@ impl<'db> Resolver<'db> {
                                 return Some(Type::ANY);
                             };
 
-                            let Ok(id) = self.symbol_type_at(id, offset).to_class() else {
+                            let Ok(id) = self.symbol_value(env, id).to_class() else {
                                 return Some(Type::ANY);
                             };
 
@@ -927,22 +953,31 @@ impl<'db> Resolver<'db> {
                 typ
             }
             DocType::Array(array) => {
-                let typ = self.doc_type(array.types(), offset).unwrap_or(Type::ANY);
+                let typ = self
+                    .doc_type(env, array.types(), offset)
+                    .unwrap_or(Type::ANY);
                 Type::Primitive(Primitive::Array(Some(self.array(typ))))
             }
             DocType::Function(func) => {
-                let id = self.doc_function_signature(func, offset);
+                let id = self.doc_function_signature(env, func, offset);
                 Type::Primitive(Primitive::Function(Some(id)))
             }
         })
     }
 
-    fn doc_function_signature(&mut self, func: &DocTypeFunction, offset: TextSize) -> FunctionId {
+    fn doc_function_signature(
+        &mut self,
+        env: &mut Env,
+        func: &DocTypeFunction,
+        offset: TextSize,
+    ) -> FunctionId {
         let idx = self.arena.alloc(FunctionData::default());
         let mut params_state = ParamsState::NoDefault;
 
         for (count, param) in func.parameters().enumerate() {
-            let typ = self.doc_type(param.types(), offset).unwrap_or(Type::ANY);
+            let typ = self
+                .doc_type(env, param.types(), offset)
+                .unwrap_or(Type::ANY);
 
             let (name_range, name) = param.identifier().map_or_else(
                 || {
@@ -956,16 +991,19 @@ impl<'db> Resolver<'db> {
 
             if param.ellipsis_token().is_some() {
                 let array = self.array(typ);
-                let symbol = self.symbol(Symbol {
-                    name,
-                    typ: Type::Primitive(Primitive::Array(Some(array))),
-                    kind: SymbolKind::SignatureParameter,
-                    name_range,
-                    node: SyntaxNodePtr::new(param.syntax()),
-                    description: None,
-                    flags: SymbolFlags::default(),
-                    is_type_explicit: true,
-                });
+                let symbol = self.symbol(
+                    env,
+                    Symbol {
+                        name,
+                        ty: Type::Primitive(Primitive::Array(Some(array))),
+                        kind: SymbolKind::SignatureParameter,
+                        node: SyntaxNodePtr::new(param.syntax()),
+                        name_range,
+                        description: None,
+                        flags: SymbolFlags::default(),
+                        explicit: true,
+                    },
+                );
 
                 if matches!(params_state, ParamsState::VarArgs(_, _)) {
                     self.diagnostics.push(Diagnostic {
@@ -980,16 +1018,19 @@ impl<'db> Resolver<'db> {
                 continue;
             }
 
-            let symbol = self.symbol(Symbol {
-                name,
-                typ,
-                kind: SymbolKind::SignatureParameter,
-                name_range,
-                node: SyntaxNodePtr::new(param.syntax()),
-                description: None,
-                flags: SymbolFlags::default(),
-                is_type_explicit: true,
-            });
+            let symbol = self.symbol(
+                env,
+                Symbol {
+                    name,
+                    ty: typ,
+                    kind: SymbolKind::SignatureParameter,
+                    name_range,
+                    node: SyntaxNodePtr::new(param.syntax()),
+                    description: None,
+                    flags: SymbolFlags::default(),
+                    explicit: true,
+                },
+            );
 
             self.arena[idx].params.push(symbol);
 
@@ -1023,7 +1064,7 @@ impl<'db> Resolver<'db> {
         self.arena[idx].params_state = params_state;
 
         let back = func.ret().map_or(FunctionBack::Return(Type::NULL), |ret| {
-            let ret_type = self.doc_type(ret.types(), offset).unwrap_or(Type::ANY);
+            let ret_type = self.doc_type(env, ret.types(), offset).unwrap_or(Type::ANY);
             match ret.arrow_token() {
                 Some((ArrowKind::Generator, _)) => FunctionBack::Yield(ret_type),
                 _ => FunctionBack::Return(ret_type),
@@ -1036,14 +1077,15 @@ impl<'db> Resolver<'db> {
 
     fn doc_type(
         &mut self,
+        env: &mut Env,
         mut types: impl Iterator<Item = DocType>,
         offset: TextSize,
     ) -> Option<Type> {
         let first = types.next()?;
 
-        let mut last_type = self.doc_type_single(&first, offset);
+        let mut last_type = self.doc_type_single(env, &first, offset);
         for typ in types {
-            let Some(next_type) = self.doc_type_single(&typ, offset) else {
+            let Some(next_type) = self.doc_type_single(env, &typ, offset) else {
                 continue;
             };
 
@@ -1112,10 +1154,8 @@ impl<'db> Resolver<'db> {
                 };
 
                 if literal.file() == self.file {
-                    self.range_to_expr.insert(
-                        self.get(literal).range,
-                        ExpressionKind::Literal(Type::Primitive(prim)),
-                    );
+                    self.range_to_type
+                        .insert(self.get(literal).range, Type::Primitive(prim));
                 }
 
                 Some(prim)
@@ -1344,15 +1384,15 @@ impl<'db> Resolver<'db> {
         check: CheckTypeSource,
     ) -> Type {
         if is_type_explicit {
-            self.check_type(current, &new.kind, check, new.range)
+            self.check_type(current, &new.0, check, new.1)
         } else {
             let flags = current.type_flags();
             if flags == TypeFlags::ANY_OR_NULL {
-                new.kind.add_any()
+                new.0.add_any()
             } else if flags == TypeFlags::NULL {
-                new.kind
+                new.0
             } else {
-                merge_types(current, &new.kind)
+                merge_types(current, &new.0)
             }
         }
     }
@@ -1420,6 +1460,7 @@ impl<'db> Resolver<'db> {
     /// value, or an argument passed where `expected` is a parameter's type).
     fn check_function_signature(
         &mut self,
+        env: &Env,
         expected: FunctionId,
         actual: FunctionId,
         error_range: TextRange,
@@ -1477,8 +1518,8 @@ impl<'db> Resolver<'db> {
 
             // Contravariant: the caller will pass `exp` values in; `act`'s
             // declared param type must be able to accept them.
-            let exp_typ = self.get(exp_param).typ.clone();
-            let act_typ = self.symbol_type_at(act_param, error_range.start());
+            let exp_typ = self.get(exp_param).ty.clone();
+            let act_typ = self.symbol_value(env, act_param);
             if !self.type_accepts(&act_typ, &exp_typ) {
                 self.diagnostics.push(Diagnostic {
                 message: format!(
@@ -1542,6 +1583,7 @@ impl<'db> Resolver<'db> {
     }
     fn collect_params(
         &mut self,
+        env: &mut Env,
         idx: Idx<FunctionData>,
         parameters: impl Iterator<Item = Parameter>,
         expected: Option<FunctionId>,
@@ -1557,7 +1599,7 @@ impl<'db> Resolver<'db> {
                             continue;
                         };
 
-                        self.collect_expr(&expr);
+                        self.analyse_expr(env, &expr);
                         continue;
                     };
 
@@ -1585,9 +1627,10 @@ impl<'db> Resolver<'db> {
 
                         let fallback_typ = expected
                             .and_then(|sig| self.get(sig).params.get(count).copied())
-                            .map_or(Type::ANY, |sym| self.get(sym).typ.clone());
+                            .map_or(Type::ANY, |sym| self.get(sym).ty.clone());
 
                         let id = self.symbol_with_info(
+                            env,
                             &var,
                             SymbolKind::Local(LocalKind::Parameter),
                             name.clone(),
@@ -1603,7 +1646,7 @@ impl<'db> Resolver<'db> {
                         continue;
                     };
 
-                    let expr_type = self.expr_to_type_with_range(&expr);
+                    let expr_type = self.analyse_expr_with_range(env, &expr);
                     raw_param_types.push(Some(expr_type.clone()));
 
                     // We don't know for sure whether default value is of the only type the parameter
@@ -1615,9 +1658,10 @@ impl<'db> Resolver<'db> {
                     // abc(null) // This causes the function body to error
                     // abc(GetListenServerHost())
                     // ```
-                    let typ = expr_type.kind.add_any();
+                    let typ = expr_type.0.add_any();
 
                     let id = self.symbol_with_info(
+                        env,
                         &var,
                         SymbolKind::Local(LocalKind::Parameter),
                         name.clone(),
@@ -1650,16 +1694,19 @@ impl<'db> Resolver<'db> {
                 Parameter::Ellipsis(var_args) => match params_state {
                     ParamsState::NoDefault => {
                         let array = self.array(Type::ANY);
-                        let symbol = self.symbol(Symbol {
-                            name: "vargv".into(),
-                            node: SyntaxNodePtr::new(var_args.syntax()),
-                            typ: Type::Primitive(Primitive::Array(Some(array))),
-                            kind: SymbolKind::Local(LocalKind::VariedArgs),
-                            name_range: var_args.syntax().text_range(),
-                            description: None,
-                            flags: SymbolFlags::default(),
-                            is_type_explicit: false,
-                        });
+                        let symbol = self.symbol(
+                            env,
+                            Symbol {
+                                name: "vargv".into(),
+                                ty: Type::Primitive(Primitive::Array(Some(array))),
+                                kind: SymbolKind::Local(LocalKind::VariedArgs),
+                                name_range: var_args.syntax().text_range(),
+                                node: SyntaxNodePtr::new(var_args.syntax()),
+                                description: None,
+                                flags: SymbolFlags::default(),
+                                explicit: false,
+                            },
+                        );
 
                         insert_symbol(&mut self.current_scope().locals, "vargv".into(), symbol);
                         params_state = ParamsState::VarArgs(count, symbol);
@@ -1691,6 +1738,7 @@ impl<'db> Resolver<'db> {
 
     fn call_metamethod_primitive(
         &mut self,
+        env: &mut Env,
         callable: Primitive,
         range: TextRange,
         metamethod: &str,
@@ -1732,11 +1780,9 @@ impl<'db> Resolver<'db> {
                 };
 
                 self.callable(
+                    env,
                     &Type::Primitive(callable),
-                    &TypeWithRange {
-                        kind: self.symbol_type_at(member, range.start()),
-                        range,
-                    },
+                    &TypeWithRange(self.symbol_value(env, member), range),
                     arguments,
                 )
             }
@@ -1761,11 +1807,9 @@ impl<'db> Resolver<'db> {
                 };
 
                 self.callable(
+                    env,
                     &Type::Primitive(callable),
-                    &TypeWithRange {
-                        kind: self.symbol_type_at(member, range.start()),
-                        range,
-                    },
+                    &TypeWithRange(self.symbol_value(env, member), range),
                     arguments,
                 )
             }
@@ -1781,6 +1825,7 @@ impl<'db> Resolver<'db> {
 
     fn call_metamethod(
         &mut self,
+        env: &mut Env,
         operand: &TypeWithRange,
         metamethod: &str,
         arguments: &[TypeWithRange],
@@ -1788,15 +1833,16 @@ impl<'db> Resolver<'db> {
         should_error: bool,
         error_keyword: &str,
     ) -> Option<Type> {
-        match &operand.kind {
+        match &operand.0 {
             Type::Never => None,
             Type::Enum(_) => {
-                self.no_support("never", error_keyword, operand.range);
+                self.no_support("never", error_keyword, operand.1);
                 None
             }
             Type::Primitive(prim) => self.call_metamethod_primitive(
+                env,
                 *prim,
-                operand.range,
+                operand.1,
                 metamethod,
                 arguments,
                 should_error.then_some(error_keyword),
@@ -1804,20 +1850,16 @@ impl<'db> Resolver<'db> {
             Type::Union(union) => {
                 for prim in union.primitives.iter() {
                     if let Some(result) = self.call_metamethod_primitive(
-                        *prim,
-                        operand.range,
-                        metamethod,
-                        arguments,
-                        None,
+                        env, *prim, operand.1, metamethod, arguments, None,
                     ) {
                         return Some(result);
                     }
                 }
                 if should_error && union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&operand.kind),
+                        &self.type_to_str_generic(&operand.0),
                         error_keyword,
-                        operand.range,
+                        operand.1,
                     );
                 }
                 None
@@ -1827,6 +1869,7 @@ impl<'db> Resolver<'db> {
 
     fn new_slot_primitive(
         &mut self,
+        env: &mut Env,
         operand: Primitive,
         range: TextRange,
         arguments: &[TypeWithRange],
@@ -1843,12 +1886,13 @@ impl<'db> Resolver<'db> {
                 let Some(id) = id else {
                     return NewSlotResult::Allowed;
                 };
-                self.call_metamethod_primitive(operand, range, "_newslot", arguments, None);
+                self.call_metamethod_primitive(env, operand, range, "_newslot", arguments, None);
                 NewSlotResult::CanAdd(Container::Table(id))
             }
             _ => {
                 if self
                     .call_metamethod_primitive(
+                        env,
                         operand,
                         range,
                         "_newslot",
@@ -1867,21 +1911,28 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn new_slot(&mut self, operand: &TypeWithRange, arguments: &[TypeWithRange]) -> NewSlotResult {
-        match &operand.kind {
+    fn new_slot(
+        &mut self,
+        env: &mut Env,
+        operand: &TypeWithRange,
+        arguments: &[TypeWithRange],
+    ) -> NewSlotResult {
+        match &operand.0 {
             Type::Never => {
-                self.no_support("never", "new slot operator", operand.range);
+                self.no_support("never", "new slot operator", operand.1);
                 NewSlotResult::NotAllowed
             }
             Type::Enum(_) => {
-                self.no_support("enum", "new slot operator", operand.range);
+                self.no_support("enum", "new slot operator", operand.1);
                 NewSlotResult::NotAllowed
             }
-            Type::Primitive(prim) => self.new_slot_primitive(*prim, operand.range, arguments, true),
+            Type::Primitive(prim) => {
+                self.new_slot_primitive(env, *prim, operand.1, arguments, true)
+            }
             Type::Union(union) => {
                 let mut allowed = false;
                 for prim in union.primitives.iter() {
-                    match self.new_slot_primitive(*prim, operand.range, arguments, false) {
+                    match self.new_slot_primitive(env, *prim, operand.1, arguments, false) {
                         NewSlotResult::Allowed => allowed = true,
                         NewSlotResult::CanAdd(id) => return NewSlotResult::CanAdd(id),
                         NewSlotResult::NotAllowed => {}
@@ -1894,9 +1945,9 @@ impl<'db> Resolver<'db> {
 
                 if union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&operand.kind),
+                        &self.type_to_str_generic(&operand.0),
                         "new slot operator",
-                        operand.range,
+                        operand.1,
                     );
                 }
                 NewSlotResult::NotAllowed
@@ -1906,6 +1957,7 @@ impl<'db> Resolver<'db> {
 
     fn delete_primitive(
         &mut self,
+        env: &mut Env,
         operand: Primitive,
         range: TextRange,
         index: TypeWithRange,
@@ -1914,10 +1966,11 @@ impl<'db> Resolver<'db> {
         match operand {
             Primitive::Class(_) => Some(Type::default()),
             Primitive::Table(_) => Some(
-                self.call_metamethod_primitive(operand, range, "_delslot", &[index], None)
+                self.call_metamethod_primitive(env, operand, range, "_delslot", &[index], None)
                     .unwrap_or(Type::ANY),
             ),
             _ => self.call_metamethod_primitive(
+                env,
                 operand,
                 range,
                 "_delslot",
@@ -1927,9 +1980,15 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn delete(&mut self, operand: &TypeWithRange, index: &TypeWithRange) -> Option<Type> {
+    fn delete(
+        &mut self,
+        env: &mut Env,
+        operand: &TypeWithRange,
+        index: &TypeWithRange,
+    ) -> Option<Type> {
         dispatch_union!(
             self,
+            env,
             operand,
             "delete operator",
             delete_primitive,
@@ -1939,18 +1998,20 @@ impl<'db> Resolver<'db> {
 
     fn set_single(
         &mut self,
+        env: &mut Env,
         operand: Primitive,
         range: TextRange,
         arguments: &[TypeWithRange],
         should_error: bool,
     ) -> Option<Type> {
         match operand {
-            Primitive::Array(_) | Primitive::Class(_) => Some(arguments.last()?.kind.clone()),
+            Primitive::Array(_) | Primitive::Class(_) => Some(arguments.last()?.0.clone()),
             Primitive::Table(_) | Primitive::Instance(_) => Some(
-                self.call_metamethod_primitive(operand, range, "_set", arguments, None)
-                    .unwrap_or(arguments.last()?.kind.clone()),
+                self.call_metamethod_primitive(env, operand, range, "_set", arguments, None)
+                    .unwrap_or(arguments.last()?.0.clone()),
             ),
             _ => self.call_metamethod_primitive(
+                env,
                 operand,
                 range,
                 "_set",
@@ -1960,8 +2021,13 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn set(&mut self, operand: &TypeWithRange, arguments: &[TypeWithRange]) -> Option<Type> {
-        dispatch_union!(self, operand, "equals operator", set_single, arguments)
+    fn set(
+        &mut self,
+        env: &mut Env,
+        operand: &TypeWithRange,
+        arguments: &[TypeWithRange],
+    ) -> Option<Type> {
+        dispatch_union!(self, env, operand, "equals operator", set_single, arguments)
     }
 
     fn no_support(&mut self, repr: &str, keyword: &str, range: TextRange) {
@@ -1974,6 +2040,7 @@ impl<'db> Resolver<'db> {
 
     fn arithmetic_primitive(
         &mut self,
+        env: &mut Env,
         operand: Primitive,
         range: TextRange,
         with: &TypeWithRange,
@@ -1990,7 +2057,7 @@ impl<'db> Resolver<'db> {
         };
 
         let operand_flags = operand.type_flags();
-        let with_flags = with.kind.type_flags();
+        let with_flags = with.0.type_flags();
 
         if (operator == BinaryOperator::Add || operator == BinaryOperator::AddAssign)
             && (operand_flags.intersects(TypeFlags::STRING)
@@ -2015,7 +2082,7 @@ impl<'db> Resolver<'db> {
                 && !with_flags.intersects(TypeFlags::ANY)
             {
                 if should_error {
-                    self.no_support(&self.type_to_str_generic(&with.kind), keyword, with.range);
+                    self.no_support(&self.type_to_str_generic(&with.0), keyword, with.1);
                 }
                 return None;
             }
@@ -2023,7 +2090,7 @@ impl<'db> Resolver<'db> {
             // player: any
             // player.EyeAngles() * 30 will output integer
             // which is not correct and will lead us to error
-            return Some(with.kind.add_any());
+            return Some(with.0.add_any());
         }
 
         if operand_flags.intersects(TypeFlags::INTEGER) && with_flags.intersects(TypeFlags::INTEGER)
@@ -2045,6 +2112,7 @@ impl<'db> Resolver<'db> {
 
         if operand_flags.intersects(TypeFlags::TABLE_OR_INSTANCE) {
             self.call_metamethod_primitive(
+                env,
                 operand,
                 range,
                 metamethod,
@@ -2064,10 +2132,10 @@ impl<'db> Resolver<'db> {
                     &format!(
                         "{}' and '{}",
                         self.primitive_to_str_generic(&operand),
-                        self.type_to_str_generic(&with.kind)
+                        self.type_to_str_generic(&with.0)
                     ),
                     keyword,
-                    with.range,
+                    with.1,
                 );
             }
             Some(Type::Primitive(operand).add_any())
@@ -2076,12 +2144,14 @@ impl<'db> Resolver<'db> {
 
     fn arithmetic(
         &mut self,
+        env: &mut Env,
         operand: &TypeWithRange,
         with: &TypeWithRange,
         operator: BinaryOperator,
     ) -> Option<Type> {
         dispatch_union!(
             self,
+            env,
             operand,
             "arithmetic operations",
             arithmetic_primitive,
@@ -2092,17 +2162,15 @@ impl<'db> Resolver<'db> {
 
     fn iterable_primitive(
         &mut self,
+        env: &mut Env,
         iterable: Primitive,
         range: TextRange,
         should_error: bool,
     ) -> Option<(Type, Type)> {
         match iterable {
             Primitive::Table(_) => {
-                let arguments = [TypeWithRange {
-                    kind: Type::NULL,
-                    range,
-                }];
-                self.call_metamethod_primitive(iterable, range, "_nexti", &arguments, None);
+                let arguments = [TypeWithRange(Type::NULL, range)];
+                self.call_metamethod_primitive(env, iterable, range, "_nexti", &arguments, None);
                 Some((Type::STRING.add_any(), Type::ANY))
             }
             Primitive::Array(kind) => {
@@ -2116,12 +2184,10 @@ impl<'db> Resolver<'db> {
             Primitive::String { .. } => Some((Type::INTEGER, Type::INTEGER)),
             Primitive::Class(_) => Some((Type::STRING.add_any(), Type::ANY)),
             _ => {
-                let arguments = [TypeWithRange {
-                    kind: Type::NULL,
-                    range,
-                }];
+                let arguments = [TypeWithRange(Type::NULL, range)];
 
                 self.call_metamethod_primitive(
+                    env,
                     iterable,
                     range,
                     "_nexti",
@@ -2133,21 +2199,21 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn iterable(&mut self, iterable: &TypeWithRange) -> Option<(Type, Type)> {
-        match &iterable.kind {
+    fn iterable(&mut self, env: &mut Env, iterable: &TypeWithRange) -> Option<(Type, Type)> {
+        match &iterable.0 {
             Type::Never => {
-                self.no_support("never", "iterating", iterable.range);
+                self.no_support("never", "iterating", iterable.1);
                 None
             }
             Type::Enum(_) => {
-                self.no_support("enum", "iterating", iterable.range);
+                self.no_support("enum", "iterating", iterable.1);
                 None
             }
-            Type::Primitive(prim) => self.iterable_primitive(*prim, iterable.range, true),
+            Type::Primitive(prim) => self.iterable_primitive(env, *prim, iterable.1, true),
             Type::Union(union) => {
                 let mut merged: Option<(Type, Type)> = None;
                 for prim in union.primitives.iter() {
-                    if let Some((k, v)) = self.iterable_primitive(*prim, iterable.range, false) {
+                    if let Some((k, v)) = self.iterable_primitive(env, *prim, iterable.1, false) {
                         merged = Some(match merged {
                             None => (k, v),
                             Some((ek, ev)) => (merge_types(&ek, &k), merge_types(&ev, &v)),
@@ -2156,9 +2222,9 @@ impl<'db> Resolver<'db> {
                 }
                 if merged.is_none() && union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&iterable.kind),
+                        &self.type_to_str_generic(&iterable.0),
                         "iterating",
-                        iterable.range,
+                        iterable.1,
                     );
                 }
                 merged
@@ -2168,6 +2234,7 @@ impl<'db> Resolver<'db> {
 
     fn callable_primitive(
         &mut self,
+        env: &mut Env,
         callable: Primitive,
         range: TextRange,
         context: &Type,
@@ -2189,7 +2256,7 @@ impl<'db> Resolver<'db> {
                 };
 
                 if let Some(ref d) = data {
-                    self.resolve_function_doc(d, range.end());
+                    self.resolve_function_doc(env, d, range.end());
                 }
 
                 let mut params_changed = false;
@@ -2202,13 +2269,13 @@ impl<'db> Resolver<'db> {
                                     count + 1,
                                     self.get(id).params.len()
                                 ),
-                                range: argument.range,
+                                range: argument.1,
                                 ..Default::default()
                             });
                             continue;
                         };
 
-                        let vargv_typ = self.get(vargv).typ.clone();
+                        let vargv_typ = self.get(vargv).ty.clone();
 
                         let Type::Primitive(Primitive::Array(Some(array_id))) = vargv_typ else {
                             continue;
@@ -2217,7 +2284,7 @@ impl<'db> Resolver<'db> {
                         let old = self.get(array_id).kind.clone();
                         let new_typ = self.update_type(
                             &old,
-                            self.get(vargv).is_type_explicit,
+                            self.get(vargv).explicit,
                             argument,
                             CheckTypeSource::VarArgs,
                         );
@@ -2232,10 +2299,10 @@ impl<'db> Resolver<'db> {
                         continue;
                     };
 
-                    let old = self.get(param).typ.clone();
+                    let old = self.get(param).ty.clone();
                     let new = self.update_type(
                         &old,
-                        self.get(param).is_type_explicit,
+                        self.get(param).explicit,
                         argument,
                         CheckTypeSource::Parameter,
                     );
@@ -2245,7 +2312,7 @@ impl<'db> Resolver<'db> {
                     }
 
                     if let Some(param) = self.get_mut(param) {
-                        param.typ = new;
+                        param.ty = new;
                     }
                 }
 
@@ -2305,11 +2372,9 @@ impl<'db> Resolver<'db> {
                         .or_insert_with(|| FxHashSet::from_iter([range]));
 
                     self.callable(
+                        env,
                         context,
-                        &TypeWithRange {
-                            kind: self.get(id).typ.clone(),
-                            range,
-                        },
+                        &TypeWithRange(self.symbol_value(env, id), range),
                         arguments,
                     );
                 } else if !arguments.is_empty() {
@@ -2323,6 +2388,7 @@ impl<'db> Resolver<'db> {
                 Some(Type::Primitive(Primitive::Instance(Some(id))))
             }
             _ => self.call_metamethod_primitive(
+                env,
                 callable,
                 range,
                 "_call",
@@ -2334,12 +2400,14 @@ impl<'db> Resolver<'db> {
 
     fn callable(
         &mut self,
+        env: &mut Env,
         context: &Type,
         callable: &TypeWithRange,
         arguments: &[TypeWithRange],
     ) -> Option<Type> {
         dispatch_union!(
             self,
+            env,
             callable,
             "calling",
             callable_primitive,
@@ -2349,26 +2417,31 @@ impl<'db> Resolver<'db> {
     }
 
     fn check_constant(&mut self, expr: &Expr) {
-        if !is_literal(expr) {
-            self.diagnostics.push(Diagnostic {
+        match expr {
+            Expr::Literal(lit)
+                if lit
+                    .token()
+                    .is_none_or(|(k, _)| k != LiteralExpressionKind::Null) => {}
+            _ => self.diagnostics.push(Diagnostic {
                 message:
                     "Constant can only hold value of literal 'integer', 'float', 'string' or 'bool'"
                         .to_owned(),
                 range: expr.syntax().text_range(),
                 ..Default::default()
-            });
+            }),
         }
     }
 
     fn collect_function<T: IsFunction + Clone + 'static>(
         &mut self,
+        env: &mut Env,
         node: &T,
         expected: Option<FunctionId>,
     ) -> FunctionId {
         let bindenv = node
             .environment()
             .and_then(|e| e.expression())
-            .map(|env| (env.syntax().text_range(), self.expr_to_type(&env)))
+            .map(|e| (e.syntax().text_range(), self.analyse_expr(env, &e)))
             .and_then(|(range, typ)| {
                 if let Ok(container) = Container::try_from(&typ) {
                     Some(container)
@@ -2412,7 +2485,7 @@ impl<'db> Resolver<'db> {
         self.enter_scope(range);
 
         let raw_param_types = node.parameter_list().map_or_else(Vec::new, |param_list| {
-            self.collect_params(id.idx(), param_list.parameters(), expected)
+            self.collect_params(env, id.idx(), param_list.parameters(), expected)
         });
 
         self.pending_functions.push(id.idx());
@@ -2442,13 +2515,13 @@ impl<'db> Resolver<'db> {
         Some(DeferredFunctionEntry { idx, trace })
     }
 
-    fn resolve_variable_doc<T: HasDoc>(
+    fn resolve_variable_doc(
         &mut self,
-        node: &T,
+        env: &mut Env,
+        doc: &DocComment,
         name: &str,
         name_range: TextRange,
-    ) -> Option<SymbolDocInfo> {
-        let doc = node.doc()?;
+    ) -> SymbolDocInfo {
         let range = doc.syntax().text_range();
 
         let mut info = SymbolDocInfo {
@@ -2468,7 +2541,7 @@ impl<'db> Resolver<'db> {
                         continue;
                     };
 
-                    let Some(doc_type) = self.doc_type(typ.types(), offset) else {
+                    let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
                         continue;
                     };
 
@@ -2484,7 +2557,7 @@ impl<'db> Resolver<'db> {
                     //     CheckTypeSource::Variable,
                     // );
 
-                    info.typ = Some(doc_type);
+                    info.ty = Some(doc_type);
                 }
                 Tag::Const(_) => {
                     info.flags |= SymbolFlags::CONST;
@@ -2505,10 +2578,15 @@ impl<'db> Resolver<'db> {
             }
         }
 
-        Some(info)
+        info
     }
 
-    fn resolve_function_doc(&mut self, entry: &DeferredFunctionEntry, offset: TextSize) {
+    fn resolve_function_doc(
+        &mut self,
+        env: &mut Env,
+        entry: &DeferredFunctionEntry,
+        offset: TextSize,
+    ) {
         let Some(doc) = entry.trace.node.doc().or_else(|| {
             let syntax = entry.trace.node.syntax();
             if !matches!(
@@ -2524,21 +2602,27 @@ impl<'db> Resolver<'db> {
 
         for tag in doc.tags() {
             match tag {
-                Tag::Return(tag) => self.return_tag(&tag, offset, entry.idx),
-                Tag::Param(tag) => self.param_tag(&tag, offset, entry),
-                Tag::Throw(tag) => self.throw_tag(&tag, offset, entry.idx),
-                Tag::Yield(tag) => self.yield_tag(&tag, offset, entry.idx),
-                Tag::VarArgs(tag) => self.var_args_tag(&tag, offset, entry.idx),
-                Tag::This(tag) => self.this_tag(&tag, offset, entry.idx),
+                Tag::Return(tag) => self.return_tag(env, &tag, offset, entry.idx),
+                Tag::Param(tag) => self.param_tag(env, &tag, offset, entry),
+                Tag::Throw(tag) => self.throw_tag(env, &tag, offset, entry.idx),
+                Tag::Yield(tag) => self.yield_tag(env, &tag, offset, entry.idx),
+                Tag::VarArgs(tag) => self.var_args_tag(env, &tag, offset, entry.idx),
+                Tag::This(tag) => self.this_tag(env, &tag, offset, entry.idx),
                 Tag::Static(tag) => self.static_tag(&tag, entry.idx),
                 Tag::NoDiscard(tag) => self.no_discard_tag(&tag, entry.idx),
-                Tag::Var(tag) => self.var_tag(&tag),
+                Tag::Var(tag) => self.var_tag(env, &tag),
                 _ => {}
             }
         }
     }
 
-    fn return_tag(&mut self, tag: &ReturnTag, offset: TextSize, idx: Idx<FunctionData>) {
+    fn return_tag(
+        &mut self,
+        env: &mut Env,
+        tag: &ReturnTag,
+        offset: TextSize,
+        idx: Idx<FunctionData>,
+    ) {
         if self
             .imp(idx)
             .flags
@@ -2570,7 +2654,7 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let doc_type = self.doc_type(typ.types(), offset);
+        let doc_type = self.doc_type(env, typ.types(), offset);
 
         if let Some(typ) = doc_type {
             self.imp_mut(idx).flags |= FunctionFlags::RETURN_EXPLICIT;
@@ -2578,7 +2662,13 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn param_tag(&mut self, tag: &ParamTag, offset: TextSize, entry: &DeferredFunctionEntry) {
+    fn param_tag(
+        &mut self,
+        env: &mut Env,
+        tag: &ParamTag,
+        offset: TextSize,
+        entry: &DeferredFunctionEntry,
+    ) {
         let Some(param_name) = tag.name().and_then(|n| n.identifier()) else {
             return;
         };
@@ -2612,7 +2702,7 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let Some(doc_type) = self.doc_type(typ.types(), offset) else {
+        let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
             return;
         };
 
@@ -2621,31 +2711,43 @@ impl<'db> Resolver<'db> {
         let new_type = if let Some(param_type) = &entry.trace.raw_param_types[idx] {
             self.check_type(
                 &doc_type,
-                &param_type.kind,
+                &param_type.0,
                 CheckTypeSource::Parameter,
-                param_type.range,
+                param_type.1,
             )
         } else {
             doc_type
         };
 
         if let Some(param) = self.get_mut(param_id) {
-            param.typ = new_type;
-            param.is_type_explicit = true;
+            param.ty = new_type;
+            param.explicit = true;
         }
     }
 
-    fn throw_tag(&mut self, tag: &ThrowTag, offset: TextSize, idx: Idx<FunctionData>) {
+    fn throw_tag(
+        &mut self,
+        env: &mut Env,
+        tag: &ThrowTag,
+        offset: TextSize,
+        idx: Idx<FunctionData>,
+    ) {
         self.imp_mut(idx).flags |= FunctionFlags::THROW_EXPLICIT;
 
         let Some(typ) = tag.typ() else { return };
 
-        if let Some(doc_type) = self.doc_type(typ.types(), offset) {
+        if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
             self.arena[idx].throws = Some(doc_type);
         }
     }
 
-    fn yield_tag(&mut self, tag: &YieldTag, offset: TextSize, idx: Idx<FunctionData>) {
+    fn yield_tag(
+        &mut self,
+        env: &mut Env,
+        tag: &YieldTag,
+        offset: TextSize,
+        idx: Idx<FunctionData>,
+    ) {
         if self
             .imp(idx)
             .flags
@@ -2678,12 +2780,18 @@ impl<'db> Resolver<'db> {
 
         let Some(typ) = tag.typ() else { return };
 
-        if let Some(doc_type) = self.doc_type(typ.types(), offset) {
+        if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
             self.arena[idx].back = FunctionBack::Yield(doc_type);
         }
     }
 
-    fn var_args_tag(&mut self, tag: &VarArgsTag, offset: TextSize, idx: Idx<FunctionData>) {
+    fn var_args_tag(
+        &mut self,
+        env: &mut Env,
+        tag: &VarArgsTag,
+        offset: TextSize,
+        idx: Idx<FunctionData>,
+    ) {
         let ParamsState::VarArgs(_, id) = self.arena[idx].params_state else {
             return;
         };
@@ -2698,24 +2806,24 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let Some(doc_type) = self.doc_type(typ.types(), offset) else {
+        let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
             return;
         };
 
         let doc_type = doc_type.this_to_concrete(&self.execution_container().into());
         let array = self.array(doc_type);
         if let Some(symbol) = self.get_mut(id) {
-            symbol.typ = Type::Primitive(Primitive::Array(Some(array)));
-            symbol.is_type_explicit = true;
+            symbol.ty = Type::Primitive(Primitive::Array(Some(array)));
+            symbol.explicit = true;
         }
     }
 
-    fn this_tag(&mut self, tag: &ThisTag, offset: TextSize, idx: Idx<FunctionData>) {
+    fn this_tag(&mut self, env: &mut Env, tag: &ThisTag, offset: TextSize, idx: Idx<FunctionData>) {
         let Some(tag_type) = tag.typ() else {
             return;
         };
 
-        let Some(doc_type) = self.doc_type(tag_type.types(), offset) else {
+        let Some(doc_type) = self.doc_type(env, tag_type.types(), offset) else {
             return;
         };
 
@@ -2754,31 +2862,31 @@ impl<'db> Resolver<'db> {
         self.imp_mut(idx).flags |= FunctionFlags::NO_DISCARD;
     }
 
-    fn var_tag(&mut self, tag: &VarTag) {
+    fn var_tag(&mut self, env: &mut Env, tag: &VarTag) {
         let Some(var_name) = tag.name().and_then(|n| n.identifier()) else {
             return;
         };
         let text = var_name.text();
         let mut symbol = Symbol {
             name: text.into(),
-            typ: Type::ANY,
+            ty: Type::ANY,
             kind: SymbolKind::Local(LocalKind::Embedded),
             name_range: var_name.text_range(),
             node: SyntaxNodePtr::new(tag.syntax()),
             description: None,
             flags: SymbolFlags::default(),
-            is_type_explicit: false,
+            explicit: false,
         };
 
         if let Some(typ) = tag
             .typ()
-            .and_then(|t| self.doc_type(t.types(), tag.syntax().text_range().start()))
+            .and_then(|t| self.doc_type(env, t.types(), tag.syntax().text_range().start()))
         {
-            symbol.typ = typ.this_to_concrete(&self.execution_container().into());
-            symbol.is_type_explicit = true;
+            symbol.ty = typ.this_to_concrete(&self.execution_container().into());
+            symbol.explicit = true;
         }
 
-        let id = self.symbol(symbol);
+        let id = self.symbol(env, symbol);
         insert_symbol(&mut self.current_scope().locals, text.into(), id);
     }
 
@@ -2807,25 +2915,21 @@ impl<'db> Resolver<'db> {
         self.scope = trace.scope;
         let save_function = self.function;
         self.function = Some(idx);
-        let save_dead_code = self.dead_code_status;
-        self.dead_code_status = DeadCodeStatus::NotDead;
-        let save_allowed_flow = self.allowed_flow;
-        self.allowed_flow = AllowedFlowStatements::empty();
+        let save_special_scopes = std::mem::take(&mut self.special_scopes);
 
-        let range = self.arena[self.scope].range;
-        let changes = self.enter_function_flow(range);
+        // let range = self.arena[self.scope].range;
+        // let changes = self.enter_function_flow(range);
 
         self.process_deferred_function_body(&body, idx);
 
-        for (symbol, ty) in changes {
-            self.apply_narrowing(symbol, range.end(), ty);
-        }
+        // for (symbol, ty) in changes {
+        //     self.apply_narrowing(symbol, range.end(), ty);
+        // }
 
         self.container = save_container;
         self.scope = save_scope;
         self.function = save_function;
-        self.dead_code_status = save_dead_code;
-        self.allowed_flow = save_allowed_flow;
+        self.special_scopes = save_special_scopes;
 
         self.resolved_once.insert(idx);
         self.traces.insert(idx, trace);
@@ -2856,9 +2960,10 @@ impl<'db> Resolver<'db> {
     }
 
     fn process_deferred_function_body(&mut self, body: &FunctionBody, idx: Idx<FunctionData>) {
+        let mut env = Env::new();
         match body {
             FunctionBody::Expr(expr) => {
-                let new_ret = self.expr_to_type_with_range(expr);
+                let new_ret = self.analyse_expr_with_range(&mut env, expr);
 
                 let ret = match &self.arena[idx].back {
                     FunctionBack::Return(ret) => ret.clone(),
@@ -2875,7 +2980,14 @@ impl<'db> Resolver<'db> {
                 self.arena[idx].back = FunctionBack::Return(new);
             }
             FunctionBody::Stmt(stmt) => {
-                self.collect_stmt(stmt);
+                self.analyse_stmt(&mut env, stmt);
+            }
+        }
+        if env.reachable {
+            match &mut self.arena[idx].back {
+                FunctionBack::Return(ret) | FunctionBack::Yield(ret) => {
+                    *ret = merge_types(ret, &Type::NULL);
+                }
             }
         }
     }
@@ -2896,7 +3008,7 @@ impl<'db> Resolver<'db> {
             }
             NativeFunction::NewThread => {
                 if let Some(first) = arguments.first()
-                    && let Ok(id) = first.kind.to_function()
+                    && let Ok(id) = first.0.to_function()
                 {
                     return Some(Type::Primitive(Primitive::Thread(Some(id))));
                 }
@@ -2912,7 +3024,7 @@ impl<'db> Resolver<'db> {
             NativeFunction::Array => {
                 let second = arguments
                     .get(1)
-                    .map_or(Type::NULL, |t| t.kind.clone())
+                    .map_or(Type::NULL, |t| t.0.clone())
                     .add_any();
 
                 return Some(Type::Primitive(Primitive::Array(Some(self.array(second)))));
@@ -2921,7 +3033,7 @@ impl<'db> Resolver<'db> {
             NativeFunction::ArrayExtend => {
                 let id = context.to_array().ok()?;
                 let other = arguments.first()?;
-                let other_id = other.kind.to_array().ok()?;
+                let other_id = other.0.to_array().ok()?;
                 let typ = self.get(id).kind.clone();
                 let other_typ = self.get(other_id).kind.clone();
                 let new = self.array(merge_types(&typ, &other_typ));
@@ -2950,7 +3062,11 @@ impl<'db> Resolver<'db> {
         None
     }
 
-    fn get_member_name(&mut self, name: MemberName) -> Option<(TextRange, Box<str>)> {
+    fn get_member_name(
+        &mut self,
+        env: &mut Env,
+        name: MemberName,
+    ) -> Option<(TextRange, Box<str>)> {
         match name {
             MemberName::Identifier(n) => {
                 let name = n.name()?;
@@ -2964,11 +3080,9 @@ impl<'db> Resolver<'db> {
             }
             MemberName::Computed(n) => {
                 let expr = n.expression()?;
-                let kind = self.collect_expr(&expr);
+                let ty = self.analyse_expr(env, &expr);
 
-                if self.expr_kind_to_type(kind.as_ref(), expr.syntax().text_range().end())
-                    == Type::NULL
-                {
+                if ty == Type::NULL {
                     self.diagnostics.push(Diagnostic {
                         message: "'null' cannot be a name".to_owned(),
                         range: expr.syntax().text_range(),
@@ -2977,10 +3091,13 @@ impl<'db> Resolver<'db> {
                     return None;
                 }
 
-                let Some(ExpressionKind::Literal(Type::Primitive(Primitive::String {
+                if !matches!(expr, Expr::Literal(_)) {
+                    return None;
+                }
+                let Type::Primitive(Primitive::String {
                     literal: Some(literal),
                     ..
-                }))) = kind
+                }) = ty
                 else {
                     return None;
                 };
@@ -3031,19 +3148,20 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn collect_table_member(&mut self, member: &Member) {
+    fn collect_table_member(&mut self, env: &mut Env, member: &Member) {
         match member {
-            Member::Property(property) => self.collect_table_property(property),
+            Member::Property(property) => self.collect_table_property(env, property),
             Member::Method(method) => {
-                let id = self.collect_function(method, None);
+                let id = self.collect_function(env, method, None);
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
                 };
 
-                let typ = Type::Primitive(Primitive::Function(Some(id)));
+                let ty = Type::Primitive(Primitive::Function(Some(id)));
 
                 let symbol = self.symbol_with_info(
+                    env,
                     method,
                     SymbolKind::Property {
                         show_inlay_hint: false,
@@ -3051,14 +3169,14 @@ impl<'db> Resolver<'db> {
                     name.clone(),
                     name_range,
                     SymbolFlags::default(),
-                    typ.clone(),
+                    ty.clone(),
                     Some((
-                        TypeWithRange {
-                            kind: typ,
-                            range: method
+                        TypeWithRange(
+                            ty,
+                            method
                                 .function_token()
                                 .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
-                        },
+                        ),
                         CheckTypeSource::Variable,
                     )),
                 );
@@ -3067,16 +3185,17 @@ impl<'db> Resolver<'db> {
                 self.add_current_container_member(name, symbol);
             }
             Member::Constructor(constructor) => {
-                let id = self.collect_function(constructor, None);
+                let id = self.collect_function(env, constructor, None);
 
                 let Some(keyword) = constructor.constructor_keyword() else {
                     return;
                 };
                 let name_range = keyword.text_range();
 
-                let typ = Type::Primitive(Primitive::Function(Some(id)));
+                let ty = Type::Primitive(Primitive::Function(Some(id)));
 
                 let symbol = self.symbol_with_info(
+                    env,
                     constructor,
                     SymbolKind::Property {
                         show_inlay_hint: false,
@@ -3084,15 +3203,15 @@ impl<'db> Resolver<'db> {
                     "constructor".into(),
                     name_range,
                     SymbolFlags::default(),
-                    typ.clone(),
+                    ty.clone(),
                     Some((
-                        TypeWithRange {
-                            kind: typ,
-                            range: constructor.constructor_keyword().map_or_else(
+                        TypeWithRange(
+                            ty,
+                            constructor.constructor_keyword().map_or_else(
                                 || constructor.syntax().text_range(),
                                 |t| t.text_range(),
                             ),
-                        },
+                        ),
                         CheckTypeSource::Variable,
                     )),
                 );
@@ -3103,20 +3222,21 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn collect_class_member(&mut self, member: &Member) {
+    fn collect_class_member(&mut self, env: &mut Env, member: &Member) {
         match member {
-            Member::Property(property) => self.collect_class_property(property),
+            Member::Property(property) => self.collect_class_property(env, property),
             Member::Method(method) => {
-                let id = self.collect_function(method, None);
+                let id = self.collect_function(env, method, None);
                 let did_swap = self.try_swap_to_instance(method, Some(id));
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
                 };
 
-                let typ = Type::Primitive(Primitive::Function(Some(id)));
+                let ty = Type::Primitive(Primitive::Function(Some(id)));
 
                 let symbol = self.symbol_with_info(
+                    env,
                     method,
                     SymbolKind::Property {
                         show_inlay_hint: false,
@@ -3128,14 +3248,14 @@ impl<'db> Resolver<'db> {
                     } else {
                         SymbolFlags::STATIC
                     },
-                    typ.clone(),
+                    ty.clone(),
                     Some((
-                        TypeWithRange {
-                            kind: typ,
-                            range: method
+                        TypeWithRange(
+                            ty,
+                            method
                                 .function_token()
                                 .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
-                        },
+                        ),
                         CheckTypeSource::Variable,
                     )),
                 );
@@ -3144,7 +3264,7 @@ impl<'db> Resolver<'db> {
                 self.add_current_container_member(name, symbol);
             }
             Member::Constructor(constructor) => {
-                let id = self.collect_function(constructor, None);
+                let id = self.collect_function(env, constructor, None);
                 let did_swap = self.try_swap_to_instance(constructor, Some(id));
 
                 let Some(keyword) = constructor.constructor_keyword() else {
@@ -3152,9 +3272,10 @@ impl<'db> Resolver<'db> {
                 };
                 let name_range = keyword.text_range();
 
-                let typ = Type::Primitive(Primitive::Function(Some(id)));
+                let ty = Type::Primitive(Primitive::Function(Some(id)));
 
                 let symbol = self.symbol_with_info(
+                    env,
                     constructor,
                     SymbolKind::Property {
                         show_inlay_hint: false,
@@ -3166,15 +3287,15 @@ impl<'db> Resolver<'db> {
                     } else {
                         SymbolFlags::STATIC
                     },
-                    typ.clone(),
+                    ty.clone(),
                     Some((
-                        TypeWithRange {
-                            kind: typ,
-                            range: constructor.constructor_keyword().map_or_else(
+                        TypeWithRange(
+                            ty,
+                            constructor.constructor_keyword().map_or_else(
                                 || constructor.syntax().text_range(),
                                 |t| t.text_range(),
                             ),
-                        },
+                        ),
                         CheckTypeSource::Variable,
                     )),
                 );
@@ -3185,26 +3306,24 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn collect_table_property(&mut self, property: &Property) {
+    fn collect_table_property(&mut self, env: &mut Env, property: &Property) {
         let expr_typ = property.value().map_or_else(
-            || TypeWithRange {
-                kind: Type::ANY,
-                range: property.syntax().text_range(),
-            },
-            |v| self.expr_to_type_with_range(&v),
+            || TypeWithRange(Type::ANY, property.syntax().text_range()),
+            |v| self.analyse_expr_with_range(env, &v),
         );
 
         let Some(name_node) = property.name() else {
             return;
         };
 
-        let Some((name_range, name)) = self.get_member_name(name_node) else {
+        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
             return;
         };
 
-        let typ = expr_typ.kind.add_any();
+        let typ = expr_typ.0.add_any();
 
         let symbol = self.symbol_with_info(
+            env,
             property,
             SymbolKind::Property {
                 show_inlay_hint: true,
@@ -3219,28 +3338,26 @@ impl<'db> Resolver<'db> {
         self.add_current_container_member(name, symbol);
     }
 
-    fn collect_class_property(&mut self, property: &Property) {
+    fn collect_class_property(&mut self, env: &mut Env, property: &Property) {
         let expr_typ = property.value().map_or_else(
-            || TypeWithRange {
-                kind: Type::ANY,
-                range: property.syntax().text_range(),
-            },
-            |v| self.expr_to_type_with_range(&v),
+            || TypeWithRange(Type::ANY, property.syntax().text_range()),
+            |v| self.analyse_expr_with_range(env, &v),
         );
 
-        let did_swap = self.try_swap_to_instance(property, expr_typ.kind.to_function().ok());
+        let did_swap = self.try_swap_to_instance(property, expr_typ.0.to_function().ok());
 
         let Some(name_node) = property.name() else {
             return;
         };
 
-        let Some((name_range, name)) = self.get_member_name(name_node) else {
+        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
             return;
         };
 
-        let typ = expr_typ.kind.add_any();
+        let typ = expr_typ.0.add_any();
 
         let symbol = self.symbol_with_info(
+            env,
             property,
             SymbolKind::Property {
                 show_inlay_hint: true,
@@ -3260,20 +3377,25 @@ impl<'db> Resolver<'db> {
     }
 
     /// returns whether the value was assigned via '=' (used to increment the internal auto assign counter)
-    fn collect_enum_property(&mut self, property: &Property, default_value: i32) -> bool {
+    fn collect_enum_property(
+        &mut self,
+        env: &mut Env,
+        property: &Property,
+        default_value: i32,
+    ) -> bool {
         let (has_value, expr_typ) = property.value().map_or_else(
             || {
                 (
                     false,
-                    TypeWithRange {
-                        kind: Type::Primitive(Primitive::Integer(Some(default_value))),
-                        range: property.syntax().text_range(),
-                    },
+                    TypeWithRange(
+                        Type::Primitive(Primitive::Integer(Some(default_value))),
+                        property.syntax().text_range(),
+                    ),
                 )
             },
             |expr| {
                 self.check_constant(&expr);
-                (true, self.expr_to_type_with_range(&expr))
+                (true, self.analyse_expr_with_range(env, &expr))
             },
         );
 
@@ -3281,17 +3403,18 @@ impl<'db> Resolver<'db> {
             return has_value;
         };
 
-        let Some((name_range, name)) = self.get_member_name(name_node) else {
+        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
             return has_value;
         };
 
         let symbol = self.symbol_with_info(
+            env,
             property,
             SymbolKind::EnumMember,
             name.clone(),
             name_range,
             SymbolFlags::default(),
-            expr_typ.kind.clone(),
+            expr_typ.0.clone(),
             Some((expr_typ, CheckTypeSource::Variable)),
         );
 
@@ -3300,159 +3423,104 @@ impl<'db> Resolver<'db> {
         has_value
     }
 
-    fn collect_stmt(&mut self, stmt: &Stmt) {
-        if self.dead_code_status == DeadCodeStatus::DeadNotReported
-            && !matches!(stmt, Stmt::Empty(_))
-        {
-            match self.db.config().unreachable_code {
-                UnreachableCode::Off => {}
-                UnreachableCode::Hint => {
-                    self.diagnostics.push(Diagnostic {
-                        message: "Unreachable statement detected".to_owned(),
-                        range: stmt.syntax().text_range(),
-                        severity: DiagnosticSeverity::UnnecessaryHint,
-                    });
-                }
-                UnreachableCode::Warn => {
-                    self.diagnostics.push(Diagnostic {
-                        message: "Unreachable statement detected".to_owned(),
-                        range: stmt.syntax().text_range(),
-                        severity: DiagnosticSeverity::UnnecessaryWarn,
-                    });
-                    // For warnings produce the diagnostic only once to not
-                    // create a lot of noise
-                    self.dead_code_status = DeadCodeStatus::DeadReported;
-                }
-            }
+    fn analyse_stmt(&mut self, env: &mut Env, stmt: &Stmt) {
+        if !env.reachable && !matches!(stmt, Stmt::Empty(_)) {
+            // match self.db.config().unreachable_code {
+            //     UnreachableCode::Off => {}
+            //     UnreachableCode::Hint => {
+            self.diagnostics.push(Diagnostic {
+                message: "Unreachable statement detected".to_owned(),
+                range: stmt.syntax().text_range(),
+                severity: DiagnosticSeverity::UnnecessaryHint,
+            });
+            //     }
+            //     UnreachableCode::Warn => {
+            //         self.diagnostics.push(Diagnostic {
+            //             message: "Unreachable statement detected".to_owned(),
+            //             range: stmt.syntax().text_range(),
+            //             severity: DiagnosticSeverity::UnnecessaryWarn,
+            //         });
+            //     }
+            // }
         }
 
         match stmt {
-            Stmt::LocalVariable(stmt) => self.local_variable(stmt),
-            Stmt::LocalFunction(stmt) => self.local_function(stmt),
-            Stmt::Block(stmt) => self.block_statement(stmt),
-            Stmt::Const(stmt) => self.const_statement(stmt),
-            Stmt::ForEach(stmt) => self.for_each_statement(stmt),
-            Stmt::For(stmt) => self.for_statement(stmt),
-            Stmt::Class(stmt) => self.class_statement(stmt),
-            Stmt::Function(stmt) => self.function_statement(stmt),
-            Stmt::Enum(stmt) => self.enum_statement(stmt),
-            Stmt::Expression(stmt) => self.expression_statement(stmt),
+            Stmt::LocalVariable(stmt) => self.analyse_local(env, stmt),
+            Stmt::LocalFunction(stmt) => self.analyse_local_function(env, stmt),
+            Stmt::Block(stmt) => self.analyse_block(env, stmt),
+            Stmt::Const(stmt) => self.analyse_const(env, stmt),
+            Stmt::ForEach(stmt) => self.analyse_foreach(env, stmt),
+            Stmt::For(stmt) => self.analyse_for(env, stmt),
+            Stmt::Class(stmt) => self.analyse_class_statement(env, stmt),
+            Stmt::Function(stmt) => self.analyse_function_statement(env, stmt),
+            Stmt::Enum(stmt) => self.analyse_enum(env, stmt),
+            Stmt::Expression(stmt) => self.analyse_expr_statement(env, stmt),
             Stmt::Empty(_) => (),
-            Stmt::If(stmt) => self.if_statement(stmt),
-            Stmt::While(stmt) => self.while_statement(stmt),
-            Stmt::DoWhile(stmt) => self.do_while_statement(stmt),
-            Stmt::Switch(stmt) => self.switch_statement(stmt),
-            Stmt::Return(stmt) => self.return_statement(stmt),
-            Stmt::Yield(stmt) => self.yield_statement(stmt),
-            Stmt::Continue(stmt) => self.continue_statement(stmt),
-            Stmt::Break(stmt) => self.break_statement(stmt),
-            Stmt::Try(stmt) => self.try_statement(stmt),
-            Stmt::Throw(stmt) => self.throw_statement(stmt),
+            Stmt::If(stmt) => self.analyse_if(env, stmt),
+            Stmt::While(stmt) => self.analyse_while(env, stmt),
+            Stmt::DoWhile(stmt) => self.analyse_do_while(env, stmt),
+            Stmt::Switch(stmt) => self.analyse_switch(env, stmt),
+            Stmt::Return(stmt) => self.analyse_return(env, stmt),
+            Stmt::Yield(stmt) => self.analyse_yield(env, stmt),
+            Stmt::Continue(stmt) => self.analyse_continue(env, stmt),
+            Stmt::Break(stmt) => self.analyse_break(env, stmt),
+            Stmt::Try(stmt) => self.analyse_try(env, stmt),
+            Stmt::Throw(stmt) => self.analyse_throw(env, stmt),
         }
     }
 
-    fn local_variable(&mut self, decl: &LocalVariableDeclaration) {
-        for var in decl.declarations() {
-            let Some((name_range, name)) = get_name(&var) else {
-                let Some(expr) = var.initialiser().and_then(|i| i.expression()) else {
-                    continue;
-                };
-
-                self.collect_expr(&expr);
+    fn analyse_local(&mut self, env: &mut Env, s: &LocalVariableDeclaration) {
+        let stmt_doc = s.doc();
+        for decl in s.declarations() {
+            let doc = decl.doc().or_else(|| stmt_doc.clone());
+            let init = decl.initialiser().and_then(|i| i.expression());
+            let init_ty = init.as_ref().map(|e| self.analyse_expr(env, e));
+            let Some((name_range, name)) = get_name(&decl) else {
                 continue;
             };
-
-            // No symbol_with_info call here since we need to resolve doc comment of the declaration as well
-            let kind = SymbolKind::Local(LocalKind::Variable);
-            let node = SyntaxNodePtr::new(var.syntax());
-            let Some(expr) = var.initialiser().and_then(|i| i.expression()) else {
-                let typ = Type::NULL;
-
-                let id = if let Some(info) = self
-                    .resolve_variable_doc(&var, &name, name_range)
-                    .or_else(|| self.resolve_variable_doc(decl, &name, name_range))
-                {
-                    let id = self.symbol(Symbol {
-                        name: name.clone(),
-                        node,
-                        name_range,
-                        kind,
-                        is_type_explicit: info.typ.is_some(),
-                        typ: info.typ.unwrap_or(typ),
-                        description: info.description,
-                        flags: info.flags,
-                    });
-                    self.doc_to_symbol.insert(info.range, id);
-                    id
-                } else {
-                    self.symbol(Symbol {
-                        name: name.clone(),
-                        node,
-                        name_range,
-                        kind,
-                        is_type_explicit: false,
-                        typ,
-                        description: None,
-                        flags: SymbolFlags::default(),
-                    })
-                };
-
-                insert_symbol(&mut self.current_scope().locals, name, id);
-                continue;
+            let info = doc.map(|d| self.resolve_variable_doc(env, &d, &name, name_range));
+            let explicit = info.as_ref().and_then(|i| i.ty.clone());
+            let ty = match (&explicit, &init_ty) {
+                (Some(t), Some(it)) => self.check_type(
+                    t,
+                    it,
+                    CheckTypeSource::Variable,
+                    init.expect("").syntax().text_range(),
+                ),
+                (Some(t), None) => t.clone(),
+                (None, Some(it)) => it.clone(),
+                (None, None) => Type::NULL,
             };
 
-            let expr_type = self.expr_to_type_with_range(&expr);
-            let typ = expr_type.kind.clone();
-            let id = if let Some(info) = self
-                .resolve_variable_doc(&var, &name, name_range)
-                .or_else(|| self.resolve_variable_doc(decl, &name, name_range))
-            {
-                let typ = info.typ.as_ref().map_or(typ, |doc_type| {
-                    self.check_type(
-                        doc_type,
-                        &expr_type.kind,
-                        CheckTypeSource::Variable,
-                        expr_type.range,
-                    )
-                });
+            let (description, flags) = info.map_or_default(|i| (i.description, i.flags));
 
-                let id = self.symbol(Symbol {
+            let id = self.symbol(
+                env,
+                Symbol {
                     name: name.clone(),
-                    node,
                     name_range,
-                    kind,
-                    is_type_explicit: info.typ.is_some(),
-                    typ,
-                    description: info.description,
-                    flags: info.flags,
-                });
-                self.doc_to_symbol.insert(info.range, id);
-                id
-            } else {
-                self.symbol(Symbol {
-                    name: name.clone(),
-                    node,
-                    name_range,
-                    kind,
-                    is_type_explicit: false,
-                    typ,
-                    description: None,
-                    flags: SymbolFlags::default(),
-                })
-            };
+                    node: SyntaxNodePtr::new(decl.syntax()),
+                    ty,
+                    explicit: explicit.is_some(),
+                    kind: SymbolKind::Local(LocalKind::Variable),
+                    description,
+                    flags,
+                },
+            );
 
             insert_symbol(&mut self.current_scope().locals, name, id);
         }
     }
 
-    fn local_function(&mut self, decl: &LocalFunctionDeclaration) {
-        let id = self.collect_function(decl, None);
+    fn analyse_local_function(&mut self, env: &mut Env, decl: &LocalFunctionDeclaration) {
+        let id = self.collect_function(env, decl, None);
         let Some((name_range, name)) = get_name(decl) else {
             return;
         };
 
         let typ = Type::Primitive(Primitive::Function(Some(id)));
         let symbol = self.symbol_with_info(
+            env,
             decl,
             SymbolKind::Local(LocalKind::Function),
             name.clone(),
@@ -3460,12 +3528,11 @@ impl<'db> Resolver<'db> {
             SymbolFlags::default(),
             typ.clone(),
             Some((
-                TypeWithRange {
-                    kind: typ,
-                    range: decl
-                        .function_token()
+                TypeWithRange(
+                    typ,
+                    decl.function_token()
                         .map_or_else(|| decl.syntax().text_range(), |t| t.text_range()),
-                },
+                ),
                 CheckTypeSource::Variable,
             )),
         );
@@ -3474,24 +3541,20 @@ impl<'db> Resolver<'db> {
         insert_symbol(&mut self.current_scope().locals, name, symbol);
     }
 
-    fn block_statement(&mut self, stmt: &BlockStatement) {
+    fn analyse_block(&mut self, env: &mut Env, stmt: &BlockStatement) {
         self.enter_scope(stmt.syntax().text_range());
         for stmt in stmt.statements() {
-            self.collect_stmt(&stmt);
+            self.analyse_stmt(env, &stmt);
         }
-        let status = self.exit_scope();
-        self.dead_code_status = status;
+        self.exit_scope();
     }
 
-    fn const_statement(&mut self, stmt: &ConstStatement) {
+    fn analyse_const(&mut self, env: &mut Env, stmt: &ConstStatement) {
         let expr_typ = stmt.value().and_then(|v| v.expression()).map_or_else(
-            || TypeWithRange {
-                kind: Type::ANY,
-                range: stmt.syntax().text_range(),
-            },
+            || TypeWithRange(Type::ANY, stmt.syntax().text_range()),
             |expr| {
                 self.check_constant(&expr);
-                self.expr_to_type_with_range(&expr)
+                self.analyse_expr_with_range(env, &expr)
             },
         );
 
@@ -3500,161 +3563,31 @@ impl<'db> Resolver<'db> {
         };
 
         let symbol = self.symbol_with_info(
+            env,
             stmt,
             SymbolKind::Constant,
             name.clone(),
             name_range,
             SymbolFlags::CONST,
-            expr_typ.kind.clone(),
+            expr_typ.0.clone(),
             Some((expr_typ, CheckTypeSource::Variable)),
         );
 
         insert_symbol(&mut self.arena[self.const_table].members, name, symbol);
     }
 
-    fn for_each_statement(&mut self, stmt: &ForEachStatement) {
-        let save_allow_flow =
-            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
+    fn analyse_class_statement(&mut self, env: &mut Env, stmt: &ClassStatement) {
+        let class = self.class(env, stmt);
 
-        let stmt_range = stmt.syntax().text_range();
-        let loop_end = stmt_range.end();
-
-        if let Some(body) = stmt.body() {
-            self.enter_scope(body.syntax().text_range());
-        } else {
-            self.enter_scope(TextRange::empty(loop_end));
-        }
-
-        let iterable = stmt.iterable();
-        let head = iterable
-            .as_ref()
-            .map_or_else(|| stmt_range.start(), |i| i.syntax().text_range().end());
-        let flow_stack_index = self.flow_stack.len();
-
-        let (key_type, value_type) = stmt
-            .iterable()
-            .and_then(|iterable| {
-                let typ = self.expr_to_type_with_range(&iterable);
-                self.iterable(&typ)
-            })
-            .unwrap_or_else(|| (Type::STRING.add_any(), Type::ANY));
-
-        if let Some(key) = stmt.key()
-            && let Some((name_range, name)) = get_name(&key)
-        {
-            let symbol = self.symbol_with_info(
-                &key,
-                SymbolKind::Local(LocalKind::Variable),
-                name.clone(),
-                name_range,
-                SymbolFlags::default(),
-                key_type.clone(),
-                Some((
-                    TypeWithRange {
-                        kind: key_type,
-                        range: key.syntax().text_range(),
-                    },
-                    CheckTypeSource::Variable,
-                )),
-            );
-
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
-        }
-
-        if let Some(value) = stmt.value()
-            && let Some((name_range, name)) = get_name(&value)
-        {
-            let symbol = self.symbol_with_info(
-                &value,
-                SymbolKind::Local(LocalKind::Variable),
-                name.clone(),
-                name_range,
-                SymbolFlags::default(),
-                value_type.clone(),
-                Some((
-                    TypeWithRange {
-                        kind: value_type,
-                        range: value.syntax().text_range(),
-                    },
-                    CheckTypeSource::Variable,
-                )),
-            );
-
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
-        }
-
-        if let Some(body) = stmt.body() {
-            self.collect_stmt(&body);
-        }
-
-        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
-
-        self.exit_scope();
-        self.allowed_flow = save_allow_flow;
-
-        for (symbol, body_ty) in body_types {
-            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
-                continue;
-            };
-            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
-        }
-    }
-
-    fn for_statement(&mut self, stmt: &ForStatement) {
-        let save_allow_flow =
-            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
-        let stmt_range = stmt.syntax().text_range();
-        let loop_end = stmt_range.end();
-
-        self.enter_scope(stmt.syntax().text_range());
-
-        let head = stmt
-            .initialiser()
-            .map_or_else(|| stmt_range.start(), |i| i.syntax().text_range().end());
-
-        let flow_stack_index = self.flow_stack.len();
-        match stmt.initialiser().and_then(|i| i.kind()) {
-            Some(ForInitialiserKind::LocalVariableDeclaration(decl)) => self.local_variable(&decl),
-            Some(ForInitialiserKind::LocalFunctionDeclaration(decl)) => self.local_function(&decl),
-            Some(ForInitialiserKind::Expression(expr)) => {
-                self.collect_expr(&expr);
-            }
-            None => {}
-        }
-        if let Some(condition) = stmt.condition().and_then(|c| c.expression()) {
-            self.collect_expr(&condition);
-            self.apply_condition_narrowing(&condition, true, condition.syntax().text_range().end());
-        }
-        if let Some(increment) = stmt.increment().and_then(|i| i.expression()) {
-            self.collect_expr(&increment);
-        }
-        if let Some(body) = stmt.body() {
-            self.collect_stmt(&body);
-        }
-
-        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
-        self.exit_scope();
-        self.allowed_flow = save_allow_flow;
-
-        for (symbol, body_ty) in body_types {
-            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
-                continue;
-            };
-            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
-        }
-    }
-
-    fn class_statement(&mut self, stmt: &ClassStatement) {
-        let class = self.class(stmt);
-
-        let name = stmt.name().and_then(|n| self.assignment_lhs(&n));
+        let name = stmt.name().map(|n| self.assignment_lhs(env, &n));
         self.expr_new_symbol(
+            env,
             stmt,
             name,
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Class(Some(class))),
-                range: stmt.syntax().text_range(),
-            },
+            TypeWithRange(
+                Type::Primitive(Primitive::Class(Some(class))),
+                stmt.syntax().text_range(),
+            ),
             false,
             true,
         );
@@ -3662,13 +3595,14 @@ impl<'db> Resolver<'db> {
         let save_symbol = self.container;
         self.container = Container::Class(class);
         for member in stmt.members() {
-            self.collect_class_member(&member);
+            self.collect_class_member(env, &member);
         }
         self.container = save_symbol;
     }
 
     fn function_statement_container(
         &mut self,
+        env: &mut Env,
         id: FunctionId,
         name: &QualifiedName,
     ) -> Result<Container, FunctionContainerError> {
@@ -3715,25 +3649,16 @@ impl<'db> Resolver<'db> {
             return Err(FunctionContainerError::FailedToResolve);
         };
 
-        let mut typ = TypeWithRange {
-            kind: self.get(symbol_id).typ.clone(),
-            range,
-        };
+        let mut typ = TypeWithRange(self.symbol_value(env, symbol_id), range);
         self.new_reference(range, symbol_id);
 
         for segment in parts {
             let arguments = [
-                TypeWithRange {
-                    kind: Type::STRING,
-                    range: typ.range,
-                },
-                TypeWithRange {
-                    kind: Type::ANY,
-                    range: segment.syntax().text_range(),
-                },
+                TypeWithRange(Type::STRING, typ.1),
+                TypeWithRange(Type::ANY, segment.syntax().text_range()),
             ];
 
-            let NewSlotResult::CanAdd(container) = self.new_slot(&typ, &arguments) else {
+            let NewSlotResult::CanAdd(container) = self.new_slot(env, &typ, &arguments) else {
                 return Err(FunctionContainerError::FailedToResolve);
             };
 
@@ -3750,10 +3675,7 @@ impl<'db> Resolver<'db> {
                 .find_map(|(member_name, id)| (member_name == name).then_some(id))
                 .ok_or(FunctionContainerError::FailedToResolve)?;
 
-            typ = TypeWithRange {
-                kind: self.get(id).typ.clone(),
-                range,
-            };
+            typ = TypeWithRange(self.symbol_value(env, id), range);
             self.new_reference(range, id);
         }
 
@@ -3765,31 +3687,25 @@ impl<'db> Resolver<'db> {
             .text_range();
 
         let arguments = [
-            TypeWithRange {
-                kind: Type::STRING,
-                range: typ.range,
-            },
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Function(Some(id))),
-                range,
-            },
+            TypeWithRange(Type::STRING, typ.1),
+            TypeWithRange(Type::Primitive(Primitive::Function(Some(id))), range),
         ];
 
-        if let NewSlotResult::CanAdd(container) = self.new_slot(&typ, &arguments) {
+        if let NewSlotResult::CanAdd(container) = self.new_slot(env, &typ, &arguments) {
             Ok(container)
         } else {
             Err(FunctionContainerError::FailedToResolve)
         }
     }
 
-    fn function_statement(&mut self, stmt: &FunctionStatement) {
-        let id = self.collect_function(stmt, None);
+    fn analyse_function_statement(&mut self, env: &mut Env, stmt: &FunctionStatement) {
+        let id = self.collect_function(env, stmt, None);
 
         let Some(qualified_name) = stmt.name() else {
             return;
         };
 
-        let container = self.function_statement_container(id, &qualified_name);
+        let container = self.function_statement_container(env, id, &qualified_name);
         let Some((name_range, name)) = get_name(&qualified_name) else {
             return;
         };
@@ -3797,6 +3713,7 @@ impl<'db> Resolver<'db> {
         let typ = Type::Primitive(Primitive::Function(Some(id)));
 
         let symbol = self.symbol_with_info(
+            env,
             stmt,
             SymbolKind::Property {
                 show_inlay_hint: false,
@@ -3806,12 +3723,11 @@ impl<'db> Resolver<'db> {
             SymbolFlags::default(),
             typ.clone(),
             Some((
-                TypeWithRange {
-                    kind: typ,
-                    range: stmt
-                        .function_token()
+                TypeWithRange(
+                    typ,
+                    stmt.function_token()
                         .map_or_else(|| stmt.syntax().text_range(), |t| t.text_range()),
-                },
+                ),
                 CheckTypeSource::Variable,
             )),
         );
@@ -3830,13 +3746,14 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn enum_statement(&mut self, stmt: &EnumStatement) {
+    fn analyse_enum(&mut self, env: &mut Env, stmt: &EnumStatement) {
         let id = EnumId::new(self.file, self.arena.alloc(EnumData::default()));
 
         if let Some((name_range, name)) = get_name(stmt) {
             let typ = Type::Enum(id);
 
             let symbol = self.symbol_with_info(
+                env,
                 stmt,
                 SymbolKind::Constant,
                 name.clone(),
@@ -3844,10 +3761,7 @@ impl<'db> Resolver<'db> {
                 SymbolFlags::CONST,
                 typ.clone(),
                 Some((
-                    TypeWithRange {
-                        kind: typ,
-                        range: stmt.syntax().text_range(),
-                    },
+                    TypeWithRange(typ, stmt.syntax().text_range()),
                     CheckTypeSource::Variable,
                 )),
             );
@@ -3861,21 +3775,20 @@ impl<'db> Resolver<'db> {
         self.container = Container::Enum(id);
         let mut value = 0;
         for property in stmt.members() {
-            if !self.collect_enum_property(&property, value) {
+            if !self.collect_enum_property(env, &property, value) {
                 value += 1;
             }
         }
         self.container = save_symbol;
     }
 
-    fn expression_statement(&mut self, stmt: &ExpressionStatement) {
+    fn analyse_expr_statement(&mut self, env: &mut Env, stmt: &ExpressionStatement) {
         let Some(expr) = stmt.expression() else {
             return;
         };
 
-        self.collect_expr(&expr);
+        self.analyse_expr(env, &expr);
         self.check_no_discard(&expr);
-        // self.erase_range(expr.syntax().text_range());
     }
 
     fn check_no_discard(&mut self, expr: &Expr) {
@@ -3884,7 +3797,10 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let typ = self.type_at(callee.syntax().text_range());
+        let Some(typ) = self.type_at(callee.syntax().text_range()) else {
+            return;
+        };
+
         let Some(resolution) = self.to_function_id(&typ, callee.syntax().text_range().start())
         else {
             return;
@@ -3921,311 +3837,423 @@ impl<'db> Resolver<'db> {
         });
     }
 
-    fn if_statement(&mut self, stmt: &IfStatement) {
-        let condition = stmt.condition();
-        if let Some(c) = condition.as_ref() {
-            self.collect_expr(c);
+    fn join(&self, a: Env, b: Env) -> Env {
+        if !a.reachable {
+            return b;
         }
-
-        let mut then_changes = FxHashMap::default();
-        let mut else_changes = FxHashMap::default();
-        let mut then_status = DeadCodeStatus::NotDead;
-        let mut else_status = DeadCodeStatus::NotDead;
-
-        if let Some(then_stmt) = stmt.statement() {
-            let range = then_stmt.syntax().text_range();
-            self.enter_scope(range);
-
-            let flow_stack_index = self.flow_stack.len();
-            if let Some(c) = condition.as_ref() {
-                self.apply_condition_narrowing(c, true, range.start());
-            }
-            self.collect_stmt(&then_stmt);
-            then_changes = self.erase_changes(
-                flow_stack_index,
-                TextRange::new(
-                    stmt.syntax().text_range().start(),
-                    then_stmt.syntax().text_range().end(),
-                ),
-            );
-
-            then_status = self.exit_scope();
+        if !b.reachable {
+            return a;
         }
-
-        if let Some(else_stmt) = stmt.else_branch().and_then(|e| e.statement()) {
-            let range = else_stmt.syntax().text_range();
-            self.enter_scope(range);
-
-            let flow_stack_index = self.flow_stack.len();
-            if let Some(c) = condition.as_ref() {
-                self.apply_condition_narrowing(c, false, range.start());
-            }
-            self.collect_stmt(&else_stmt);
-            else_changes = self.erase_changes(flow_stack_index, else_stmt.syntax().text_range());
-
-            else_status = self.exit_scope();
-        }
-
-        let end = stmt.syntax().text_range().end();
-
-        match (then_status.is_dead(), else_status.is_dead()) {
-            // Both paths diverge: everything after the `if` is unreachable.
-            (true, true) => {
-                self.dead_code_status = DeadCodeStatus::DeadNotReported;
-            }
-
-            // Only the else path continues.
-            (true, false) => {
-                for (symbol, ty) in else_changes {
-                    self.apply_narrowing(symbol, end, ty);
-                }
-
-                if let Some(c) = condition.as_ref() {
-                    // `if (x == null) return;` -> x is non-null afterwards
-                    self.apply_condition_narrowing(c, false, end);
-                }
-            }
-
-            // Only the then path continues.
-            (false, true) => {
-                for (symbol, ty) in then_changes {
-                    self.apply_narrowing(symbol, end, ty);
-                }
-            }
-
-            // Both continue: union as before.
-            (false, false) => {
-                let symbols: FxHashSet<SymbolId> = then_changes
-                    .keys()
-                    .chain(else_changes.keys())
-                    .copied()
-                    .collect();
-
-                for symbol in symbols {
-                    let before = self
-                        .flow_types
-                        .get_at(symbol, end)
-                        .cloned()
-                        .unwrap_or(Type::ANY);
-                    let t = then_changes.get(&symbol).unwrap_or(&before);
-                    let e = else_changes.get(&symbol).unwrap_or(&before);
-                    let joined = merge_types(t, e);
-                    self.apply_narrowing(symbol, end, joined);
-                }
+        let mut out = Env::new();
+        let mut keys: Vec<&SymbolId> = a.narrowed.keys().collect();
+        for k in b.narrowed.keys() {
+            if !a.narrowed.contains_key(k) {
+                keys.push(k);
             }
         }
+        for k in keys {
+            let declared = &self.get(*k).ty;
+            let ta = a.narrowed.get(k).unwrap_or(declared);
+            let tb = b.narrowed.get(k).unwrap_or(declared);
+            out.narrowed.insert(k.clone(), merge_types(ta, tb));
+        }
+        out
     }
 
-    fn while_statement(&mut self, stmt: &WhileStatement) {
-        let condition = stmt.condition();
-        if let Some(condition) = &condition {
-            self.collect_expr(condition);
+    fn analyse_if(&mut self, env: &mut Env, s: &IfStatement) {
+        let cond = s.condition();
+        if let Some(c) = &cond {
+            self.analyse_expr(env, c);
         }
+        let mut then_env = env.clone();
+        let mut else_env = env.clone();
+        if let Some(c) = &cond {
+            self.narrow(&mut then_env, c, true);
+        }
+        if let Some(st) = s.statement() {
+            self.analyse_stmt(&mut then_env, &st);
+        }
+        if let Some(c) = &cond {
+            self.narrow(&mut else_env, c, false);
+        }
+        if let Some(st) = s.else_branch().and_then(|b| b.statement()) {
+            self.analyse_stmt(&mut else_env, &st);
+        }
+        *env = self.join(then_env, else_env);
+    }
 
-        let Some(body) = stmt.body() else { return };
+    // Todo
+    fn is_const_true(&self, expr: &Expr) -> bool {
+        matches!(expr, Expr::Literal(l) if l.token()
+                .is_none_or(|(kind, _)| kind == LiteralExpressionKind::True))
+    }
 
+    fn run_loop<F>(&mut self, env: &mut Env, mut pass: F)
+    where
+        F: FnMut(&mut Analyser, &Env) -> LoopOutcome,
+    {
+        let entry = env.clone();
+        let mut head = entry.clone();
+        let range = self.arena[self.scope].range;
+        for _ in 0..2 {
+            let out = pass(self, &head);
+            self.diagnostics.retain(|d| !range.contains_range(d.range));
+            let next = self.join(entry.clone(), out.back_edge);
+            if next == head {
+                break;
+            }
+            head = next;
+        }
+        let out = pass(self, &head);
+        *env = out.exit;
+    }
+
+    fn analyse_while(&mut self, env: &mut Env, s: &WhileStatement) {
+        let cond = s.condition();
+        let body = s.body();
+        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+        self.run_loop(env, |this, head| {
+            let mut e = head.clone();
+            if let Some(c) = &cond {
+                this.analyse_expr(&mut e, c);
+            }
+
+            let mut body_env = e.clone();
+            if let Some(c) = &cond {
+                this.narrow(&mut body_env, c, true);
+            }
+            this.special_scopes.push(SpecialScopeCtx::new(true));
+            if let Some(b) = &body {
+                this.analyse_stmt(&mut body_env, b);
+            }
+
+            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
+            else {
+                panic!("Just pushed at the top");
+            };
+            let mut back = body_env;
+            for c in continues {
+                back = this.join(back, c);
+            }
+            let mut exit = if const_true {
+                Env::unreachable()
+            } else {
+                let mut x = e;
+                if let Some(c) = &cond {
+                    this.narrow(&mut x, c, false);
+                }
+                x
+            };
+            for b in breaks {
+                exit = this.join(exit, b);
+            }
+            LoopOutcome {
+                back_edge: back,
+                exit,
+            }
+        });
+    }
+
+    fn analyse_do_while(&mut self, env: &mut Env, s: &DoWhileStatement) {
+        let cond = s.condition();
+        let body = s.body();
+        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+        self.run_loop(env, |this, head| {
+            let mut body_env = head.clone();
+            this.special_scopes.push(SpecialScopeCtx::new(true));
+            if let Some(b) = &body {
+                this.analyse_stmt(&mut body_env, b);
+            }
+            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
+            else {
+                panic!("Just pushed at the top");
+            };
+
+            let mut cond_env = body_env;
+            for c in continues {
+                cond_env = this.join(cond_env, c);
+            }
+            if let Some(c) = &cond {
+                this.analyse_expr(&mut cond_env, c);
+            }
+            let mut back = cond_env.clone();
+            if let Some(c) = &cond {
+                this.narrow(&mut back, c, true);
+            }
+            let mut exit = if const_true {
+                Env::unreachable()
+            } else {
+                let mut x = cond_env;
+                if let Some(c) = &cond {
+                    this.narrow(&mut x, c, false);
+                }
+                x
+            };
+            for b in breaks {
+                exit = this.join(exit, b);
+            }
+            LoopOutcome {
+                back_edge: back,
+                exit,
+            }
+        });
+    }
+
+    fn analyse_foreach(&mut self, env: &mut Env, stmt: &ForEachStatement) {
         let stmt_range = stmt.syntax().text_range();
         let loop_end = stmt_range.end();
+        let body = stmt.body();
 
-        let head = condition
-            .as_ref()
-            .map_or_else(|| stmt_range.start(), |c| c.syntax().text_range().end());
-
-        let save_allow_flow =
-            std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
-
-        let body_range = body.syntax().text_range();
-        self.enter_scope(body_range);
-
-        let flow_stack_index = self.flow_stack.len();
-        if let Some(condition) = &condition {
-            self.apply_condition_narrowing(condition, true, body_range.start());
-        }
-        self.collect_stmt(&body);
-
-        let body_types = self.erase_changes(flow_stack_index, TextRange::new(head, loop_end));
-
-        self.exit_scope();
-        self.allowed_flow = save_allow_flow;
-
-        for (symbol, body_ty) in body_types {
-            let Some(zero) = self.flow_types.get_at(symbol, loop_end).cloned() else {
-                continue;
-            };
-            self.apply_narrowing(symbol, loop_end, merge_types(&zero, &body_ty));
-        }
-    }
-
-    fn do_while_statement(&mut self, stmt: &DoWhileStatement) {
-        if let Some(body) = stmt.body() {
-            let save_allow_flow =
-                std::mem::replace(&mut self.allowed_flow, AllowedFlowStatements::all());
+        if let Some(body) = &body {
             self.enter_scope(body.syntax().text_range());
-            self.collect_stmt(&body);
-            self.exit_scope();
-            self.allowed_flow = save_allow_flow;
-        }
-
-        if let Some(condition) = stmt.condition() {
-            self.collect_expr(&condition);
-        }
-    }
-
-    fn switch_statement(&mut self, stmt: &SwitchStatement) {
-        let typ = if let Some(discriminant) = stmt.discriminant() {
-            let disc = self.expr_to_type_with_range(&discriminant);
-            if !disc
-                .kind
-                .type_flags()
-                .intersects(TypeFlags::VALID_DISCRIMINANT)
-            {
-                self.diagnostics.push(Diagnostic {
-                    message: format!(
-                        "Discriminant of type '{}' depends on the variable addresses",
-                        self.type_to_str_generic(&disc.kind)
-                    ),
-                    range: disc.range,
-                    severity: DiagnosticSeverity::Warning,
-                });
-            }
-            Some(disc.kind)
         } else {
-            None
-        };
+            self.enter_scope(TextRange::empty(loop_end));
+        }
 
-        let discriminant_flags = typ.as_ref().map(Type::type_flags);
+        let (key_type, value_type) = stmt
+            .iterable()
+            .and_then(|iterable| {
+                let typ = self.analyse_expr_with_range(env, &iterable);
+                self.iterable(env, &typ)
+            })
+            .unwrap_or_else(|| (Type::STRING.add_any(), Type::ANY));
 
-        let stmt_range = stmt.syntax().text_range();
-        let end = stmt_range.end();
+        if let Some(key) = stmt.key()
+            && let Some((name_range, name)) = get_name(&key)
+        {
+            let symbol = self.symbol_with_info(
+                env,
+                &key,
+                SymbolKind::Local(LocalKind::Variable),
+                name.clone(),
+                name_range,
+                SymbolFlags::default(),
+                key_type.clone(),
+                Some((
+                    TypeWithRange(key_type, key.syntax().text_range()),
+                    CheckTypeSource::Variable,
+                )),
+            );
 
-        let can_break = self.allowed_flow.intersects(AllowedFlowStatements::BREAK);
-        self.allowed_flow.insert(AllowedFlowStatements::BREAK);
-        self.break_targets.push(BreakTarget {
-            start: stmt_range.start(),
-            snapshots: Vec::new(),
+            insert_symbol(&mut self.current_scope().locals, name, symbol);
+        }
+
+        if let Some(value) = stmt.value()
+            && let Some((name_range, name)) = get_name(&value)
+        {
+            let symbol = self.symbol_with_info(
+                env,
+                &value,
+                SymbolKind::Local(LocalKind::Variable),
+                name.clone(),
+                name_range,
+                SymbolFlags::default(),
+                value_type.clone(),
+                Some((
+                    TypeWithRange(value_type, value.syntax().text_range()),
+                    CheckTypeSource::Variable,
+                )),
+            );
+
+            insert_symbol(&mut self.current_scope().locals, name, symbol);
+        }
+
+        self.run_loop(env, |this, head| {
+            let mut body_env = head.clone();
+            this.special_scopes.push(SpecialScopeCtx::new(true));
+            if let Some(b) = &body {
+                this.analyse_stmt(&mut body_env, b);
+            }
+            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
+            else {
+                panic!("Just pushed at the top");
+            };
+
+            let mut back = body_env;
+            for c in continues {
+                back = this.join(back, c);
+            }
+            let mut exit = head.clone();
+            for b in breaks {
+                exit = this.join(exit, b);
+            }
+            LoopOutcome {
+                back_edge: back,
+                exit,
+            }
         });
 
-        let mut incoming: Option<FxHashMap<SymbolId, Type>> = None;
-        let mut has_default = false;
-        let mut last: Option<(FxHashMap<SymbolId, Type>, DeadCodeStatus)> = None;
+        self.exit_scope();
+    }
 
-        for clause in stmt.clauses() {
-            let (range, body) = match clause {
-                SwitchClause::Case(case) => {
-                    if let Some(test) = case.test() {
-                        let case_type = self.expr_to_type_with_range(&test);
-                        let case_flags = case_type.kind.type_flags();
-                        if let Some(flags) = discriminant_flags
-                            && !case_flags.intersects(TypeFlags::ANY)
-                            && !flags.intersects(TypeFlags::ANY)
-                            && !(case_flags.intersects(flags)
-                                || case_flags.intersects(TypeFlags::NUMBER)
-                                    && flags.intersects(TypeFlags::NUMBER))
-                        {
-                            self.diagnostics.push(Diagnostic {
-                                message: format!(
-                                    "Case of type '{}' is incompitable with the discriminant of type '{}'",
-                                    self.type_to_str(&case_type.kind),
-                                    self.type_to_str(typ.as_ref().expect("If we have flags then we must have the type")
-                                )),
-                                range: case_type.range,
-                                severity: DiagnosticSeverity::Warning,
-                            });
+    fn analyse_for(&mut self, env: &mut Env, s: &ForStatement) {
+        self.enter_scope(s.syntax().text_range());
+        if let Some(init) = s.initialiser() {
+            match init.kind() {
+                Some(ForInitialiserKind::LocalVariableDeclaration(d)) => {
+                    self.analyse_local(env, &d);
+                }
+                Some(ForInitialiserKind::LocalFunctionDeclaration(f)) => {
+                    self.analyse_local_function(env, &f);
+                }
+                Some(ForInitialiserKind::Expression(e)) => {
+                    self.analyse_expr(env, &e);
+                }
+                None => {}
+            }
+        }
+        let cond = s.condition().and_then(|c| c.expression());
+        let inc = s.increment().and_then(|c| c.expression());
+        let body = s.body();
+        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+
+        self.run_loop(env, |this, head| {
+            let mut e = head.clone();
+            if let Some(c) = &cond {
+                this.analyse_expr(&mut e, c);
+            }
+            let mut body_env = e.clone();
+            if let Some(c) = &cond {
+                this.narrow(&mut body_env, c, true);
+            }
+            this.special_scopes.push(SpecialScopeCtx::new(true));
+            if let Some(b) = &body {
+                this.analyse_stmt(&mut body_env, b);
+            }
+            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
+            else {
+                panic!("Just pushed at the top");
+            };
+            let mut back = body_env;
+            for c in continues {
+                back = this.join(back, c);
+            }
+            if back.reachable
+                && let Some(i) = &inc
+            {
+                this.analyse_expr(&mut back, i);
+            }
+            let mut exit = if const_true {
+                Env::unreachable()
+            } else {
+                let mut x = e;
+                if let Some(c) = &cond {
+                    this.narrow(&mut x, c, false);
+                }
+                x
+            };
+            for b in breaks {
+                exit = this.join(exit, b);
+            }
+            LoopOutcome {
+                back_edge: back,
+                exit,
+            }
+        });
+        self.exit_scope();
+    }
+
+    fn analyse_switch(&mut self, env: &mut Env, s: &SwitchStatement) {
+        let disc = s.discriminant();
+        if let Some(d) = &disc {
+            self.analyse_expr(env, d);
+        }
+        let entry = env.clone();
+        self.special_scopes.push(SpecialScopeCtx::new(false));
+        self.enter_scope(s.syntax().text_range());
+        let mut fall = Env::unreachable();
+        let mut has_default = false;
+
+        for clause in s.clauses() {
+            let mut e = entry.clone();
+            let body: Vec<Stmt>;
+            match &clause {
+                SwitchClause::Case(c) => {
+                    if let Some(t) = c.test() {
+                        self.analyse_expr(&mut e, &t);
+                        if let Some(d) = &disc {
+                            self.narrow_equality(&mut e, d, &t, true);
                         }
                     }
-                    (case.syntax().text_range(), case.body().collect::<Vec<_>>())
+                    body = c.body().collect();
                 }
-                SwitchClause::Default(default) => {
+                SwitchClause::Default(d) => {
                     has_default = true;
-                    (
-                        default.syntax().text_range(),
-                        default.body().collect::<Vec<_>>(),
-                    )
+                    body = d.body().collect();
                 }
-            };
-
-            let (changes, status) = self.run_switch_clause(range, &body, incoming.take());
-            // Non-dead clause falls into the next one.
-            incoming = (!status.is_dead()).then(|| changes.clone());
-            last = Some((changes, status));
+            }
+            let mut e = self.join(e, fall);
+            for st in &body {
+                self.analyse_stmt(&mut e, st);
+            }
+            fall = e;
         }
 
-        if !can_break {
-            self.allowed_flow.remove(AllowedFlowStatements::BREAK);
-        }
-        let target = self.break_targets.pop().expect("pushed above");
+        self.exit_scope();
+        let Some(SpecialScopeCtx::Switch { breaks }) = self.special_scopes.pop() else {
+            panic!("Just pushed at the top");
+        };
 
-        let mut paths: Vec<FxHashMap<SymbolId, Type>> = target.snapshots;
-        match last {
-            Some((changes, status)) if !status.is_dead() => paths.push(changes), // falls off the end
-            None => paths.push(FxHashMap::default()),                            // no clauses
-            _ => {}
+        let mut exit = fall;
+        for b in breaks {
+            exit = self.join(exit, b);
         }
         if !has_default {
-            paths.push(FxHashMap::default()); // no case matched: pre-switch types
+            exit = self.join(exit, entry);
+        }
+        *env = exit;
+    }
+
+    fn analyse_try(&mut self, env: &mut Env, s: &TryStatement) {
+        let pre = env.clone();
+        if let Some(b) = s.body() {
+            self.analyse_stmt(env, &b);
         }
 
-        if paths.is_empty() {
-            self.dead_code_status = DeadCodeStatus::DeadNotReported;
+        let Some(cc) = s.catch_clause() else {
             return;
-        }
+        };
 
-        let symbols: FxHashSet<SymbolId> = paths.iter().flat_map(|p| p.keys().copied()).collect();
-        for symbol in symbols {
-            let before = self
-                .flow_types
-                .get_at(symbol, end)
-                .cloned()
-                .unwrap_or(Type::ANY);
-            let joined = paths
-                .iter()
-                .map(|p| p.get(&symbol).unwrap_or(&before))
-                .cloned()
-                .reduce(|a, b| merge_types(&a, &b))
-                .expect("paths is non-empty");
-            self.apply_narrowing(symbol, end, joined);
+        let mut catch_env = self.join(pre, env.clone());
+        self.enter_scope(cc.body().map_or_else(
+            || TextRange::empty(cc.syntax().text_range().end()),
+            |body| body.syntax().text_range(),
+        ));
+
+        if let Some(binding) = cc.binding()
+            && let Some((name_range, name)) = get_name(&binding)
+        {
+            let ty = Type::STRING.add_any();
+            let symbol = self.symbol_with_info(
+                env,
+                &binding,
+                SymbolKind::Local(LocalKind::Exception),
+                name.clone(),
+                name_range,
+                SymbolFlags::default(),
+                ty.clone(),
+                Some((
+                    TypeWithRange(ty, binding.syntax().text_range()),
+                    CheckTypeSource::Variable,
+                )),
+            );
+
+            insert_symbol(&mut self.current_scope().locals, name, symbol);
         }
+        if let Some(st) = cc.body() {
+            self.analyse_stmt(&mut catch_env, &st);
+        }
+        self.exit_scope();
+        *env = self.join(env.clone(), catch_env);
     }
 
-    fn run_switch_clause(
-        &mut self,
-        range: TextRange,
-        body: &[Stmt],
-        incoming: Option<FxHashMap<SymbolId, Type>>,
-    ) -> (FxHashMap<SymbolId, Type>, DeadCodeStatus) {
-        self.enter_scope(range);
-
-        let flow_stack_index = self.flow_stack.len();
-
-        // Fallthrough from the previous clause: pre-switch types ∪ its end types.
-        for (symbol, ty) in incoming.into_iter().flatten() {
-            let before = self
-                .flow_types
-                .get_at(symbol, range.start())
-                .cloned()
-                .unwrap_or(Type::ANY);
-            self.apply_narrowing(symbol, range.start(), merge_types(&before, &ty));
-        }
-
-        for s in body {
-            self.collect_stmt(s);
-        }
-
-        let changes = self.erase_changes(flow_stack_index, range);
-        let status = self.exit_scope();
-        (changes, status)
-    }
-
-    fn return_statement(&mut self, stmt: &ReturnStatement) {
+    fn analyse_return(&mut self, env: &mut Env, stmt: &ReturnStatement) {
         let value = stmt.value().map_or_else(
-            || TypeWithRange {
-                range: stmt.syntax().text_range(),
-                kind: Type::NULL,
-            },
-            |v| self.expr_to_type_with_range(&v),
+            || TypeWithRange(Type::NULL, stmt.syntax().text_range()),
+            |v| self.analyse_expr_with_range(env, &v),
         );
 
-        self.dead_code_status = DeadCodeStatus::DeadNotReported;
+        env.reachable = false;
 
         let Some(function) = self.function else {
             if stmt.value().is_some() {
@@ -4251,23 +4279,17 @@ impl<'db> Resolver<'db> {
         let new = self.update_type(
             &ret,
             is_explicit,
-            TypeWithRange {
-                kind: value.kind,
-                range: stmt.syntax().text_range(),
-            },
+            TypeWithRange(value.0, stmt.syntax().text_range()),
             CheckTypeSource::Return,
         );
 
         self.arena[function].back = FunctionBack::Return(new);
     }
 
-    fn yield_statement(&mut self, stmt: &YieldStatement) {
+    fn analyse_yield(&mut self, env: &mut Env, stmt: &YieldStatement) {
         let value = stmt.value().map_or_else(
-            || TypeWithRange {
-                range: stmt.syntax().text_range(),
-                kind: Type::default(),
-            },
-            |v| self.expr_to_type_with_range(&v),
+            || TypeWithRange(Type::ANY, stmt.syntax().text_range()),
+            |v| self.analyse_expr_with_range(env, &v),
         );
 
         let Some(function) = self.function else {
@@ -4296,7 +4318,7 @@ impl<'db> Resolver<'db> {
             // Yielding will always result in a generator, return values are ignored and return
             // is only used as a stop sign for the generator
             FunctionBack::Return(_) => {
-                self.arena[function].back = FunctionBack::Yield(value.kind);
+                self.arena[function].back = FunctionBack::Yield(value.0);
                 return;
             }
             FunctionBack::Yield(yields) => yields.clone(),
@@ -4310,110 +4332,57 @@ impl<'db> Resolver<'db> {
         let new = self.update_type(
             &yields,
             is_explicit,
-            TypeWithRange {
-                kind: value.kind,
-                range: stmt.syntax().text_range(),
-            },
+            TypeWithRange(value.0, stmt.syntax().text_range()),
             CheckTypeSource::Yield,
         );
 
         self.arena[function].back = FunctionBack::Yield(new);
     }
 
-    fn continue_statement(&mut self, stmt: &ContinueStatement) {
-        if !self
-            .allowed_flow
-            .intersects(AllowedFlowStatements::CONTINUE)
-        {
-            self.diagnostics.push(Diagnostic {
+    fn analyse_continue(&mut self, env: &mut Env, stmt: &ContinueStatement) {
+        let target = self
+            .special_scopes
+            .iter_mut()
+            .rev() // innermost first
+            .find_map(|ctx| match ctx {
+                SpecialScopeCtx::Loop { continues, .. } => Some(continues),
+                SpecialScopeCtx::Switch { .. } => None,
+            });
+
+        match target {
+            Some(continues) => continues.push(env.clone()),
+            None => self.diagnostics.push(Diagnostic {
                 message: "'continue' has to be in a loop block".to_owned(),
                 range: stmt.syntax().text_range(),
                 ..Default::default()
-            });
+            }),
         }
-        self.dead_code_status = DeadCodeStatus::DeadNotReported;
+
+        env.reachable = false;
     }
 
-    fn break_statement(&mut self, stmt: &BreakStatement) {
-        let at = stmt.syntax().text_range().end();
-        if let Some(start) = self.break_targets.last().map(|t| t.start) {
-            // Last entry before `at` per symbol is the current type; erased clauses
-            // have restore entries, so earlier clauses don't leak in.
-            let snap = self.flow_types.changes_in(TextRange::new(start, at));
-            self.break_targets
-                .last_mut()
-                .expect("The .last() returns Some in this branch")
-                .snapshots
-                .push(snap);
-        }
-
-        if !self.allowed_flow.contains(AllowedFlowStatements::BREAK) {
-            self.diagnostics.push(Diagnostic {
+    fn analyse_break(&mut self, env: &mut Env, stmt: &BreakStatement) {
+        match self.special_scopes.last_mut() {
+            Some(SpecialScopeCtx::Loop { breaks, .. } | SpecialScopeCtx::Switch { breaks }) => {
+                breaks.push(env.clone());
+            }
+            None => self.diagnostics.push(Diagnostic {
                 message: "'break' has to be in a loop or 'switch' block".to_owned(),
                 range: stmt.syntax().text_range(),
                 ..Default::default()
-            });
+            }),
         }
-        self.dead_code_status = DeadCodeStatus::DeadNotReported;
+
+        env.reachable = false;
     }
 
-    fn try_statement(&mut self, stmt: &TryStatement) {
-        if let Some(body) = stmt.body() {
-            self.enter_scope(body.syntax().text_range());
-
-            let flow_stack_index = self.flow_stack.len();
-            self.collect_stmt(&body);
-            self.erase_changes(flow_stack_index, body.syntax().text_range());
-
-            self.exit_scope();
-        }
-
-        let Some(catch) = stmt.catch_clause() else {
-            return;
-        };
-
-        self.enter_scope(catch.body().map_or_else(
-            || TextRange::empty(catch.syntax().text_range().end()),
-            |body| body.syntax().text_range(),
-        ));
-
-        if let Some(binding) = catch.binding()
-            && let Some((name_range, name)) = get_name(&binding)
-        {
-            let typ = Type::STRING.add_any();
-            let symbol = self.symbol_with_info(
-                &binding,
-                SymbolKind::Local(LocalKind::Exception),
-                name.clone(),
-                name_range,
-                SymbolFlags::default(),
-                typ.clone(),
-                Some((
-                    TypeWithRange {
-                        kind: typ,
-                        range: binding.syntax().text_range(),
-                    },
-                    CheckTypeSource::Variable,
-                )),
-            );
-
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
-        }
-
-        if let Some(body) = catch.body() {
-            let flow_stack_index = self.flow_stack.len();
-            self.collect_stmt(&body);
-            self.erase_changes(flow_stack_index, body.syntax().text_range());
-        }
-
-        self.exit_scope();
-    }
-
-    fn throw_statement(&mut self, stmt: &ThrowStatement) {
+    fn analyse_throw(&mut self, env: &mut Env, stmt: &ThrowStatement) {
         // mark current function as exception throwing
-        let value = stmt.value().map_or(Type::ANY, |v| self.expr_to_type(&v));
+        let value = stmt
+            .value()
+            .map_or(Type::ANY, |v| self.analyse_expr(env, &v));
 
-        self.dead_code_status = DeadCodeStatus::DeadNotReported;
+        env.reachable = false;
         let Some(function) = self.function else {
             return;
         };
@@ -4431,106 +4400,73 @@ impl<'db> Resolver<'db> {
         let new = self.update_type(
             &throws,
             is_explicit,
-            TypeWithRange {
-                kind: value,
-                range: stmt.syntax().text_range(),
-            },
+            TypeWithRange(value, stmt.syntax().text_range()),
             CheckTypeSource::Throw,
         );
 
         self.arena[function].throws = Some(new);
     }
 
-    fn expr_to_type(&mut self, expr: &Expr) -> Type {
-        let kind = self.collect_expr(expr);
-        self.expr_kind_to_type(kind.as_ref(), expr.syntax().text_range().end())
+    fn analyse_expr_with_range(&mut self, env: &mut Env, expr: &Expr) -> TypeWithRange {
+        TypeWithRange(self.analyse_expr(env, expr), expr.syntax().text_range())
     }
 
-    fn literal_string_text(&mut self, expr: &Expr) -> Option<Box<str>> {
-        let Expr::Literal(lit) = expr else {
-            return None;
-        };
-        let (kind, token) = lit.token()?;
-        let name_kind = match kind {
-            LiteralExpressionKind::String => StringNameKind::Normal,
-            LiteralExpressionKind::VerbatimString => StringNameKind::Verbatim,
-            _ => return None,
-        };
-        let id = self.string(&(name_kind, token));
-        Some(self.get(id).text.clone())
-    }
-
-    fn condition_symbol(&self, expr: &Expr) -> Option<SymbolId> {
-        match self.expr_kind_at(expr.syntax().text_range()) {
-            None | Some(ExpressionKind::Literal(_)) => None,
-            Some(ExpressionKind::Symbol(id)) => Some(*id),
-        }
-    }
-
-    fn expr_to_type_with_range(&mut self, expr: &Expr) -> TypeWithRange {
-        TypeWithRange {
-            kind: self.expr_to_type(expr),
-            range: expr.syntax().text_range(),
-        }
-    }
-
-    fn collect_expr(&mut self, expr: &Expr) -> NullableExprKind {
-        let kind = match expr {
-            Expr::Literal(expr) => self.literal_expression::<false>(expr),
-            Expr::TableLiteral(expr) => Some(self.table_literal_expression(expr)),
-            Expr::Class(expr) => Some(self.class_expression(expr)),
-            Expr::ArrayLiteral(expr) => Some(self.array_literal_expression(expr)),
-            Expr::Name(expr) => self.name_expression(expr),
-            Expr::This(expr) => Some(self.this_expression(expr)),
-            Expr::RootAccess(expr) => self.root_access_expression(expr),
-            Expr::Base(expr) => Some(self.base_expression(expr)),
-            Expr::MemberAccess(expr) => self.member_access_expression(expr),
-            Expr::ElementAccess(expr) => self.element_access_expression(expr),
-            Expr::Call(expr) => self.call_expression(expr),
-            Expr::Clone(expr) => self.clone_expression(expr),
-            Expr::Binary(expr) => self.binary_expression(expr),
-            Expr::Conditional(expr) => Some(self.conditional_expression(expr)),
-            Expr::PrefixUnary(expr) => self.prefix_unary_expression(expr),
-            Expr::PrefixUpdate(expr) => self.prefix_update_expression(expr),
-            Expr::PostfixUpdate(expr) => self.postfix_update_expression(expr),
-            Expr::Delete(expr) => self.delete_expression(expr),
-            Expr::TypeOf(expr) => Some(self.type_of_expression(expr)),
-            Expr::Resume(expr) => self.resume_expression(expr),
-            Expr::RawCall(expr) => self.raw_call_expression(expr),
-            Expr::File(_) => Some(ExpressionKind::Literal(Type::STRING)),
-            Expr::Line(_) => Some(ExpressionKind::Literal(Type::INTEGER)),
-            Expr::Parenthesised(expr) => self.parenthesised_expression(expr),
-            Expr::Function(expr) => Some(self.function_expression(expr)),
-            Expr::Lambda(expr) => Some(self.lambda_expression(expr)),
+    fn analyse_expr(&mut self, env: &mut Env, expr: &Expr) -> Type {
+        let ty = match expr {
+            Expr::Literal(expr) => self.literal_expression(expr),
+            Expr::TableLiteral(expr) => self.analyse_table(env, expr),
+            Expr::Class(expr) => self.analyse_class_expression(env, expr),
+            Expr::ArrayLiteral(expr) => self.array_literal_expression(env, expr),
+            Expr::Name(expr) => self.analyse_name(env, expr),
+            Expr::This(expr) => self.this_expression(expr),
+            Expr::RootAccess(expr) => self.analyse_root_access(env, expr),
+            Expr::Base(expr) => self.base_expression(expr),
+            Expr::MemberAccess(expr) => self.analyse_member_access(env, expr),
+            Expr::ElementAccess(expr) => self.analyse_element_access(env, expr),
+            Expr::Call(expr) => self.analyse_call(env, expr),
+            Expr::Clone(expr) => self.analyse_clone(env, expr),
+            Expr::Binary(expr) => self.analyse_binary(env, expr),
+            Expr::Conditional(expr) => self.analyse_conditional(env, expr),
+            Expr::PrefixUnary(expr) => self.prefix_unary_expression(env, expr),
+            Expr::PrefixUpdate(expr) => self.prefix_update_expression(env, expr),
+            Expr::PostfixUpdate(expr) => self.postfix_update_expression(env, expr),
+            Expr::Delete(expr) => self.analyse_delete(env, expr),
+            Expr::TypeOf(expr) => self.analyse_type_of(env, expr),
+            Expr::Resume(expr) => self.analyse_resume(env, expr),
+            Expr::RawCall(expr) => self.analyse_raw_call(env, expr),
+            Expr::File(_) => Type::STRING,
+            Expr::Line(_) => Type::INTEGER,
+            Expr::Parenthesised(expr) => self.analyse_parenthesised(env, expr),
+            Expr::Function(expr) => self.function_expression(env, expr),
+            Expr::Lambda(expr) => self.lambda_expression(env, expr),
         };
 
-        if let Some(kind) = kind.clone() {
-            let range = expr.syntax().text_range();
-            self.range_to_expr.insert(range, kind);
-        }
+        self.range_to_type
+            .insert(expr.syntax().text_range(), ty.clone());
 
-        kind
+        ty
     }
 
-    fn literal_expression<const NEGATIVE: bool>(
-        &mut self,
-        expr: &LiteralExpression,
-    ) -> NullableExprKind {
-        let (kind, token) = expr.token()?;
+    fn literal_expression(&mut self, expr: &LiteralExpression) -> Type {
+        let Some((kind, token)) = expr.token() else {
+            return Type::ANY;
+        };
+        let is_negative = expr.minus().is_some();
 
-        Some(match kind {
+        match kind {
             LiteralExpressionKind::DecimalInteger => {
                 let text = token.text();
 
                 if text.starts_with('0') && text.len() > 1 {
+                    let start = token.text_range().start();
                     self.diagnostics.push(Diagnostic {
                         message: "Leading '0' can be removed".to_owned(),
-                        range: token.text_range(),
+                        range: TextRange::new(start, start + TextSize::new(1)),
                         severity: DiagnosticSeverity::Warning,
                     });
                 }
 
-                let signed_text = if NEGATIVE {
+                let signed_text = if is_negative {
                     format!("-{text}")
                 } else {
                     text.to_owned()
@@ -4544,18 +4480,18 @@ impl<'db> Resolver<'db> {
                         message: format!(
                             "Integer literal '{signed_text}' is out of range for a 32-bit integer"
                         ),
-                        range: token.text_range(),
+                        range: expr.syntax().text_range(),
                         severity: DiagnosticSeverity::Warning,
                     });
 
-                    if NEGATIVE { i32::MIN } else { i32::MAX }
+                    if is_negative { i32::MIN } else { i32::MAX }
                 });
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::Integer(Some(value))))
+                Type::Primitive(Primitive::Integer(Some(value)))
             }
             LiteralExpressionKind::OctalInteger => {
                 let text = token.text();
-                let (signed_text, parse_text) = if NEGATIVE {
+                let (signed_text, parse_text) = if is_negative {
                     (format!("-{text}"), format!("-{}", &text[1..]))
                 } else {
                     (text.to_owned(), text[1..].to_owned())
@@ -4567,18 +4503,18 @@ impl<'db> Resolver<'db> {
                         message: format!(
                             "Octal literal '{signed_text}' is out of range for a 32-bit integer"
                         ),
-                        range: token.text_range(),
+                        range: expr.syntax().text_range(),
                         severity: DiagnosticSeverity::Warning,
                     });
 
-                    if NEGATIVE { i32::MIN } else { i32::MAX }
+                    if is_negative { i32::MIN } else { i32::MAX }
                 });
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::Integer(Some(value))))
+                Type::Primitive(Primitive::Integer(Some(value)))
             }
             LiteralExpressionKind::HexInteger => {
                 let text = token.text();
-                let (signed_text, parse_text) = if NEGATIVE {
+                let (signed_text, parse_text) = if is_negative {
                     (format!("-{text}"), format!("-{}", &text[2..]))
                 } else {
                     (text.to_owned(), text[2..].to_owned())
@@ -4590,14 +4526,14 @@ impl<'db> Resolver<'db> {
                         message: format!(
                             "Hex literal '{signed_text}' is out of range for a 32-bit integer"
                         ),
-                        range: token.text_range(),
+                        range: expr.syntax().text_range(),
                         severity: DiagnosticSeverity::Warning,
                     });
 
-                    if NEGATIVE { i32::MIN } else { i32::MAX }
+                    if is_negative { i32::MIN } else { i32::MAX }
                 });
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::Integer(Some(value))))
+                Type::Primitive(Primitive::Integer(Some(value)))
             }
             LiteralExpressionKind::Character => {
                 let text = token.text();
@@ -4651,142 +4587,151 @@ impl<'db> Resolver<'db> {
                     ch.and_then(|c| u8::try_from(c).ok()).map_or(0, i32::from)
                 };
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::Integer(Some(value))))
+                Type::Primitive(Primitive::Integer(Some(value)))
             }
             LiteralExpressionKind::Float => {
                 let text = token.text();
-                let signed_text = if NEGATIVE {
+                let signed_text = if is_negative {
                     format!("-{text}")
                 } else {
                     text.to_owned()
                 };
                 let value = signed_text.parse::<f32>().unwrap_or(0.0);
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::Float(Some(value))))
+                Type::Primitive(Primitive::Float(Some(value)))
             }
             LiteralExpressionKind::String => {
                 let string = self.string(&(StringNameKind::Normal, token));
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::String {
+                Type::Primitive(Primitive::String {
                     kind: StringKind::Arbitrary,
                     literal: Some(string),
-                }))
+                })
             }
             LiteralExpressionKind::VerbatimString => {
                 let string = self.string(&(StringNameKind::Verbatim, token));
 
-                ExpressionKind::Literal(Type::Primitive(Primitive::String {
+                Type::Primitive(Primitive::String {
                     kind: StringKind::Arbitrary,
                     literal: Some(string),
-                }))
+                })
             }
-            LiteralExpressionKind::Null => ExpressionKind::Literal(Type::NULL),
-            LiteralExpressionKind::True => {
-                ExpressionKind::Literal(Type::Primitive(Primitive::Bool(Some(true))))
-            }
-            LiteralExpressionKind::False => {
-                ExpressionKind::Literal(Type::Primitive(Primitive::Bool(Some(false))))
-            }
-        })
+            LiteralExpressionKind::Null => Type::NULL,
+            LiteralExpressionKind::True => Type::Primitive(Primitive::Bool(Some(true))),
+            LiteralExpressionKind::False => Type::Primitive(Primitive::Bool(Some(false))),
+        }
     }
 
-    fn table_literal_expression(&mut self, expr: &TableLiteralExpression) -> ExpressionKind {
+    fn analyse_table(&mut self, env: &mut Env, expr: &TableLiteralExpression) -> Type {
         let table = TableId::new(self.file, self.arena.alloc(TableData::default()));
         let save_symbol = self.container;
         self.container = Container::Table(table);
         for member in expr.members() {
-            self.collect_table_member(&member);
+            self.collect_table_member(env, &member);
         }
         self.container = save_symbol;
 
-        ExpressionKind::Literal(Type::Primitive(Primitive::Table(Some(table))))
+        Type::Primitive(Primitive::Table(Some(table)))
     }
 
-    fn class_expression(&mut self, expr: &ClassExpression) -> ExpressionKind {
-        let class = self.class(expr);
+    fn analyse_class_expression(&mut self, env: &mut Env, expr: &ClassExpression) -> Type {
+        let class = self.class(env, expr);
 
         let save_symbol = self.container;
         self.container = Container::Class(class);
         for member in expr.members() {
-            self.collect_class_member(&member);
+            self.collect_class_member(env, &member);
         }
         self.container = save_symbol;
 
-        ExpressionKind::Literal(Type::Primitive(Primitive::Class(Some(class))))
+        Type::Primitive(Primitive::Class(Some(class)))
     }
 
-    fn array_literal_expression(&mut self, expr: &ArrayLiteralExpression) -> ExpressionKind {
+    fn array_literal_expression(&mut self, env: &mut Env, expr: &ArrayLiteralExpression) -> Type {
         let mut types: Vec<_> = expr
             .elements()
-            .map(|element| self.expr_to_type(&element))
+            .map(|element| self.analyse_expr(env, &element))
             .collect();
 
         let Some(mut typ) = types.pop() else {
-            return ExpressionKind::Literal(Type::ARRAY);
+            return Type::ARRAY;
         };
 
         for next_type in types {
             typ = merge_types(&typ, &next_type);
         }
 
-        ExpressionKind::Literal(Type::Primitive(Primitive::Array(Some(self.array(typ)))))
+        Type::Primitive(Primitive::Array(Some(self.array(typ))))
     }
 
-    fn name_expression(&mut self, expr: &Name) -> NullableExprKind {
-        let ident = expr.identifier()?;
+    fn symbol_value(&self, env: &Env, id: SymbolId) -> Type {
+        env.narrowed
+            .get(&id)
+            .cloned()
+            .unwrap_or_else(|| self.get(id).ty.clone())
+    }
+
+    fn analyse_name(&mut self, env: &Env, expr: &Name) -> Type {
+        let Some(ident) = expr.identifier() else {
+            return Type::ANY;
+        };
+
         let text = ident.text();
 
         let offset = expr.syntax().text_range().end();
-        self.resolve_name(text, offset).map(|id| {
-            self.new_reference(ident.text_range(), id);
-            if matches!(self.get(id).typ, Type::Enum(_))
-                && expr
-                    .syntax()
-                    .parent()
-                    .is_some_and(|p| !ast::MemberAccessExpression::can_cast(p.kind()))
-            {
-                self.diagnostics.push(Diagnostic {
-                    message: "'enum' can only appear in property access expression".to_owned(),
-                    range: expr.syntax().text_range(),
-                    ..Default::default()
-                });
-            }
-            ExpressionKind::Symbol(id)
-        })
+        let Some(id) = self.resolve_name(text, offset) else {
+            return Type::ANY;
+        };
+
+        self.new_reference(ident.text_range(), id);
+        let ty = self.symbol_value(env, id);
+        if matches!(ty, Type::Enum(_))
+            && expr
+                .syntax()
+                .parent()
+                .is_some_and(|p| !ast::MemberAccessExpression::can_cast(p.kind()))
+        {
+            self.diagnostics.push(Diagnostic {
+                message: "'enum' can only appear in property access expression".to_owned(),
+                range: expr.syntax().text_range(),
+                ..Default::default()
+            });
+        }
+        ty
     }
 
-    fn this_expression(&self, _expr: &ThisExpression) -> ExpressionKind {
-        ExpressionKind::Literal(self.execution_container().into())
+    fn this_expression(&self, _expr: &ThisExpression) -> Type {
+        self.execution_container().into()
     }
 
-    fn root_access_expression(&mut self, expr: &RootAccessExpression) -> NullableExprKind {
-        let (name_range, name) = get_name(expr)?;
+    fn analyse_root_access(&mut self, env: &Env, expr: &RootAccessExpression) -> Type {
+        let Some((name_range, name)) = get_name(expr) else {
+            return Type::ANY;
+        };
+
         let offset = expr.syntax().text_range().end();
 
-        self.members_of_table(
-            self.root_table(),
-            FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-            ImportMembers::Root,
-            false,
-        )
-        .into_iter()
-        .find_map(|(member_name, id)| {
-            if name == member_name {
-                self.new_reference(name_range, id);
-                Some(ExpressionKind::Symbol(id))
-            } else {
-                None
-            }
-        })
+        let Some(&id) = self
+            .members_of_table(
+                self.root_table(),
+                FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                ImportMembers::Root,
+                false,
+            )
+            .get(&name)
+        else {
+            return Type::ANY;
+        };
+
+        self.new_reference(name_range, id);
+        self.symbol_value(env, id)
     }
 
-    fn base_expression(&mut self, expr: &BaseExpression) -> ExpressionKind {
+    fn base_expression(&mut self, expr: &BaseExpression) -> Type {
         match self.execution_container() {
             Container::Class(id) | Container::Instance(id) => match self.get(id).inherits {
-                Inherits::Yes(inherits) => {
-                    ExpressionKind::Literal(Type::Primitive(Primitive::Class(Some(inherits))))
-                }
-                Inherits::YesButUnknown => ExpressionKind::Literal(Type::ANY),
+                Inherits::Yes(inherits) => Type::Primitive(Primitive::Class(Some(inherits))),
+                Inherits::YesButUnknown => Type::ANY,
                 Inherits::No => {
                     self.diagnostics.push(Diagnostic {
                         message: "Accessing 'base' in a class that doesn't have a superclass"
@@ -4794,7 +4739,7 @@ impl<'db> Resolver<'db> {
                         range: expr.syntax().text_range(),
                         severity: DiagnosticSeverity::Warning,
                     });
-                    ExpressionKind::Literal(Type::NULL)
+                    Type::NULL
                 }
             },
             _ => {
@@ -4803,124 +4748,119 @@ impl<'db> Resolver<'db> {
                     range: expr.syntax().text_range(),
                     severity: DiagnosticSeverity::Warning,
                 });
-                ExpressionKind::Literal(Type::NULL)
+                Type::NULL
             }
         }
     }
 
-    fn member_access_expression(&mut self, expr: &MemberAccessExpression) -> NullableExprKind {
-        let from = self.expr_to_type(&expr.object()?);
-        let member_part = expr.member_part()?;
-        let (name_range, name) = get_name(&member_part)?;
+    fn analyse_member_access(&mut self, env: &mut Env, expr: &MemberAccessExpression) -> Type {
+        let Some(obj) = expr.object() else {
+            return Type::ANY;
+        };
+        let ot = self.analyse_expr(env, &obj);
+        let Some((name_range, name)) = expr.member_part().and_then(|m| get_name(&m)) else {
+            return Type::ANY;
+        };
 
         let offset = expr.syntax().text_range().end();
 
-        let result = self
+        let Some(&id) = self
             .members_of_type(
-                from.clone(),
+                ot.clone(),
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
-            .into_iter()
-            .find_map(|(member_name, id)| {
-                if name == member_name {
-                    self.new_reference(name_range, id);
-                    Some(ExpressionKind::Symbol(id))
-                } else {
-                    None
-                }
-            });
-
-        if result.is_none() {
-            self.no_member_error(&from, &name, expr.syntax().text_range());
-        }
-        result
+            .get(&name)
+        else {
+            self.no_member_error(&ot, &name, expr.syntax().text_range());
+            return Type::ANY;
+        };
+        self.new_reference(name_range, id);
+        self.symbol_value(env, id)
     }
 
-    fn element_access_expression(&mut self, expr: &ElementAccessExpression) -> NullableExprKind {
-        let from = self.expr_to_type(&expr.object()?);
-        let index = expr.index()?.expression()?;
+    fn analyse_element_access(&mut self, env: &mut Env, expr: &ElementAccessExpression) -> Type {
+        let Some(obj) = expr.object() else {
+            return Type::ANY;
+        };
 
-        let expr_kind = self.collect_expr(&index)?;
+        let ot = self.analyse_expr(env, &obj);
+        let Some(index) = expr.index().and_then(|i| i.expression()) else {
+            return Type::ANY;
+        };
 
-        match self.expr_kind_to_type(Some(&expr_kind), expr.syntax().text_range().end()) {
+        let index_type = self.analyse_expr(env, &index);
+
+        match index_type {
             Type::Primitive(Primitive::String {
                 literal: Some(id), ..
             }) => {
                 let string = self.get(id);
                 let text = string.text.clone();
 
-                let name_range = matches!(expr_kind, ExpressionKind::Literal(_))
-                    .then_some(string.unquoted_range);
+                let name_range = matches!(index, Expr::Literal(_)).then_some(string.unquoted_range);
 
                 let offset = expr.syntax().text_range().end();
 
-                let result = self
+                let Some(&id) = self
                     .members_of_type(
-                        from.clone(),
+                        ot.clone(),
                         FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                         false,
                     )
-                    .into_iter()
-                    .find_map(|(name, id)| {
-                        if name == text {
-                            if let Some(range) = name_range {
-                                self.new_reference(range, id);
-                            }
-                            Some(ExpressionKind::Symbol(id))
-                        } else {
-                            None
-                        }
-                    });
+                    .get(&text)
+                else {
+                    self.no_member_error(&ot, &text, expr.syntax().text_range());
+                    return Type::ANY;
+                };
 
-                if result.is_none() {
-                    self.no_member_error(&from, &text, index.syntax().text_range());
+                if let Some(range) = name_range {
+                    self.new_reference(range, id);
                 }
-
-                result
+                self.symbol_value(env, id)
             }
             typ => {
                 let index_flags = typ.type_flags();
                 if index_flags.intersects(TypeFlags::STRING) {
-                    return None;
+                    return Type::ANY;
                 }
 
-                match from.to_array() {
+                match ot.to_array() {
                     Ok(id) => {
                         if index_flags.intersects(TypeFlags::NUMBER) {
-                            return Some(ExpressionKind::Literal(self.get(id).kind.clone()));
+                            return self.get(id).kind.clone();
                         }
 
                         if index_flags.intersects(TypeFlags::ANY) {
-                            return Some(ExpressionKind::Literal(self.get(id).kind.add_any()));
+                            return self.get(id).kind.add_any();
                         }
                     }
                     Err(ToPrimitiveError::NotSpecific) => {
                         if index_flags.intersects(TypeFlags::NUMBER_OR_ANY) {
-                            return None;
+                            return Type::ANY;
                         }
                     }
                     Err(ToPrimitiveError::WrongTypeWithAny | ToPrimitiveError::WrongType) => {
-                        if from.type_flags().intersects(TypeFlags::STRING) {
+                        if ot.type_flags().intersects(TypeFlags::STRING) {
                             if index_flags.intersects(TypeFlags::NUMBER) {
-                                return Some(ExpressionKind::Literal(Type::INTEGER));
+                                return Type::INTEGER;
                             }
 
                             if index_flags.intersects(TypeFlags::ANY) {
-                                return Some(ExpressionKind::Literal(Type::INTEGER.add_any()));
+                                return Type::INTEGER.add_any();
                             }
                         } else if index_flags.intersects(TypeFlags::ANY) {
-                            return None;
+                            return Type::ANY;
                         }
                     }
                 }
 
-                if !from.type_flags().intersects(TypeFlags::HAS_MEMBERS_OR_ANY) {
+                if !ot.type_flags().intersects(TypeFlags::HAS_MEMBERS_OR_ANY) {
                     // All ANY indices are handled in the match statement above
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Trying to index into '{}' using '{}'",
-                            self.type_to_str_generic(&from),
+                            self.type_to_str_generic(&ot),
                             self.type_to_str_generic(&typ)
                         ),
                         range: index.syntax().text_range(),
@@ -4928,7 +4868,7 @@ impl<'db> Resolver<'db> {
                     });
                 }
 
-                None
+                Type::ANY
             }
         }
     }
@@ -4937,13 +4877,11 @@ impl<'db> Resolver<'db> {
         match expr.callee()?.expression()? {
             Expr::MemberAccess(expr) => {
                 let object = expr.object()?;
-                let expr = self.expr_kind_at(object.syntax().text_range())?;
-                Some(self.expr_kind_to_type(Some(expr), object.syntax().text_range().end()))
+                self.type_at(object.syntax().text_range())
             }
             Expr::ElementAccess(expr) => {
                 let object = expr.object()?;
-                let expr = self.expr_kind_at(object.syntax().text_range())?;
-                Some(self.expr_kind_to_type(Some(expr), object.syntax().text_range().end()))
+                self.type_at(object.syntax().text_range())
             }
             Expr::RootAccess(_) => Some(Type::Primitive(Primitive::Table(Some(self.root_table())))),
             _ => None,
@@ -4952,75 +4890,80 @@ impl<'db> Resolver<'db> {
 
     fn expr_to_type_with_range_contextual(
         &mut self,
+        env: &mut Env,
         expr: &Expr,
         callee: Option<FunctionId>,
         arg_index: usize,
     ) -> TypeWithRange {
         let expected = callee.and_then(|id| {
             let param_symbol = *self.get(id).params.get(arg_index)?;
-            self.get(param_symbol).typ.to_function().ok()
+            self.get(param_symbol).ty.to_function().ok()
         });
         let range = expr.syntax().text_range();
 
         let kind = match (expected, expr) {
             (Some(sig), Expr::Function(fexpr)) => {
-                Some(self.function_expression_with_expected(fexpr, Some(sig)))
+                self.function_expression_with_expected(env, fexpr, Some(sig))
             }
             (Some(sig), Expr::Lambda(lexpr)) => {
-                Some(self.lambda_expression_with_expected(lexpr, Some(sig)))
+                self.lambda_expression_with_expected(env, lexpr, Some(sig))
             }
-            _ => self.collect_expr(expr),
+            _ => self.analyse_expr(env, expr),
         };
 
-        if let Some(kind) = kind.clone() {
-            self.range_to_expr.insert(range, kind);
-        }
+        self.range_to_type.insert(range, kind.clone());
 
-        TypeWithRange {
-            kind: self.expr_kind_to_type(kind.as_ref(), range.end()),
-            range,
-        }
+        TypeWithRange(kind, range)
     }
 
-    fn call_expression(&mut self, expr: &CallExpression) -> NullableExprKind {
-        let obj = self.expr_to_type_with_range(&expr.callee()?.expression()?);
-        let callee_id = obj.kind.to_function().ok();
+    fn analyse_call(&mut self, env: &mut Env, expr: &CallExpression) -> Type {
+        let Some(callee) = expr.callee().and_then(|c| c.expression()) else {
+            return Type::ANY;
+        };
+
+        let obj = self.analyse_expr_with_range(env, &callee);
+        let callee_id = obj.0.to_function().ok();
 
         let arguments: Vec<_> = expr
             .arguments()
             .enumerate()
-            .map(|(i, arg)| self.expr_to_type_with_range_contextual(&arg, callee_id, i))
+            .map(|(i, arg)| self.expr_to_type_with_range_contextual(env, &arg, callee_id, i))
             .collect();
 
         let context = self
             .special_context(expr)
             .unwrap_or_else(|| self.execution_container().into());
 
-        Some(ExpressionKind::Literal(
-            self.callable(&context, &obj, &arguments)?,
-        ))
+        self.callable(env, &context, &obj, &arguments)
+            .unwrap_or(Type::ANY)
     }
 
-    fn clone_expression(&mut self, expr: &CloneExpression) -> NullableExprKind {
-        let operand = expr.operand()?;
-        let typ = self.expr_to_type(&operand);
-        Some(ExpressionKind::Literal(typ))
+    fn analyse_clone(&mut self, env: &mut Env, expr: &CloneExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+
+        self.analyse_expr(env, &operand)
     }
 
     fn extract_lhs_and_rhs(
         &mut self,
+        env: &mut Env,
         expr: &BinaryExpression,
     ) -> (Option<TypeWithRange>, Option<TypeWithRange>) {
-        let right = expr.rhs().map(|r| self.expr_to_type_with_range(&r));
-        let left = expr.lhs().map(|l| self.expr_to_type_with_range(&l));
+        let right = expr.rhs().map(|r| self.analyse_expr_with_range(env, &r));
+        let left = expr.lhs().map(|l| self.analyse_expr_with_range(env, &l));
         (left, right)
     }
 
     #[allow(clippy::too_many_lines)]
-    fn assignment_lhs(&mut self, expr: &Expr) -> Option<AssignmentLeftHandSide> {
+    fn assignment_lhs(&mut self, env: &mut Env, expr: &Expr) -> AssignmentLeftHandSide {
         match expr {
             Expr::Name(expr) => {
-                let name_token = expr.identifier()?;
+                let Some(name_token) = expr.identifier() else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
+
                 let expr_range = expr.syntax().text_range();
                 let offset = expr_range.end();
 
@@ -5076,78 +5019,83 @@ impl<'db> Resolver<'db> {
                     });
 
                 if let Some((symbol, parent)) = found {
-                    self.range_to_expr
-                        .insert(expr_range, ExpressionKind::Symbol(symbol));
-                    return Some(AssignmentLeftHandSide::Exists {
+                    self.range_to_type
+                        .insert(expr_range, self.symbol_value(env, symbol));
+                    return AssignmentLeftHandSide::Exists {
                         parent,
                         symbol,
                         name_range: expr_range,
                         expr_range,
-                    });
+                    };
                 }
 
-                Some(AssignmentLeftHandSide::CanCreate {
+                AssignmentLeftHandSide::CanCreate {
                     parent: self.container.into(),
                     new_key: name_token.text().into(),
                     name_range: expr_range,
                     expr_range,
-                })
+                }
             }
             Expr::MemberAccess(expr) => {
-                let obj = self.expr_to_type(&expr.object()?);
-                let member_part = expr.member_part()?;
+                let Some(obj) = expr.object() else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
 
-                let (name_range, name) = get_name(&member_part)?;
+                let ty = self.analyse_expr(env, &obj);
+                let Some((name_range, name)) = expr.member_part().and_then(|m| get_name(&m)) else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
+
                 let expr_range = expr.syntax().text_range();
                 let offset = expr_range.end();
 
-                Some(
-                    self.members_of_type(
-                        obj.clone(),
-                        FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(|(member_name, id)| (name == member_name).then_some(id))
-                    .map_or_else(
-                        || AssignmentLeftHandSide::CanCreate {
-                            parent: obj.clone(),
-                            new_key: name,
+                self.members_of_type(
+                    ty.clone(),
+                    FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                    false,
+                )
+                .into_iter()
+                .find_map(|(member_name, id)| (name == member_name).then_some(id))
+                .map_or_else(
+                    || AssignmentLeftHandSide::CanCreate {
+                        parent: ty.clone(),
+                        new_key: name,
+                        name_range,
+                        expr_range,
+                    },
+                    |id| {
+                        self.range_to_type
+                            .insert(expr_range, self.symbol_value(env, id));
+                        AssignmentLeftHandSide::Exists {
+                            parent: Some(ty.clone()),
+                            symbol: id,
                             name_range,
                             expr_range,
-                        },
-                        |id| {
-                            self.range_to_expr
-                                .insert(expr_range, ExpressionKind::Symbol(id));
-                            AssignmentLeftHandSide::Exists {
-                                parent: Some(obj.clone()),
-                                symbol: id,
-                                name_range,
-                                expr_range,
-                            }
-                        },
-                    ),
+                        }
+                    },
                 )
             }
             Expr::ElementAccess(expr) => {
-                let obj = self.expr_to_type(&expr.object()?);
-                let index = expr.index()?.expression()?;
+                let Some(obj) = expr.object() else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
+
+                let obj = self.analyse_expr(env, &obj);
+                let Some(index) = expr.index().and_then(|i| i.expression()) else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
+
                 let expr_range = expr.syntax().text_range();
-                let kind = self.collect_expr(&index);
-                let Some(ExpressionKind::Literal(Type::Primitive(Primitive::String {
-                    literal: Some(id),
-                    ..
-                }))) = kind
+                let kind = self.analyse_expr(env, &index);
+                let Type::Primitive(Primitive::String {
+                    literal: Some(id), ..
+                }) = kind
                 else {
-                    return Some(AssignmentLeftHandSide::NonStringName {
+                    return AssignmentLeftHandSide::NonStringName {
                         parent: obj,
-                        name: TypeWithRange {
-                            kind: self
-                                .expr_kind_to_type(kind.as_ref(), expr.syntax().text_range().end()),
-                            range: index.syntax().text_range(),
-                        },
+                        name: TypeWithRange(kind, index.syntax().text_range()),
                         expr_range,
-                    });
+                    };
                 };
 
                 let string = self.get(id);
@@ -5155,136 +5103,132 @@ impl<'db> Resolver<'db> {
                 let name_range = string.unquoted_range;
                 let offset = expr_range.end();
 
-                Some(
-                    self.members_of_type(
-                        obj.clone(),
-                        FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(|(name, id)| (name == text).then_some(id))
-                    .map_or_else(
-                        || AssignmentLeftHandSide::CanCreate {
-                            parent: obj.clone(),
-                            new_key: text,
+                self.members_of_type(
+                    obj.clone(),
+                    FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                    false,
+                )
+                .into_iter()
+                .find_map(|(name, id)| (name == text).then_some(id))
+                .map_or_else(
+                    || AssignmentLeftHandSide::CanCreate {
+                        parent: obj.clone(),
+                        new_key: text,
+                        name_range,
+                        expr_range,
+                    },
+                    |id| {
+                        self.range_to_type
+                            .insert(expr_range, self.symbol_value(env, id));
+                        AssignmentLeftHandSide::Exists {
+                            parent: Some(obj.clone()),
+                            symbol: id,
                             name_range,
                             expr_range,
-                        },
-                        |id| {
-                            self.range_to_expr
-                                .insert(expr_range, ExpressionKind::Symbol(id));
-                            AssignmentLeftHandSide::Exists {
-                                parent: Some(obj.clone()),
-                                symbol: id,
-                                name_range,
-                                expr_range,
-                            }
-                        },
-                    ),
+                        }
+                    },
                 )
             }
             Expr::RootAccess(expr) => {
-                let (name_range, name) = get_name(expr)?;
+                let Some((name_range, name)) = get_name(expr) else {
+                    return AssignmentLeftHandSide::Invalid(Type::ANY);
+                };
+
                 let expr_range = expr.syntax().text_range();
                 let offset = expr_range.end();
 
                 let root = self.root_table();
-                Some(
-                    self.members_of_table(
-                        root,
-                        FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-                        ImportMembers::Root,
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(|(member_name, id)| (name == member_name).then_some(id))
-                    .map_or_else(
-                        || AssignmentLeftHandSide::CanCreate {
-                            parent: Type::Primitive(Primitive::Table(Some(root))),
-                            new_key: name,
+                self.members_of_table(
+                    root,
+                    FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                    ImportMembers::Root,
+                    false,
+                )
+                .into_iter()
+                .find_map(|(member_name, id)| (name == member_name).then_some(id))
+                .map_or_else(
+                    || AssignmentLeftHandSide::CanCreate {
+                        parent: Type::Primitive(Primitive::Table(Some(root))),
+                        new_key: name,
+                        name_range,
+                        expr_range,
+                    },
+                    |id| {
+                        self.range_to_type
+                            .insert(expr_range, self.symbol_value(env, id));
+                        AssignmentLeftHandSide::Exists {
+                            parent: Some(Type::Primitive(Primitive::Table(Some(root)))),
+                            symbol: id,
                             name_range,
                             expr_range,
-                        },
-                        |id| {
-                            self.range_to_expr
-                                .insert(expr_range, ExpressionKind::Symbol(id));
-                            AssignmentLeftHandSide::Exists {
-                                parent: Some(Type::Primitive(Primitive::Table(Some(root)))),
-                                symbol: id,
-                                name_range,
-                                expr_range,
-                            }
-                        },
-                    ),
+                        }
+                    },
                 )
             }
-            _ => Some(AssignmentLeftHandSide::Invalid(self.collect_expr(expr))),
+            _ => {
+                let ty = self.analyse_expr(env, expr);
+                AssignmentLeftHandSide::Invalid(ty)
+            }
         }
     }
 
-    fn binary_expression(&mut self, expr: &BinaryExpression) -> NullableExprKind {
-        let (operator, _) = expr.operator()?;
+    fn analyse_binary(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let Some((operator, _)) = expr.operator() else {
+            return Type::ANY;
+        };
         match operator {
-            BinaryOperator::NewSlot => self.new_slot_operator(expr),
-            BinaryOperator::Assign => self.assign_operator(expr),
-            BinaryOperator::Comma => self.comma_operator(expr),
-            BinaryOperator::In => Some(self.in_operator(expr)),
-            BinaryOperator::InstanceOf => Some(self.instance_of_operator(expr)),
-            BinaryOperator::Equals | BinaryOperator::NotEquals => {
-                Some(self.equality_operator(expr))
-            }
+            BinaryOperator::NewSlot => self.new_slot_operator(env, expr),
+            BinaryOperator::Assign => self.assign_operator(env, expr),
+            BinaryOperator::Comma => self.comma_operator(env, expr),
+            BinaryOperator::In => self.in_operator(env, expr),
+            BinaryOperator::InstanceOf => self.instance_of_operator(env, expr),
+            BinaryOperator::Equals | BinaryOperator::NotEquals => self.equality_operator(env, expr),
             BinaryOperator::Less
             | BinaryOperator::LessEqual
             | BinaryOperator::Greater
             | BinaryOperator::GreaterEqual
             | BinaryOperator::ThreeWay => {
-                self.comparison_operator(expr);
+                self.comparison_operator(env, expr);
 
-                Some(ExpressionKind::Literal(
-                    if operator == BinaryOperator::ThreeWay {
-                        Type::INTEGER
-                    } else {
-                        Type::BOOL
-                    },
-                ))
+                if operator == BinaryOperator::ThreeWay {
+                    Type::INTEGER
+                } else {
+                    Type::BOOL
+                }
             }
             BinaryOperator::BitwiseAnd
             | BinaryOperator::BitwiseOr
             | BinaryOperator::BitwiseXor
             | BinaryOperator::LeftShift
             | BinaryOperator::RightShift
-            | BinaryOperator::UnsignedRightShift => {
-                self.bitwise_operator(expr);
-
-                Some(ExpressionKind::Literal(Type::INTEGER))
-            }
+            | BinaryOperator::UnsignedRightShift => self.bitwise_operator(env, expr),
 
             BinaryOperator::LogicalAnd | BinaryOperator::LogicalOr => {
-                Some(self.logical_operator(expr))
+                self.logical_operator(env, expr)
             }
 
             BinaryOperator::Add
             | BinaryOperator::Subtract
             | BinaryOperator::Multiply
             | BinaryOperator::Divide
-            | BinaryOperator::Modulo => self.arithmetic_operator(expr, operator),
+            | BinaryOperator::Modulo => self.arithmetic_operator(env, expr, operator),
 
             BinaryOperator::AddAssign
             | BinaryOperator::SubtractAssign
             | BinaryOperator::MultiplyAssign
             | BinaryOperator::DivideAssign
             | BinaryOperator::ModuloAssign => {
-                let right = expr.rhs().map(|r| self.expr_to_type_with_range(&r));
-                let left = expr.lhs().and_then(|l| self.assignment_lhs(&l));
+                let right = expr.rhs().map(|r| self.analyse_expr_with_range(env, &r));
+                let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
 
-                Some(ExpressionKind::Literal(self.arithmetic_assign_operator(
+                self.arithmetic_assign_operator(
+                    env,
                     left,
-                    right.unwrap_or_else(|| TypeWithRange {
-                        kind: Type::default(),
-                        range: expr.syntax().text_range(),
+                    right.unwrap_or_else(|| {
+                        TypeWithRange(Type::default(), expr.syntax().text_range())
                     }),
                     operator,
-                )?))
+                )
             }
         }
     }
@@ -5292,6 +5236,7 @@ impl<'db> Resolver<'db> {
     // Also used by class statement
     fn expr_new_symbol<T: HasDoc>(
         &mut self,
+        env: &mut Env,
         expr: &T,
         name: Option<AssignmentLeftHandSide>,
         value: TypeWithRange,
@@ -5308,13 +5253,14 @@ impl<'db> Resolver<'db> {
                 let (operand, arguments) =
                     to_operand_and_arguments(parent, expr_range, name_range, value.clone());
 
-                let result = self.new_slot(&operand, &arguments);
+                let result = self.new_slot(env, &operand, &arguments);
                 if matches!(result, NewSlotResult::NotAllowed) {
                     return;
                 }
 
-                let typ = value.kind.clone();
+                let typ = value.0.clone();
                 let symbol = self.symbol_with_info(
+                    env,
                     expr,
                     SymbolKind::Property { show_inlay_hint },
                     new_key.clone(),
@@ -5324,8 +5270,8 @@ impl<'db> Resolver<'db> {
                     Some((value, CheckTypeSource::Variable)),
                 );
 
-                self.range_to_expr
-                    .insert(expr_range, ExpressionKind::Symbol(symbol));
+                self.range_to_type
+                    .insert(expr_range, self.symbol_value(env, symbol));
 
                 self.set_symbol(&typ, symbol);
 
@@ -5368,14 +5314,15 @@ impl<'db> Resolver<'db> {
                     let (operand, arguments) =
                         to_operand_and_arguments(parent, expr_range, name_range, value.clone());
 
-                    let result = self.new_slot(&operand, &arguments);
+                    let result = self.new_slot(env, &operand, &arguments);
                     if matches!(result, NewSlotResult::NotAllowed) {
                         return;
                     }
 
                     let name = self.get(symbol).name.clone();
-                    let typ = value.kind.clone();
+                    let typ = value.0.clone();
                     let symbol = self.symbol_with_info(
+                        env,
                         expr,
                         SymbolKind::Property { show_inlay_hint },
                         name.clone(),
@@ -5385,8 +5332,8 @@ impl<'db> Resolver<'db> {
                         Some((value, CheckTypeSource::Variable)),
                     );
 
-                    self.range_to_expr
-                        .insert(expr_range, ExpressionKind::Symbol(symbol));
+                    self.range_to_type
+                        .insert(expr_range, self.symbol_value(env, symbol));
 
                     self.set_symbol(&typ, symbol);
 
@@ -5422,14 +5369,11 @@ impl<'db> Resolver<'db> {
                 expr_range,
             }) => {
                 let container = Container::try_from(&parent);
-                let id = value.kind.to_function();
+                let id = value.0.to_function();
 
                 let arguments = [name, value];
-                let operand = TypeWithRange {
-                    kind: parent,
-                    range: expr_range,
-                };
-                self.new_slot(&operand, &arguments);
+                let operand = TypeWithRange(parent, expr_range);
+                self.new_slot(env, &operand, &arguments);
 
                 if let Ok(container) = container
                     && let Ok(id) = id
@@ -5443,52 +5387,47 @@ impl<'db> Resolver<'db> {
         }
     }
 
-    fn new_slot_operator(&mut self, expr: &BinaryExpression) -> NullableExprKind {
-        let right_kind = expr.rhs().and_then(|r| self.collect_expr(&r));
-        let left = expr.lhs().and_then(|l| self.assignment_lhs(&l));
+    fn new_slot_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let right_kind = expr.rhs().map(|r| self.analyse_expr(env, &r));
+        let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
 
         let right = right_kind.as_ref().map_or_else(
-            || TypeWithRange {
-                kind: Type::default(),
-                range: expr.syntax().text_range(),
-            },
-            |r| TypeWithRange {
-                kind: self
-                    .expr_kind_to_type(Some(r), expr.syntax().text_range().end())
-                    .add_any(),
-                range: expr
+            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
+            |r| {
+                TypeWithRange (
+                r.clone().add_any(),
+                expr
                     .rhs()
                     .expect(
                         "For right_kind to be Some, rhs has to exist in order to do collect_expr",
                     )
                     .syntax()
                     .text_range(),
+            )
             },
         );
-        let is_literal = matches!(right_kind, Some(ExpressionKind::Literal(_)));
-        self.expr_new_symbol(expr, left, right, true, is_literal);
 
-        right_kind
+        self.expr_new_symbol(env, expr, left, right, true, true);
+
+        right_kind.unwrap_or(Type::ANY)
     }
 
-    fn assign_operator(&mut self, expr: &BinaryExpression) -> NullableExprKind {
-        let right_kind = expr.rhs().and_then(|r| self.collect_expr(&r));
-        let left = expr.lhs().and_then(|l| self.assignment_lhs(&l));
+    fn assign_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let right_kind = expr.rhs().map(|r| self.analyse_expr(env, &r));
+        let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
 
         let right = right_kind.as_ref().map_or_else(
-            || TypeWithRange {
-                kind: Type::default(),
-                range: expr.syntax().text_range(),
-            },
-            |r| TypeWithRange {
-                kind: self.expr_kind_to_type(Some(r), expr.syntax().text_range().end()),
-                range: expr
+            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
+            |r| {
+                TypeWithRange (r.clone(),
+                expr
                     .rhs()
                     .expect(
                         "For right_kind to be Some, rhs has to exist in order to do collect_expr",
                     )
                     .syntax()
                     .text_range(),
+            )
             },
         );
 
@@ -5498,13 +5437,15 @@ impl<'db> Resolver<'db> {
         // ...
         // }
         if let Some(container) = lhs_container(left.as_ref())
-            && matches!(right_kind, Some(ExpressionKind::Literal(_)))
-            && let Ok(id) = right.kind.to_function()
+            // && matches!(right_kind, Some(ExpressionKind::Literal(_)))
+            && let Ok(id) = right.0.to_function()
             && let Some(function) = self.get_mut(id)
             && let Some(imp) = function.imp.as_mut()
         {
             imp.container = container;
         }
+
+        let ty = right_kind.unwrap_or(Type::ANY);
 
         match left {
             Some(AssignmentLeftHandSide::CanCreate {
@@ -5516,7 +5457,7 @@ impl<'db> Resolver<'db> {
                 let (operand, arguments) =
                     to_operand_and_arguments(parent, expr_range, name_range, right);
 
-                self.set(&operand, &arguments);
+                self.set(env, &operand, &arguments);
             }
             Some(AssignmentLeftHandSide::Exists {
                 parent,
@@ -5532,29 +5473,29 @@ impl<'db> Resolver<'db> {
                         range: expr_range,
                         ..Default::default()
                     });
-                    return right_kind;
+                    return ty;
                 }
 
                 if let Some(parent) = parent {
                     let (operand, arguments) =
                         to_operand_and_arguments(parent, expr_range, name_range, right.clone());
-                    if self.set(&operand, &arguments).is_none() {
-                        return right_kind;
+                    if self.set(env, &operand, &arguments).is_none() {
+                        return ty;
                     }
                 }
 
                 if symbol.file() != self.file {
-                    return right_kind;
+                    return ty;
                 }
 
-                let is_explicit = self.get(symbol).is_type_explicit;
-                let declared = self.get(symbol).typ.clone();
-                let assigned = right.kind.clone();
+                let is_explicit = self.get(symbol).explicit;
+                let declared = self.get(symbol).ty.clone();
+                let assigned = right.0.clone();
                 let new =
                     self.update_type(&declared, is_explicit, right, CheckTypeSource::Variable);
 
                 if let Some(symbol) = self.get_mut(symbol) {
-                    symbol.typ = new.clone();
+                    symbol.ty = new.clone();
                 }
 
                 let flow = if is_explicit {
@@ -5562,7 +5503,8 @@ impl<'db> Resolver<'db> {
                 } else {
                     assigned.add_any()
                 };
-                self.apply_narrowing(symbol, expr_range.end(), flow);
+                env.narrowed.insert(symbol, flow);
+                // self.apply_narrowing(symbol, expr_range.end(), flow);
             }
             Some(AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -5570,41 +5512,38 @@ impl<'db> Resolver<'db> {
                 expr_range,
             }) => {
                 let arguments = [name, right];
-                let operand = TypeWithRange {
-                    kind: parent,
-                    range: expr_range,
-                };
-                self.set(&operand, &arguments);
+                let operand = TypeWithRange(parent, expr_range);
+                self.set(env, &operand, &arguments);
             }
 
             _ => {}
         }
-        right_kind
+        ty
     }
 
-    fn comma_operator(&mut self, expr: &BinaryExpression) -> NullableExprKind {
-        let (_left, right) = self.extract_lhs_and_rhs(expr);
-        Some(ExpressionKind::Literal(right?.kind))
+    fn comma_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let (_left, right) = self.extract_lhs_and_rhs(env, expr);
+        right.map_or(Type::ANY, |r| r.0)
     }
 
-    fn in_operator(&mut self, expr: &BinaryExpression) -> ExpressionKind {
-        let (left, Some(right)) = self.extract_lhs_and_rhs(expr) else {
-            return ExpressionKind::Literal(Type::BOOL);
+    fn in_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let (left, Some(right)) = self.extract_lhs_and_rhs(env, expr) else {
+            return Type::BOOL;
         };
 
-        let flags = right.kind.type_flags();
+        let flags = right.0.type_flags();
 
         if flags.intersects(TypeFlags::ARRAY_OR_STRING) {
             if let Some(with) = left
-                && !with.kind.type_flags().intersects(TypeFlags::NUMBER_OR_ANY)
+                && !with.0.type_flags().intersects(TypeFlags::NUMBER_OR_ANY)
             {
                 self.diagnostics.push(Diagnostic {
                     message: format!(
                         "Trying to index into '{}' using '{}' (only integers are applicable)",
-                        self.type_to_str_generic(&right.kind),
-                        self.type_to_str_generic(&with.kind)
+                        self.type_to_str_generic(&right.0),
+                        self.type_to_str_generic(&with.0)
                     ),
-                    range: with.range,
+                    range: with.1,
                     severity: DiagnosticSeverity::Warning,
                 });
             }
@@ -5612,57 +5551,54 @@ impl<'db> Resolver<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Indexing into '{}' will always return false",
-                    self.type_to_str_generic(&right.kind)
+                    self.type_to_str_generic(&right.0)
                 ),
-                range: right.range,
+                range: right.1,
                 severity: DiagnosticSeverity::Warning,
             });
         }
 
-        ExpressionKind::Literal(Type::BOOL)
+        Type::BOOL
     }
 
-    fn instance_of_operator(&mut self, expr: &BinaryExpression) -> ExpressionKind {
-        let (left, right) = self.extract_lhs_and_rhs(expr);
+    fn instance_of_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let (left, right) = self.extract_lhs_and_rhs(env, expr);
         if let Some(left) = left
-            && !left
-                .kind
-                .type_flags()
-                .intersects(TypeFlags::INSTANCE_OR_ANY)
+            && !left.0.type_flags().intersects(TypeFlags::INSTANCE_OR_ANY)
         {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Using '{}' as left-hand side of 'instanceof' operator (only 'instance' is applicable)",
-                    self.type_to_str_generic(&left.kind)
+                    self.type_to_str_generic(&left.0)
                 ),
-                range: left.range,
+                range: left.1,
                 ..Default::default()
             });
         }
 
         if let Some(right) = right
-            && !right.kind.type_flags().intersects(TypeFlags::CLASS_OR_ANY)
+            && !right.0.type_flags().intersects(TypeFlags::CLASS_OR_ANY)
         {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Using '{}' as right-hand side of 'instanceof' operator (only 'class' is applicable)",
-                    self.type_to_str_generic(&right.kind)
+                    self.type_to_str_generic(&right.0)
                 ),
-                range: right.range,
+                range: right.1,
                 ..Default::default()
             });
         }
 
-        ExpressionKind::Literal(Type::BOOL)
+        Type::BOOL
     }
 
-    fn equality_operator(&mut self, expr: &BinaryExpression) -> ExpressionKind {
-        let (_left_kind, _right_kind) = self.extract_lhs_and_rhs(expr);
-        ExpressionKind::Literal(Type::BOOL)
+    fn equality_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let (_left_kind, _right_kind) = self.extract_lhs_and_rhs(env, expr);
+        Type::BOOL
     }
 
     fn is_comparable(&mut self, comparable: &TypeWithRange) -> bool {
-        let flags = comparable.kind.type_flags();
+        let flags = comparable.0.type_flags();
         if flags.intersects(TypeFlags::CAN_COMPARE) {
             return true;
         }
@@ -5671,9 +5607,9 @@ impl<'db> Resolver<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "'{}' does not support comparison",
-                    self.type_to_str_generic(&comparable.kind),
+                    self.type_to_str_generic(&comparable.0),
                 ),
-                range: comparable.range,
+                range: comparable.1,
                 ..Default::default()
             });
         }
@@ -5681,8 +5617,8 @@ impl<'db> Resolver<'db> {
         false
     }
 
-    fn comparison_operator(&mut self, expr: &BinaryExpression) {
-        let (left, right) = match self.extract_lhs_and_rhs(expr) {
+    fn comparison_operator(&mut self, env: &mut Env, expr: &BinaryExpression) {
+        let (left, right) = match self.extract_lhs_and_rhs(env, expr) {
             (Some(left), Some(right)) => {
                 let produce_right = self.is_comparable(&right);
                 if !self.is_comparable(&left) {
@@ -5703,19 +5639,20 @@ impl<'db> Resolver<'db> {
             (None, None) => return,
         };
 
-        let left_flags = left.kind.type_flags();
+        let left_flags = left.0.type_flags();
 
         if left_flags.intersects(TypeFlags::TABLE_OR_INSTANCE) {
-            let arguments = [right.clone().unwrap_or_else(|| TypeWithRange {
-                kind: Type::default(),
-                range: expr.syntax().text_range(),
-            })];
+            let arguments = [right
+                .clone()
+                .unwrap_or_else(|| TypeWithRange(Type::ANY, expr.syntax().text_range()))];
 
-            if let Some(ret) = self.call_metamethod(&left, "_cmp", &arguments, true, "comparison") {
+            if let Some(ret) =
+                self.call_metamethod(env, &left, "_cmp", &arguments, true, "comparison")
+            {
                 if ret.type_flags().intersects(TypeFlags::NUMBER) {
                     self.diagnostics.push(Diagnostic {
                         message: "'_cmp' must return an integer".to_owned(),
-                        range: left.range,
+                        range: left.1,
                         ..Default::default()
                     });
                 }
@@ -5726,7 +5663,7 @@ impl<'db> Resolver<'db> {
                     } else {
                         "Comparing instance with no '_cmp' class metamethod defined. The result is undetermenistic".to_owned()
                     },
-                    range: left.range,
+                    range: left.1,
                     severity: DiagnosticSeverity::Warning,
                 });
             }
@@ -5736,7 +5673,7 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let right_flags = right.kind.type_flags();
+        let right_flags = right.0.type_flags();
         if left_flags.intersects(TypeFlags::NULL) || right_flags.intersects(TypeFlags::NULL) {
             return;
         }
@@ -5753,16 +5690,16 @@ impl<'db> Resolver<'db> {
         self.diagnostics.push(Diagnostic {
             message: format!(
                 "'{}' does not support comparison with '{}'",
-                self.type_to_str_generic(&left.kind),
-                self.type_to_str_generic(&right.kind)
+                self.type_to_str_generic(&left.0),
+                self.type_to_str_generic(&right.0)
             ),
-            range: right.range,
+            range: right.1,
             ..Default::default()
         });
     }
 
     fn has_bitwise_operations(&mut self, operand: &TypeWithRange) -> bool {
-        let flags = operand.kind.type_flags();
+        let flags = operand.0.type_flags();
 
         if flags.intersects(TypeFlags::INTEGER) {
             return true;
@@ -5772,9 +5709,9 @@ impl<'db> Resolver<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "'{}' does not support bitwise operations",
-                    self.type_to_str_generic(&operand.kind),
+                    self.type_to_str_generic(&operand.0),
                 ),
-                range: operand.range,
+                range: operand.1,
                 ..Default::default()
             });
         }
@@ -5782,8 +5719,8 @@ impl<'db> Resolver<'db> {
         false
     }
 
-    fn bitwise_operator(&mut self, expr: &BinaryExpression) {
-        let (left, right) = self.extract_lhs_and_rhs(expr);
+    fn bitwise_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let (left, right) = self.extract_lhs_and_rhs(env, expr);
         if let Some(left) = left {
             self.has_bitwise_operations(&left);
         }
@@ -5791,20 +5728,24 @@ impl<'db> Resolver<'db> {
         if let Some(right) = right {
             self.has_bitwise_operations(&right);
         }
+
+        Type::INTEGER
     }
 
-    fn logical_operator(&mut self, expr: &BinaryExpression) -> ExpressionKind {
+    fn logical_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
         let is_and = matches!(expr.operator(), Some((BinaryOperator::LogicalAnd, _)));
 
         // lhs first: the rhs is only evaluated under the lhs's outcome.
         let lhs_expr = expr.lhs();
-        let left = lhs_expr.as_ref().map(|l| self.expr_to_type_with_range(l));
+        let left = lhs_expr
+            .as_ref()
+            .map(|l| self.analyse_expr_with_range(env, l));
         let right = expr
             .rhs()
-            .map(|r| self.narrowed_expr(lhs_expr.as_ref(), is_and, &r));
+            .map(|r| self.narrowed_expr(env, lhs_expr.as_ref(), is_and, &r));
 
-        let left_kind = left.map_or(Type::ANY, |l| l.kind);
-        let right_kind = right.map_or(Type::ANY, |r| r.kind);
+        let left_kind = left.map_or(Type::ANY, |l| l.0);
+        let right_kind = right.map_or(Type::ANY, |r| r.0);
 
         // Squirrel's `||` yields an operand, not a bool: `x || 5` is never null.
         let left_kind = if is_and {
@@ -5813,33 +5754,36 @@ impl<'db> Resolver<'db> {
             remove_falsy_from_type(&left_kind)
         };
 
-        ExpressionKind::Literal(merge_types(&left_kind, &right_kind))
+        merge_types(&left_kind, &right_kind)
     }
 
     fn arithmetic_operator(
         &mut self,
+        env: &mut Env,
         expr: &BinaryExpression,
         operator: BinaryOperator,
-    ) -> NullableExprKind {
-        let (left, right) = self.extract_lhs_and_rhs(expr);
-        let result = self.arithmetic(
-            &left?,
-            &right.unwrap_or_else(|| TypeWithRange {
-                kind: Type::default(),
-                range: expr.syntax().text_range(),
-            }),
+    ) -> Type {
+        let (Some(left), right) = self.extract_lhs_and_rhs(env, expr) else {
+            return Type::ANY;
+        };
+
+        self.arithmetic(
+            env,
+            &left,
+            &right.unwrap_or_else(|| TypeWithRange(Type::ANY, expr.syntax().text_range())),
             operator,
-        )?;
-        Some(ExpressionKind::Literal(result))
+        )
+        .unwrap_or(Type::ANY)
     }
 
     // This signature is so weird because it is also used by increment / decrement operators
     fn arithmetic_assign_operator(
         &mut self,
+        env: &mut Env,
         left: Option<AssignmentLeftHandSide>,
         right: TypeWithRange,
         operator: BinaryOperator,
-    ) -> Option<Type> {
+    ) -> Type {
         match left {
             Some(AssignmentLeftHandSide::CanCreate {
                 parent,
@@ -5849,8 +5793,8 @@ impl<'db> Resolver<'db> {
             }) => {
                 let (operand, arguments) =
                     to_operand_and_arguments(parent, expr_range, name_range, right);
-                self.set(&operand, &arguments);
-                None
+                self.set(env, &operand, &arguments);
+                Type::ANY
             }
             Some(AssignmentLeftHandSide::Exists {
                 parent,
@@ -5859,19 +5803,16 @@ impl<'db> Resolver<'db> {
                 name_range,
             }) => {
                 self.new_reference(name_range, symbol);
-                let typ = self.arithmetic(
-                    &TypeWithRange {
-                        kind: self.symbol_type_at(symbol, expr_range.start()),
-                        range: name_range,
-                    },
+                let Some(ty) = self.arithmetic(
+                    env,
+                    &TypeWithRange(self.symbol_value(env, symbol), name_range),
                     &right,
                     operator,
-                )?;
-
-                let type_with_range = TypeWithRange {
-                    kind: typ.clone(),
-                    range: expr_range,
+                ) else {
+                    return Type::ANY;
                 };
+
+                let type_with_range = TypeWithRange(ty.clone(), expr_range);
 
                 if !self.get(symbol).is_modifiable() {
                     let name = &self.get(symbol).name;
@@ -5880,7 +5821,7 @@ impl<'db> Resolver<'db> {
                         range: name_range,
                         ..Default::default()
                     });
-                    return Some(typ);
+                    return ty;
                 }
 
                 if let Some(parent) = parent {
@@ -5890,18 +5831,18 @@ impl<'db> Resolver<'db> {
                         name_range,
                         type_with_range.clone(),
                     );
-                    if self.set(&operand, &arguments).is_none() {
-                        return Some(typ);
+                    if self.set(env, &operand, &arguments).is_none() {
+                        return ty;
                     }
                 }
 
                 if symbol.file() != self.file {
-                    return Some(typ);
+                    return ty;
                 }
 
-                let is_explicit = self.get(symbol).is_type_explicit;
-                let declared = self.get(symbol).typ.clone();
-                let assigned = right.kind.clone();
+                let is_explicit = self.get(symbol).explicit;
+                let declared = self.get(symbol).ty.clone();
+                let assigned = right.0.clone();
                 let new = self.update_type(
                     &declared,
                     is_explicit,
@@ -5910,16 +5851,17 @@ impl<'db> Resolver<'db> {
                 );
 
                 if let Some(s) = self.get_mut(symbol) {
-                    s.typ = new.clone();
+                    s.ty = new.clone();
                 }
                 let flow = if is_explicit {
                     self.narrow_to_assigned(&new, &assigned)
                 } else {
                     assigned.add_any()
                 };
-                self.apply_narrowing(symbol, expr_range.end(), flow);
+                env.narrowed.insert(symbol, flow);
+                // self.apply_narrowing(symbol, expr_range.end(), flow);
 
-                Some(typ)
+                ty
             }
             Some(AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -5927,7 +5869,7 @@ impl<'db> Resolver<'db> {
                 expr_range,
             }) => {
                 let flags = parent.type_flags();
-                let name_flags = name.kind.type_flags();
+                let name_flags = name.0.type_flags();
                 if !name_flags.intersects(TypeFlags::NUMBER)
                     || !flags.intersects(TypeFlags::ARRAY_OR_STRING)
                 {
@@ -5938,99 +5880,82 @@ impl<'db> Resolver<'db> {
                             message: format!(
                                 "Trying to index into '{}' using '{}'",
                                 self.type_to_str_generic(&parent),
-                                self.type_to_str_generic(&name.kind)
+                                self.type_to_str_generic(&name.0)
                             ),
                             range: expr_range,
                             severity: DiagnosticSeverity::Error,
                         });
                     }
-                    return None;
+                    return Type::ANY;
                 }
 
-                let id = parent.to_array().ok()?;
-
-                let operand = TypeWithRange {
-                    kind: self.get(id).kind.clone(),
-                    range: expr_range,
+                let Ok(id) = parent.to_array() else {
+                    return Type::ANY;
                 };
-                let typ = self.arithmetic(&operand, &right, operator)?;
 
-                let type_with_range = TypeWithRange {
-                    kind: typ.clone(),
-                    range: expr_range,
+                let operand = TypeWithRange(self.get(id).kind.clone(), expr_range);
+                let Some(ty) = self.arithmetic(env, &operand, &right, operator) else {
+                    return Type::ANY;
                 };
+
+                let type_with_range = TypeWithRange(ty.clone(), expr_range);
 
                 let (operand, arguments) =
-                    to_operand_and_arguments(parent, expr_range, name.range, type_with_range);
-                self.set(&operand, &arguments);
-                Some(typ)
+                    to_operand_and_arguments(parent, expr_range, name.1, type_with_range);
+                self.set(env, &operand, &arguments);
+
+                ty
             }
 
-            _ => None,
+            _ => Type::ANY,
         }
     }
 
-    fn conditional_expression(&mut self, expr: &ConditionalExpression) -> ExpressionKind {
-        let condition = expr.condition();
-        let mut then_type = Type::ANY;
-        let mut else_type = Type::ANY;
-        if let Some(condition) = &condition {
-            let range = condition.syntax().text_range();
-            let flow_stack_index = self.flow_stack.len();
-
-            self.collect_expr(condition);
-            if let Some(then_expr) = expr.then_branch().and_then(|b| b.expression()) {
-                let then_range = then_expr.syntax().text_range();
-                let flow_stack_index = self.flow_stack.len();
-
-                self.apply_condition_narrowing(condition, true, then_range.start());
-                then_type = self.expr_to_type(&then_expr);
-
-                self.erase_changes(flow_stack_index, then_range);
-
-                self.apply_condition_narrowing(condition, false, then_range.end());
-            } else {
-                self.apply_condition_narrowing(condition, false, range.end());
-            }
-
-            if let Some(else_expr) = expr.else_branch().and_then(|b| b.expression()) {
-                else_type = self.expr_to_type(&else_expr);
-            }
-
-            self.erase_changes(flow_stack_index, expr.syntax().text_range());
+    fn analyse_conditional(&mut self, env: &mut Env, c: &ConditionalExpression) -> Type {
+        let cond = c.condition();
+        if let Some(cd) = &cond {
+            self.analyse_expr(env, cd);
         }
-
-        ExpressionKind::Literal(merge_types(&then_type, &else_type))
+        let mut then_env = env.clone();
+        let mut else_env = env.clone();
+        if let Some(cd) = &cond {
+            self.narrow(&mut then_env, cd, true);
+        }
+        let tt = c
+            .then_branch()
+            .and_then(|b| b.expression())
+            .map_or(Type::ANY, |e| self.analyse_expr(&mut then_env, &e));
+        if let Some(cd) = &cond {
+            self.narrow(&mut else_env, cd, false);
+        }
+        let et = c
+            .else_branch()
+            .and_then(|b| b.expression())
+            .map_or(Type::ANY, |e| self.analyse_expr(&mut else_env, &e));
+        // *env = self.join(then_env, else_env);
+        merge_types(&tt, &et)
     }
 
-    fn prefix_unary_expression(&mut self, expr: &PrefixUnaryExpression) -> NullableExprKind {
-        let (operator, _) = expr.operator()?;
+    fn prefix_unary_expression(&mut self, env: &mut Env, expr: &PrefixUnaryExpression) -> Type {
+        let Some((operator, _)) = expr.operator() else {
+            return Type::ANY;
+        };
+
         match operator {
-            PrefixUnaryOperator::Negation => self.negation_operator(expr),
-            PrefixUnaryOperator::BitwiseNot => {
-                self.bitwise_not_operator(expr);
-                Some(ExpressionKind::Literal(Type::INTEGER))
-            }
-            PrefixUnaryOperator::LogicalNot => {
-                self.logical_not_operator(expr);
-
-                Some(ExpressionKind::Literal(Type::BOOL))
-            }
+            PrefixUnaryOperator::Negation => self.negation_operator(env, expr),
+            PrefixUnaryOperator::BitwiseNot => self.bitwise_not_operator(env, expr),
+            PrefixUnaryOperator::LogicalNot => self.logical_not_operator(env, expr),
         }
     }
 
-    fn negation_operator(&mut self, expr: &PrefixUnaryExpression) -> NullableExprKind {
-        let operand_expr = expr.operand()?;
-        if let Expr::Literal(lit) = &operand_expr {
-            let kind = self.literal_expression::<true>(lit)?;
-            self.range_to_expr
-                .insert(operand_expr.syntax().text_range(), kind.clone());
-            return Some(kind);
-        }
+    fn negation_operator(&mut self, env: &mut Env, expr: &PrefixUnaryExpression) -> Type {
+        let Some(operand_expr) = expr.operand() else {
+            return Type::ANY;
+        };
 
-        let operand = self.expr_to_type_with_range(&operand_expr);
+        let operand = self.analyse_expr_with_range(env, &operand_expr);
 
-        Some(ExpressionKind::Literal(match &operand.kind {
+        match &operand.0 {
             Type::Primitive(Primitive::Integer(Some(value))) => {
                 Type::Primitive(Primitive::Integer(Some(-value)))
             }
@@ -6039,153 +5964,182 @@ impl<'db> Resolver<'db> {
             }
             typ => {
                 if typ.type_flags().intersects(TypeFlags::NUMBER) {
-                    operand.kind
+                    operand.0
                 } else {
-                    self.call_metamethod(&operand, "_unm", &Vec::new(), true, "negation")?
+                    self.call_metamethod(env, &operand, "_unm", &Vec::new(), true, "negation")
+                        .unwrap_or(Type::ANY)
                 }
             }
-        }))
+        }
     }
 
-    fn bitwise_not_operator(&mut self, expr: &PrefixUnaryExpression) {
+    fn bitwise_not_operator(&mut self, env: &mut Env, expr: &PrefixUnaryExpression) -> Type {
         let Some(operand) = expr.operand() else {
-            return;
+            return Type::INTEGER;
         };
-        let operand = self.expr_to_type_with_range(&operand);
+        let operand = self.analyse_expr_with_range(env, &operand);
         self.has_bitwise_operations(&operand);
+        Type::INTEGER
     }
 
-    fn logical_not_operator(&mut self, expr: &PrefixUnaryExpression) {
+    fn logical_not_operator(&mut self, env: &mut Env, expr: &PrefixUnaryExpression) -> Type {
         let Some(operand) = expr.operand() else {
-            return;
+            return Type::BOOL;
         };
-        self.collect_expr(&operand);
+        self.analyse_expr(env, &operand);
+        Type::BOOL
     }
 
-    fn prefix_update_expression(&mut self, expr: &PrefixUpdateExpression) -> NullableExprKind {
-        let (operator, _) = expr.operator()?;
+    fn prefix_update_expression(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+        let Some((operator, _)) = expr.operator() else {
+            return Type::ANY;
+        };
+
         match operator {
-            PrefixUpdateOperator::Increment => self.prefix_increment_operator(expr),
-            PrefixUpdateOperator::Decrement => self.prefix_decrement_operator(expr),
+            PrefixUpdateOperator::Increment => self.prefix_increment_operator(env, expr),
+            PrefixUpdateOperator::Decrement => self.prefix_decrement_operator(env, expr),
         }
     }
 
-    fn prefix_increment_operator(&mut self, expr: &PrefixUpdateExpression) -> NullableExprKind {
-        let operand = self.assignment_lhs(&expr.operand()?);
-        Some(ExpressionKind::Literal(self.arithmetic_assign_operator(
-            operand,
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Integer(Some(1))),
-                range: expr.syntax().text_range(),
-            },
+    fn prefix_increment_operator(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+
+        let operand = self.assignment_lhs(env, &operand);
+        self.arithmetic_assign_operator(
+            env,
+            Some(operand),
+            TypeWithRange(
+                Type::Primitive(Primitive::Integer(Some(1))),
+                expr.syntax().text_range(),
+            ),
             BinaryOperator::AddAssign,
-        )?))
+        )
     }
 
-    fn prefix_decrement_operator(&mut self, expr: &PrefixUpdateExpression) -> NullableExprKind {
-        let operand = self.assignment_lhs(&expr.operand()?);
+    fn prefix_decrement_operator(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
 
-        Some(ExpressionKind::Literal(self.arithmetic_assign_operator(
-            operand,
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Integer(Some(1))),
-                range: expr.syntax().text_range(),
-            },
+        let operand = self.assignment_lhs(env, &operand);
+
+        self.arithmetic_assign_operator(
+            env,
+            Some(operand),
+            TypeWithRange(
+                Type::Primitive(Primitive::Integer(Some(1))),
+                expr.syntax().text_range(),
+            ),
             BinaryOperator::SubtractAssign,
-        )?))
+        )
     }
 
-    fn postfix_update_expression(&mut self, expr: &PostfixUpdateExpression) -> NullableExprKind {
-        let (operator, _) = expr.operator()?;
+    fn postfix_update_expression(&mut self, env: &mut Env, expr: &PostfixUpdateExpression) -> Type {
+        let Some((operator, _)) = expr.operator() else {
+            return Type::ANY;
+        };
+
         match operator {
-            PostfixUpdateOperator::Increment => self.postfix_increment_operator(expr),
-            PostfixUpdateOperator::Decrement => self.postfix_decrement_operator(expr),
+            PostfixUpdateOperator::Increment => self.postfix_increment_operator(env, expr),
+            PostfixUpdateOperator::Decrement => self.postfix_decrement_operator(env, expr),
         }
     }
 
-    fn postfix_increment_operator(&mut self, expr: &PostfixUpdateExpression) -> NullableExprKind {
-        let operand = self.assignment_lhs(&expr.operand()?);
-        let kind = operand.as_ref().and_then(NullableExprKind::from);
+    fn postfix_increment_operator(
+        &mut self,
+        env: &mut Env,
+        expr: &PostfixUpdateExpression,
+    ) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+
+        let lhs = self.assignment_lhs(env, &operand);
         self.arithmetic_assign_operator(
-            operand,
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Integer(Some(1))),
-                range: expr.syntax().text_range(),
-            },
+            env,
+            Some(lhs),
+            TypeWithRange(
+                Type::Primitive(Primitive::Integer(Some(1))),
+                expr.syntax().text_range(),
+            ),
             BinaryOperator::AddAssign,
         );
-        kind
+        self.type_at(operand.syntax().text_range())
+            .unwrap_or(Type::ANY)
     }
 
-    fn postfix_decrement_operator(&mut self, expr: &PostfixUpdateExpression) -> NullableExprKind {
-        let operand = self.assignment_lhs(&expr.operand()?);
-        let kind = operand.as_ref().and_then(NullableExprKind::from);
+    fn postfix_decrement_operator(
+        &mut self,
+        env: &mut Env,
+        expr: &PostfixUpdateExpression,
+    ) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+
+        let lhs = self.assignment_lhs(env, &operand);
         self.arithmetic_assign_operator(
-            operand,
-            TypeWithRange {
-                kind: Type::Primitive(Primitive::Integer(Some(1))),
-                range: expr.syntax().text_range(),
-            },
+            env,
+            Some(lhs),
+            TypeWithRange(
+                Type::Primitive(Primitive::Integer(Some(1))),
+                expr.syntax().text_range(),
+            ),
             BinaryOperator::SubtractAssign,
         );
-        kind
+        self.type_at(operand.syntax().text_range())
+            .unwrap_or(Type::ANY)
     }
 
-    fn delete_expression(&mut self, expr: &DeleteExpression) -> NullableExprKind {
-        let operand = self.assignment_lhs(&expr.operand()?);
-        let kind = operand.as_ref().and_then(NullableExprKind::from);
-        match operand {
-            Some(AssignmentLeftHandSide::CanCreate {
+    fn analyse_delete(&mut self, env: &mut Env, expr: &DeleteExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+
+        let lhs = self.assignment_lhs(env, &operand);
+        let ty = self
+            .type_at(operand.syntax().text_range())
+            .unwrap_or(Type::ANY);
+
+        match lhs {
+            AssignmentLeftHandSide::CanCreate {
                 parent,
                 expr_range,
                 name_range,
                 ..
-            }) => {
-                let delete_operand = TypeWithRange {
-                    kind: parent,
-                    range: expr_range,
-                };
-                let index = TypeWithRange {
-                    kind: Type::STRING,
-                    range: name_range,
-                };
-                self.delete(&delete_operand, &index);
+            } => {
+                let delete_operand = TypeWithRange(parent, expr_range);
+                let index = TypeWithRange(Type::STRING, name_range);
+                self.delete(env, &delete_operand, &index);
 
-                kind
+                ty
             }
-            Some(AssignmentLeftHandSide::NonStringName {
+            AssignmentLeftHandSide::NonStringName {
                 parent,
                 expr_range,
                 name: key,
                 ..
-            }) => {
-                let delete_operand = TypeWithRange {
-                    kind: parent,
-                    range: expr_range,
-                };
-                self.delete(&delete_operand, &key);
+            } => {
+                let delete_operand = TypeWithRange(parent, expr_range);
+                self.delete(env, &delete_operand, &key);
 
-                kind
+                ty
             }
-            Some(AssignmentLeftHandSide::Exists {
+            AssignmentLeftHandSide::Exists {
                 parent,
                 symbol,
                 expr_range,
                 name_range,
-            }) => {
+            } => {
                 self.new_reference(name_range, symbol);
                 if let Some(parent) = parent {
-                    let delete_operand = TypeWithRange {
-                        kind: parent,
-                        range: expr_range,
-                    };
-                    let index = TypeWithRange {
-                        kind: Type::STRING,
-                        range: name_range,
-                    };
-                    self.delete(&delete_operand, &index);
+                    let delete_operand = TypeWithRange(parent, expr_range);
+                    let index = TypeWithRange(Type::STRING, name_range);
+                    self.delete(env, &delete_operand, &index);
 
-                    return Some(ExpressionKind::Literal(self.get(symbol).typ.clone()));
+                    return self.symbol_value(env, symbol);
                 }
                 // ```
                 // local a = 2
@@ -6199,43 +6153,45 @@ impl<'db> Resolver<'db> {
                     ..Default::default()
                 });
 
-                Some(ExpressionKind::Literal(self.get(symbol).typ.clone()))
+                self.symbol_value(env, symbol)
             }
-            _ => None,
+            AssignmentLeftHandSide::Invalid(ty) => ty,
         }
     }
 
-    fn type_of_expression(&mut self, expr: &TypeOfExpression) -> ExpressionKind {
-        let Some(operand) = expr.operand().map(|o| self.expr_to_type_with_range(&o)) else {
-            return ExpressionKind::Literal(Type::STRING);
+    fn analyse_type_of(&mut self, env: &mut Env, expr: &TypeOfExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::STRING;
         };
 
-        ExpressionKind::Literal(
-            self.call_metamethod(&operand, "_typeof", &Vec::new(), false, "'typeof' operator")
-                .unwrap_or(Type::STRING),
-        )
+        let ty = self.analyse_expr_with_range(env, &operand);
+        self.call_metamethod(env, &ty, "_typeof", &Vec::new(), false, "'typeof' operator")
+            .unwrap_or(Type::STRING)
     }
 
-    fn resume_expression(&mut self, expr: &ResumeExpression) -> NullableExprKind {
-        let typ = self.expr_to_type(&expr.operand()?);
-        match typ.to_generator() {
-            Ok(id) => Some(ExpressionKind::Literal(self.get(id).ret.clone())),
+    fn analyse_resume(&mut self, env: &mut Env, expr: &ResumeExpression) -> Type {
+        let Some(operand) = expr.operand() else {
+            return Type::ANY;
+        };
+        let ty = self.analyse_expr(env, &operand);
+        match ty.to_generator() {
+            Ok(id) => self.get(id).ret.clone(),
             Err(ToPrimitiveError::WrongType) => {
                 self.diagnostics.push(Diagnostic {
                     message: "Only generators can be resumed".to_owned(),
                     range: expr.syntax().text_range(),
                     ..Default::default()
                 });
-                None
+                Type::ANY
             }
-            Err(ToPrimitiveError::WrongTypeWithAny | ToPrimitiveError::NotSpecific) => None,
+            Err(ToPrimitiveError::WrongTypeWithAny | ToPrimitiveError::NotSpecific) => Type::ANY,
         }
     }
 
-    fn raw_call_expression(&mut self, expr: &RawCallExpression) -> NullableExprKind {
+    fn analyse_raw_call(&mut self, env: &mut Env, expr: &RawCallExpression) -> Type {
         let mut arguments: Vec<_> = expr
             .arguments()
-            .map(|arg| self.expr_to_type_with_range(&arg))
+            .map(|arg| self.analyse_expr_with_range(env, &arg))
             .collect();
 
         if arguments.len() < 2 {
@@ -6245,48 +6201,50 @@ impl<'db> Resolver<'db> {
                 range: expr.syntax().text_range(),
                 ..Default::default()
             });
-            return None;
+            return Type::ANY;
         }
 
         let function = arguments.remove(0);
         let context = arguments.remove(0);
 
-        Some(ExpressionKind::Literal(self.callable(
-            &context.kind,
-            &function,
-            &arguments,
-        )?))
+        self.callable(env, &context.0, &function, &arguments)
+            .unwrap_or(Type::ANY)
     }
 
-    fn parenthesised_expression(&mut self, expr: &ParenthesisedExpression) -> NullableExprKind {
-        let expr = expr.inner()?;
-        self.collect_expr(&expr)
+    fn analyse_parenthesised(&mut self, env: &mut Env, expr: &ParenthesisedExpression) -> Type {
+        let Some(expr) = expr.inner() else {
+            return Type::ANY;
+        };
+
+        self.analyse_expr(env, &expr)
     }
 
-    fn function_expression(&mut self, expr: &FunctionExpression) -> ExpressionKind {
-        self.function_expression_with_expected(expr, None)
+    fn function_expression(&mut self, env: &mut Env, expr: &FunctionExpression) -> Type {
+        self.function_expression_with_expected(env, expr, None)
     }
 
     fn function_expression_with_expected(
         &mut self,
+        env: &mut Env,
         expr: &FunctionExpression,
         expected: Option<FunctionId>,
-    ) -> ExpressionKind {
-        let id = self.collect_function(expr, expected);
-        ExpressionKind::Literal(Type::Primitive(Primitive::Function(Some(id))))
+    ) -> Type {
+        let id = self.collect_function(env, expr, expected);
+        Type::Primitive(Primitive::Function(Some(id)))
     }
 
-    fn lambda_expression(&mut self, expr: &LambdaExpression) -> ExpressionKind {
-        self.lambda_expression_with_expected(expr, None)
+    fn lambda_expression(&mut self, env: &mut Env, expr: &LambdaExpression) -> Type {
+        self.lambda_expression_with_expected(env, expr, None)
     }
 
     fn lambda_expression_with_expected(
         &mut self,
+        env: &mut Env,
         expr: &LambdaExpression,
         expected: Option<FunctionId>,
-    ) -> ExpressionKind {
-        let id = self.collect_function(expr, expected);
-        ExpressionKind::Literal(Type::Primitive(Primitive::Function(Some(id))))
+    ) -> Type {
+        let id = self.collect_function(env, expr, expected);
+        Type::Primitive(Primitive::Function(Some(id)))
     }
 
     fn set_delegate(&mut self, context: &Type, arguments: &[TypeWithRange]) {
@@ -6297,7 +6255,7 @@ impl<'db> Resolver<'db> {
         let Ok(for_table) = context.to_table() else {
             return;
         };
-        let delegate = first.kind.to_table().ok();
+        let delegate = first.0.to_table().ok();
 
         if let Some(table) = self.get_mut(for_table) {
             table.delegate = delegate;
@@ -6309,7 +6267,7 @@ impl<'db> Resolver<'db> {
             return context.clone();
         };
 
-        let Ok(container) = Container::try_from(&first.kind) else {
+        let Ok(container) = Container::try_from(&first.0) else {
             return context.clone();
         };
 
@@ -6332,7 +6290,7 @@ impl<'db> Resolver<'db> {
     fn get_script_from_arguments(&mut self, arguments: &[TypeWithRange]) -> Option<File> {
         let path_string = arguments.first()?;
 
-        let Ok((_, str)) = path_string.kind.to_string() else {
+        let Ok((_, str)) = path_string.0.to_string() else {
             return None;
         };
 
@@ -6340,7 +6298,7 @@ impl<'db> Resolver<'db> {
             self.diagnostics.push(Diagnostic {
                 message: "Could not resolve the path statically, symbols will not be included"
                     .to_owned(),
-                range: path_string.range,
+                range: path_string.1,
                 severity: DiagnosticSeverity::Information,
             });
             return None;
@@ -6356,8 +6314,8 @@ impl<'db> Resolver<'db> {
 
         let target = match arguments.get(1) {
             Some(expr) => {
-                let Ok(target) = ImportTarget::try_from(&expr.kind).or_else(|_| {
-                    if expr.kind.type_flags().intersects(TypeFlags::NULL) {
+                let Ok(target) = ImportTarget::try_from(&expr.0).or_else(|_| {
+                    if expr.0.type_flags().intersects(TypeFlags::NULL) {
                         ImportTarget::try_from(self.execution_container())
                     } else {
                         Err(())
@@ -6366,9 +6324,9 @@ impl<'db> Resolver<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Type '{}' cannot receive new members",
-                            self.type_to_str_generic(&expr.kind)
+                            self.type_to_str_generic(&expr.0)
                         ),
-                        range: expr.range,
+                        range: expr.1,
                         severity: DiagnosticSeverity::Warning,
                     });
                     return;
@@ -6397,13 +6355,13 @@ impl<'db> Resolver<'db> {
             return;
         };
 
-        let Ok(target) = ImportTarget::try_from(&expr.kind) else {
+        let Ok(target) = ImportTarget::try_from(&expr.0) else {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Type '{}' cannot receive new members",
-                    self.type_to_str_generic(&expr.kind)
+                    self.type_to_str_generic(&expr.0)
                 ),
-                range: expr.range,
+                range: expr.1,
                 severity: DiagnosticSeverity::Warning,
             });
             return;
@@ -6418,7 +6376,7 @@ impl<'db> Resolver<'db> {
     fn create_entity(&self, arguments: &[TypeWithRange]) -> Option<Type> {
         let classname = arguments.first()?;
 
-        let Ok((_, Some(literal))) = classname.kind.to_string() else {
+        let Ok((_, Some(literal))) = classname.0.to_string() else {
             return None;
         };
 
@@ -6431,7 +6389,7 @@ impl<'db> Resolver<'db> {
     fn find_entity(&self, arguments: &[TypeWithRange]) -> Option<Type> {
         let classname = arguments.get(1)?;
 
-        let Ok((_, Some(literal))) = classname.kind.to_string() else {
+        let Ok((_, Some(literal))) = classname.0.to_string() else {
             return None;
         };
 
@@ -6584,50 +6542,4 @@ fn parent_doc(node: &SyntaxNode) -> Option<DocComment> {
                     // /** ... */
                     // local a = function() {}
                     LocalVariableDeclaration::cast(parent.parent()?)?.doc())
-}
-
-fn is_numeric_literal(expr: &Expr) -> bool {
-    let Expr::Literal(lit) = expr else {
-        return false;
-    };
-    matches!(
-        lit.token(),
-        Some((
-            LiteralExpressionKind::DecimalInteger
-                | LiteralExpressionKind::OctalInteger
-                | LiteralExpressionKind::HexInteger
-                | LiteralExpressionKind::Character
-                | LiteralExpressionKind::Float,
-            _
-        ))
-    )
-}
-
-fn is_literal(expr: &Expr) -> bool {
-    match expr {
-        Expr::Literal(lit) => matches!(
-            lit.token(),
-            Some((
-                LiteralExpressionKind::DecimalInteger
-                    | LiteralExpressionKind::OctalInteger
-                    | LiteralExpressionKind::HexInteger
-                    | LiteralExpressionKind::Character
-                    | LiteralExpressionKind::Float
-                    | LiteralExpressionKind::String
-                    | LiteralExpressionKind::VerbatimString
-                    | LiteralExpressionKind::True
-                    | LiteralExpressionKind::False,
-                _
-            ))
-        ),
-        // Only a literal number may be negated; "-x" for a non-literal, or negating
-        // a string/bool, is not a constant scalar
-        Expr::PrefixUnary(unary) => {
-            matches!(unary.operator(), Some((PrefixUnaryOperator::Negation, _)))
-                && unary
-                    .operand()
-                    .is_some_and(|operand| is_numeric_literal(&operand))
-        }
-        _ => false,
-    }
 }

@@ -1,5 +1,5 @@
 use lsp_types::{DocumentLink, DocumentLinkParams};
-use resolver::{ExpressionKind, Primitive, Source, SourceCtx, StringKind, Type, VScriptDatabase};
+use resolver::{Primitive, Source, SourceCtx, StringKind, Type, VScriptDatabase};
 
 use crate::positions;
 
@@ -16,13 +16,13 @@ pub fn handle_document_link<Db: VScriptDatabase>(
     let line_idx = positions::line_index(db, file);
 
     let links: Vec<_> = ctx
-        .range_to_expr()
+        .range_to_type()
         .values()
-        .filter_map(|expr| {
-            let ExpressionKind::Literal(Type::Primitive(Primitive::String {
+        .filter_map(|ty| {
+            let Type::Primitive(Primitive::String {
                 kind,
                 literal: Some(literal),
-            })) = expr
+            }) = ty
             else {
                 return None;
             };

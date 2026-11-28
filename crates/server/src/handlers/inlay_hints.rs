@@ -4,8 +4,8 @@ use lsp_types::{
     InlayHintTooltip, Location, MarkupContent, MarkupKind,
 };
 use resolver::{
-    ArenaId, ExpressionKind, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
-    Primitive, Source, SourceCtx, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
+    ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind, Primitive, Source,
+    SourceCtx, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
 };
 use sq_3_parser::{
     AstNode as _, SyntaxNode,
@@ -89,7 +89,7 @@ fn type_hints(
                 show_inlay_hint: true,
             } => {
                 // skip if type is any or null - nothing useful to show
-                if !symbol.typ.is_useful() {
+                if !symbol.ty.is_useful() {
                     return None;
                 }
 
@@ -97,7 +97,7 @@ fn type_hints(
                     && var
                         .initialiser()
                         .and_then(|i| i.expression())
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.typ))
+                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
                 {
                     return None;
                 }
@@ -105,7 +105,7 @@ fn type_hints(
                 if let Some(var) = ast::Property::cast(node.clone())
                     && var
                         .value()
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.typ))
+                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
                 {
                     return None;
                 }
@@ -113,14 +113,14 @@ fn type_hints(
                 if let Some(var) = ast::BinaryExpression::cast(node)
                     && var
                         .rhs()
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.typ))
+                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
                 {
                     return None;
                 }
 
                 let position = positions::range(line_idx, symbol.name_range)?.end;
-                let label_text = format!(": {}", ctx.type_to_str(&symbol.typ));
-                let (label, tooltip) = if let Ok(id) = symbol.typ.to_instance()
+                let label_text = format!(": {}", ctx.type_to_str(&symbol.ty));
+                let (label, tooltip) = if let Ok(id) = symbol.ty.to_instance()
                     && let Some(class_symbol_id) = ctx.get(id).symbol
                 {
                     if let Some(location) = symbol_location(ctx, class_symbol_id) {
@@ -134,7 +134,7 @@ fn type_hints(
                             None,
                         )
                     } else {
-                        let content = ctx.symbol_markdown(class_symbol_id, symbol.name_range.end());
+                        let content = ctx.symbol_markdown(class_symbol_id, symbol.ty.clone());
                         let tooltip = Some(InlayHintTooltip::MarkupContent(MarkupContent {
                             kind: MarkupKind::Markdown,
                             value: content,
@@ -166,7 +166,7 @@ fn type_hints(
                     return None;
                 }
 
-                let Type::Primitive(Primitive::Integer(Some(value))) = symbol.typ else {
+                let Type::Primitive(Primitive::Integer(Some(value))) = symbol.ty else {
                     return None;
                 };
 
@@ -269,7 +269,7 @@ fn expr_obviously_has_type(ctx: &SourceCtx, expr: &Expr, typ: &Type) -> bool {
 
             ctx.symbol_at(callee.syntax().text_range())
                 .is_some_and(|symbol_id| {
-                    let Ok(class) = ctx.get(symbol_id).typ.to_class() else {
+                    let Ok(class) = ctx.get(symbol_id).ty.to_class() else {
                         return false;
                     };
 
@@ -299,15 +299,10 @@ fn parameter_hints(
                 return None;
             }
 
-            let kind = ctx.expr_kind_at(callee.syntax().text_range());
-            let typ = match kind {
-                Some(ExpressionKind::Literal(typ)) => typ,
-                Some(ExpressionKind::Symbol(id)) => &ctx.get(*id).typ,
-                None => return None,
-            };
+            let ty = ctx.type_at(callee.syntax().text_range())?;
 
             let Some(FunctionIdResolution::Function(func_id)) =
-                ctx.to_function_id(typ, callee.syntax().text_range().end())
+                ctx.to_function_id(&ty, callee.syntax().text_range().end())
             else {
                 return None;
             };
@@ -329,7 +324,7 @@ fn parameter_hints(
                         }
 
                         if func.params.len() == 1 {
-                            let flags = ctx.get(func.params[0]).typ.type_flags();
+                            let flags = ctx.get(func.params[0]).ty.type_flags();
 
                             if !flags.intersects(TypeFlags::BOOL)
                                 && !flags.intersects(TypeFlags::NULL)
@@ -361,7 +356,7 @@ fn parameter_hints(
                                 None,
                             )
                         } else {
-                            let content = ctx.symbol_markdown(param_id, param.name_range.end());
+                            let content = ctx.symbol_markdown(param_id, param.ty.clone());
                             let tooltip = Some(InlayHintTooltip::MarkupContent(MarkupContent {
                                 kind: MarkupKind::Markdown,
                                 value: content,

@@ -66,7 +66,7 @@ pub fn handle_document_symbol<Db: VScriptDatabase>(
         #[allow(deprecated)]
         let doc_symbol = DocumentSymbol {
             name,
-            detail: Some(ctx.type_to_str(&symbol.typ).into_string()),
+            detail: Some(ctx.type_to_str(&symbol.ty).into_string()),
             kind,
             range,
             selection_range: name_range,

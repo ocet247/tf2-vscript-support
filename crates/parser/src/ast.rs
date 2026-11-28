@@ -204,6 +204,11 @@ impl LiteralExpression {
     pub fn token(&self) -> Option<(LiteralExpressionKind, SyntaxToken)> {
         LiteralExpressionKind::token(&self.0)
     }
+
+    #[must_use]
+    pub fn minus(&self) -> Option<SyntaxToken> {
+        support::token(&self.0, SyntaxKind::Minus)
+    }
 }
 ast_token_enum!(BinaryOperator {
     Comma => Comma,

@@ -1056,7 +1056,19 @@ impl Parser {
     // delete a
     fn parse_prefix_expression(&mut self, recovery: TokenSet) -> Marker {
         match self.token() {
-            SyntaxKind::Minus | SyntaxKind::Tilde | SyntaxKind::Exclamation => {
+            SyntaxKind::Minus => {
+                let m = self.start();
+                self.expect_or_panic(SyntaxKind::Minus);
+                if self.at_set(TokenSet::NUMBER) {
+                    self.bump();
+                    self.finish(m, SyntaxKind::LiteralExpression);
+                } else {
+                    self.parse_prefix_expression(recovery);
+                    self.finish(m, SyntaxKind::PrefixUnaryExpression);
+                }
+                m
+            }
+            SyntaxKind::Tilde | SyntaxKind::Exclamation => {
                 self.parse_prefix_unary_expression(recovery)
             }
             SyntaxKind::Plus => {

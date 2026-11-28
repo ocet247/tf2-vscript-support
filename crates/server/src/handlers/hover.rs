@@ -26,8 +26,8 @@ pub fn handle_hover<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let content = if let Some(id) = ctx.symbol_at(range) {
-        ctx.symbol_markdown(id, offset)
+    let content = if let Some((id, ty)) = ctx.symbol_and_type_at(&token) {
+        ctx.symbol_markdown(id, ty)
     } else if token.kind() == SyntaxKind::Identifier {
         format!("```sqDoc\n{}: any\n```", token.text())
     } else {

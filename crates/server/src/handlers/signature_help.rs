@@ -3,8 +3,8 @@ use lsp_types::{
     SignatureHelpParams, SignatureInformation,
 };
 use resolver::{
-    ExpressionKind, FunctionBack, FunctionIdResolution, ParamsState, Primitive, Source, SourceCtx,
-    Type, VScriptDatabase, parse,
+    FunctionBack, FunctionIdResolution, ParamsState, Primitive, Source, SourceCtx, Type,
+    VScriptDatabase, parse, token_name_range,
 };
 use sq_3_parser::{AstNode, ast};
 use std::fmt::Write as _;
@@ -40,17 +40,22 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         return Ok(None);
     };
 
-    let kind = ctx.expr_kind_at(callee.syntax().text_range());
-    let (name, typ) = match kind {
-        Some(ExpressionKind::Literal(typ)) => (String::new(), typ),
-        Some(ExpressionKind::Symbol(id)) => {
-            let symbol = ctx.get(*id);
-            (symbol.name.to_string(), &symbol.typ)
-        }
-        None => return Ok(None),
+    let token = callee
+        .syntax()
+        .last_token()
+        .ok_or_else(|| anyhow::format_err!("No token found"))?;
+
+    let range = token_name_range(&token);
+
+    let (ty, name) = if let Some((id, ty)) = ctx.symbol_and_type_at(&token) {
+        (ty, ctx.get(id).name.to_string())
+    } else if let Some(ty) = ctx.type_at(callee.syntax().text_range()) {
+        (ty, String::new())
+    } else {
+        return Ok(None);
     };
 
-    let id = match ctx.to_function_id(typ, offset) {
+    let id = match ctx.to_function_id(&ty, offset) {
         Some(FunctionIdResolution::Function(id)) => id,
         Some(FunctionIdResolution::DefaultConstructor) => {
             return Ok(Some(SignatureHelp {
@@ -102,7 +107,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         {
             label.push('?');
         }
-        let _ = write!(label, ": {}", ctx.type_to_str(&param.typ));
+        let _ = write!(label, ": {}", ctx.type_to_str(&param.ty));
 
         param_infos.push(ParameterInformation {
             label: ParameterLabel::LabelOffsets([
@@ -131,7 +136,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         let vararg = ctx.get(vararg_id);
 
         label.push_str("...vargv");
-        if let Type::Primitive(Primitive::Array(Some(arr_id))) = &vararg.typ {
+        if let Type::Primitive(Primitive::Array(Some(arr_id))) = &vararg.ty {
             let _ = write!(label, ": {}", ctx.type_to_str(&ctx.get(*arr_id).kind));
         }
 

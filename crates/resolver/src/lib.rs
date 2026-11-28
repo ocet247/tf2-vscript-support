@@ -15,7 +15,7 @@ use ::db::File;
 use la_arena::Idx;
 use phf::phf_set;
 use rustc_hash::{FxHashMap, FxHashSet};
-use sq_3_parser::{SyntaxKind, SyntaxToken, TextRange, TextSize};
+use sq_3_parser::{AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize, ast};
 
 use crate::{
     arena::{ClassId, EnumId, ImportTarget, SourceArena, TableId},
@@ -25,7 +25,6 @@ use crate::{
         top_source_and_root_members, top_source_members,
     },
     function::FunctionImpl,
-    resolver::narrowing::FlowTypes,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     table::TableData,
 };
@@ -61,21 +60,18 @@ pub enum DiagnosticSeverity {
     Deprecated,
 }
 
-#[derive(Debug, Clone, PartialEq)]
-pub enum ExpressionKind {
-    // L value
-    Literal(Type),
-    // R value
-    Symbol(SymbolId),
-}
+// #[derive(Debug, Clone, PartialEq)]
+// pub enum ExpressionKind {
+//     // L value
+//     Literal(Type),
+//     // R value
+//     Symbol(SymbolId),
+// }
 
-pub type NullableExprKind = Option<ExpressionKind>;
+// pub type NullableExprKind = Option<ExpressionKind>;
 
 #[derive(Debug, Default, Clone, PartialEq)]
-pub struct TypeWithRange {
-    kind: Type,
-    range: TextRange,
-}
+pub struct TypeWithRange(Type, TextRange);
 
 macro_rules! builtin {
     ($members:ident, $symbol:ident => $ty:ident) => {
@@ -252,8 +248,7 @@ pub trait Source {
     fn source_table(&self) -> TableId;
     fn root_table(&self) -> TableId;
     fn const_table(&self) -> TableId;
-    fn flow_types(&self) -> &FlowTypes;
-    fn range_to_expr(&self) -> &FxHashMap<TextRange, ExpressionKind>;
+    fn range_to_type(&self) -> &FxHashMap<TextRange, Type>;
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
     fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
     fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>>;
@@ -291,7 +286,8 @@ pub trait Source {
                     return Some(FunctionIdResolution::DefaultConstructor);
                 };
 
-                self.to_function_id(&self.symbol_type_at(member, offset), offset)
+                // TODO
+                self.to_function_id(&self.get(member).ty, offset)
             }
             Primitive::Function(id) => Some(FunctionIdResolution::Function(id?)),
             Primitive::Table(id) => {
@@ -301,12 +297,12 @@ pub trait Source {
                 let member =
                     self.find_member_id(Container::Table(delegate_idx), "_call", offset)?;
 
-                self.to_function_id(&self.symbol_type_at(member, offset), offset)
+                self.to_function_id(&self.get(member).ty, offset)
             }
             Primitive::Instance(id) => {
                 let member = self.find_member_id(Container::Instance(id?), "_call", offset)?;
 
-                self.to_function_id(&self.symbol_type_at(member, offset), offset)
+                self.to_function_id(&self.get(member).ty, offset)
             }
             _ => None,
         })
@@ -327,7 +323,7 @@ pub trait Source {
                 let mut last = None;
                 for id in ids {
                     let symbol = self.get(id);
-                    if symbol.node.text_range().end() >= offset {
+                    if symbol.name_range.end() >= offset {
                         break;
                     }
 
@@ -867,36 +863,12 @@ pub trait Source {
         )
     }
 
-    fn expr_kind_to_type(&self, maybe_kind: Option<&ExpressionKind>, offset: TextSize) -> Type {
-        match maybe_kind {
-            Some(ExpressionKind::Literal(typ)) => typ.clone(),
-            Some(ExpressionKind::Symbol(symbol)) => self.symbol_type_at(*symbol, offset),
-            None => Type::default(),
-        }
-    }
-
-    fn symbol_type_at(&self, symbol: SymbolId, offset: TextSize) -> Type {
-        if symbol.file() != self.file()
-            && let Some(typ) = self.flow_types().last(symbol)
-        {
-            return typ.clone();
-        } else if let Some(typ) = self.flow_types().get_at(symbol, offset) {
-            return typ.clone();
-        }
-
-        self.get(symbol).typ.clone()
-    }
-
-    fn expr_kind_at(&self, range: TextRange) -> Option<&ExpressionKind> {
-        self.range_to_expr().get(&range)
-    }
-
     fn symbol_at(&self, range: TextRange) -> Option<SymbolId> {
         self.range_to_symbol().get(&range).copied()
     }
 
-    fn type_at(&self, text_range: TextRange) -> Type {
-        self.expr_kind_to_type(self.expr_kind_at(text_range), text_range.end())
+    fn type_at(&self, text_range: TextRange) -> Option<Type> {
+        self.range_to_type().get(&text_range).cloned()
     }
 
     fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
@@ -974,7 +946,7 @@ pub trait Source {
             Type::Union(id) => id
                 .primitives
                 .iter()
-                .filter(|prim| **prim != Primitive::Any)
+                // .filter(|prim| **prim != Primitive::Any)
                 .map(prim_to_str)
                 .collect::<Vec<_>>()
                 .join("|")
@@ -992,17 +964,17 @@ pub trait Source {
 
     #[must_use]
     fn symbol_detail(&self, id: SymbolId, offset: TextSize) -> String {
-        let typ = self.symbol_type_at(id, offset);
-        match Primitive::try_from(&typ) {
+        let typ = &self.get(id).ty;
+        match Primitive::try_from(typ) {
             Ok(Primitive::Function(Some(id))) => {
                 self.function_markdown(FunctionMarkdown::OnlyTypes, id)
             }
-            _ => self.type_to_str(&typ).into_string(),
+            _ => self.type_to_str(typ).into_string(),
         }
     }
 
     #[must_use]
-    fn symbol_markdown(&self, id: SymbolId, offset: TextSize) -> String {
+    fn symbol_markdown(&self, id: SymbolId, ty: Type) -> String {
         let s = self.get(id);
         let mut str = "\n```sqDoc\n".to_owned();
 
@@ -1017,7 +989,7 @@ pub trait Source {
             let members: Vec<_> = to_flat_symbol_table(members)
                 .into_iter()
                 .filter_map(|(name, id)| {
-                    let typ = &self.get(id).typ;
+                    let typ = &self.get(id).ty;
                     if matches!(Primitive::try_from(typ), Ok(Primitive::Function(_))) {
                         return None;
                     }
@@ -1052,7 +1024,6 @@ pub trait Source {
 
         let name = quote_if_cant_use_identifier(&s.name);
 
-        let typ = self.symbol_type_at(id, offset);
         match s.kind {
             SymbolKind::SignatureParameter | SymbolKind::Local(_) => str.push_str("local "),
             SymbolKind::Property { .. } => {
@@ -1061,7 +1032,7 @@ pub trait Source {
                 }
             }
             SymbolKind::Constant | SymbolKind::EnumMember => {
-                let type_text = match typ {
+                let type_text = match ty {
                     Type::Enum(id) => {
                         let _ = write!(str, "enum {name}");
 
@@ -1090,7 +1061,7 @@ pub trait Source {
                         finish(&mut str);
                         return str;
                     }
-                    _ => self.type_to_str(&typ),
+                    _ => self.type_to_str(&ty),
                 };
 
                 let _ = write!(&mut str, "const {name}: {type_text}");
@@ -1099,7 +1070,7 @@ pub trait Source {
             }
         }
 
-        match Primitive::try_from(&typ) {
+        match Primitive::try_from(&ty) {
             Ok(Primitive::Function(Some(id))) => {
                 let signature = self.function_markdown(FunctionMarkdown::Full(&name), id);
                 str.push_str(&signature);
@@ -1120,7 +1091,7 @@ pub trait Source {
                 }
             }
             _ => {
-                let _ = write!(str, "{}: {}", name, self.type_to_str(&typ));
+                let _ = write!(str, "{}: {}", name, self.type_to_str(&ty));
             }
         }
 
@@ -1149,7 +1120,7 @@ pub trait Source {
             let param = self.get(param_id);
             match kind {
                 FunctionMarkdown::OnlyTypes => {
-                    label.push_str(&self.type_to_str(&param.typ));
+                    label.push_str(&self.type_to_str(&param.ty));
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
                     label.push_str(&param.name);
@@ -1158,7 +1129,7 @@ pub trait Source {
                     {
                         label.push('?');
                     }
-                    let _ = write!(label, ": {}", self.type_to_str(&param.typ));
+                    let _ = write!(label, ": {}", self.type_to_str(&param.ty));
                 }
             }
         }
@@ -1171,14 +1142,14 @@ pub trait Source {
                 FunctionMarkdown::OnlyTypes => {
                     label.push_str("...");
                     let symbol = self.get(id);
-                    if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.typ {
+                    if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
                         label.push_str(&self.type_to_str(&self.get(*id).kind));
                     }
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
                     label.push_str("...vargv");
                     let symbol = self.get(id);
-                    if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.typ {
+                    if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
                         let typ = &self.get(*id).kind;
 
                         let _ = write!(label, ": {}", self.type_to_str(typ));
@@ -1205,6 +1176,63 @@ pub trait Source {
         }
 
         label
+    }
+
+    fn symbol_and_type_at(&self, token: &SyntaxToken) -> Option<(SymbolId, Type)> {
+        let id = self.symbol_at(token_name_range(token))?;
+        let node = token.parent()?;
+
+        let declared = self.get(id).ty.clone();
+        if ast::LiteralExpression::can_cast(node.kind()) {
+            let Some(parent) = node.parent() else {
+                return Some((id, declared));
+            };
+
+            if !ast::Index::can_cast(parent.kind()) {
+                return Some((id, declared));
+            }
+
+            let Some(parent) = parent.parent() else {
+                return Some((id, declared));
+            };
+
+            if !ast::ElementAccessExpression::can_cast(parent.kind()) {
+                return Some((id, declared));
+            }
+
+            let ty = self.type_at(parent.text_range()).unwrap_or(declared);
+            return Some((id, ty));
+        }
+
+        if !ast::Name::can_cast(node.kind()) {
+            return Some((id, declared));
+        }
+
+        let name_ty = self.type_at(node.text_range());
+
+        let Some(parent) = node.parent() else {
+            return Some((id, name_ty.unwrap_or(declared)));
+        };
+
+        if ast::RootAccessExpression::can_cast(parent.kind()) {
+            let ty = self.type_at(parent.text_range()).unwrap_or(declared);
+            return Some((id, ty));
+        }
+
+        if !ast::MemberPart::can_cast(parent.kind()) {
+            return Some((id, name_ty.unwrap_or(declared)));
+        }
+
+        let Some(parent) = parent.parent() else {
+            return Some((id, name_ty.unwrap_or(declared)));
+        };
+
+        if !ast::MemberAccessExpression::can_cast(parent.kind()) {
+            return Some((id, name_ty.unwrap_or(declared)));
+        }
+
+        let ty = self.type_at(parent.text_range()).unwrap_or(declared);
+        Some((id, ty))
     }
 }
 
@@ -1291,8 +1319,8 @@ impl Source for SourceCtx<'_> {
         TableId::new(self.1, self.source().const_table)
     }
 
-    fn range_to_expr(&self) -> &FxHashMap<TextRange, ExpressionKind> {
-        &self.source().range_to_expr
+    fn range_to_type(&self) -> &FxHashMap<TextRange, Type> {
+        &self.source().range_to_type
     }
 
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
@@ -1314,10 +1342,6 @@ impl Source for SourceCtx<'_> {
     fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
         &self.source().extensions
     }
-
-    fn flow_types(&self) -> &FlowTypes {
-        &self.source().flow_types
-    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -1330,8 +1354,7 @@ pub struct SourceSymbol {
     source_table: Idx<TableData>,
     extensions: FxHashMap<ImportTarget, SymbolTable>,
 
-    flow_types: FlowTypes,
-    range_to_expr: FxHashMap<TextRange, ExpressionKind>,
+    range_to_type: FxHashMap<TextRange, Type>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
     doc_to_symbol: FxHashMap<TextRange, SymbolId>,
     symbol_to_ranges: FxHashMap<SymbolId, FxHashSet<TextRange>>,

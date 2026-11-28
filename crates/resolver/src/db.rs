@@ -12,7 +12,7 @@ use sq_3_parser::Parse;
 use crate::{
     Primitive, Source, SourceCtx, SourceSymbol, SymbolId, Type,
     arena::{ArenaId, FunctionId},
-    resolver::Resolver,
+    resolver::Analyser,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
 };
 
@@ -239,7 +239,7 @@ impl VScriptDatabase for Database {
         let vscript_lib = self.vscript_lib()?;
 
         let symbol = self.find_symbol(vscript_lib, &[class])?;
-        let typ = &symbol.get_data(self).typ;
+        let typ = &symbol.get_data(self).ty;
 
         let Ok(id) = typ.to_class() else {
             log::warn!("Trying to get type of '{class}' but it doesn't point to a class");
@@ -380,7 +380,7 @@ impl Database {
             .unwrap_or_else(|| panic!("Builtin '{name}' not found"));
 
         let source = source_symbol(self, file);
-        let typ = &source.arena[symbol.idx()].typ;
+        let typ = &source.arena[symbol.idx()].ty;
 
         let Ok(id) = typ.to_class() else {
             panic!("'{name}' member is not of type 'class', {typ:?}");
@@ -418,7 +418,7 @@ impl Database {
             };
 
             let Ok(function_id) = source_symbol(self, builtins).arena[symbol.idx()]
-                .typ
+                .ty
                 .to_function()
             else {
                 log::warn!(
@@ -453,7 +453,7 @@ impl Database {
             };
 
             let Ok(id) = source_symbol(self, lib).arena[symbol.idx()]
-                .typ
+                .ty
                 .to_function()
             else {
                 log::warn!(
@@ -504,7 +504,7 @@ impl Database {
             };
 
             let Ok(id) = source_symbol(self, lib).arena[symbol.idx()]
-                .typ
+                .ty
                 .to_function()
             else {
                 log::warn!(
@@ -524,7 +524,7 @@ impl Database {
         'inner: for part in path {
             let members = match last {
                 Some(id) => {
-                    let Ok(class_id) = source.arena[id.idx()].typ.to_class() else {
+                    let Ok(class_id) = source.arena[id.idx()].ty.to_class() else {
                         log::warn!(
                             "Symbol '{}' in '{path:?}' is not of type 'class'",
                             source.arena[id.idx()].name
@@ -584,7 +584,7 @@ pub fn source_symbol(db: &dyn VScriptDatabase, file: File) -> SourceSymbol {
     let now = Instant::now();
     log::info!("Started source symbol");
     let p = parse(db, file);
-    let source = Resolver::symbol_from_source_file(db, file, &p.source_file());
+    let source = Analyser::symbol_from_source_file(db, file, &p.source_file());
     log::info!("Source symbol took {:?}", now.elapsed());
     source
 }

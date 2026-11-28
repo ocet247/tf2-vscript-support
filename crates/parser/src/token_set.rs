@@ -316,6 +316,14 @@ impl TokenSet {
         SyntaxKind::CloseParenthesis,
         SyntaxKind::CloseBrace,
     ]));
+
+    pub const NUMBER: Self = Self::new(&[
+        SyntaxKind::Float,
+        SyntaxKind::DecimalInteger,
+        SyntaxKind::OctalInteger,
+        SyntaxKind::HexInteger,
+        SyntaxKind::Character,
+    ]);
 }
 
 const fn mask(kind: SyntaxKind) -> u128 {

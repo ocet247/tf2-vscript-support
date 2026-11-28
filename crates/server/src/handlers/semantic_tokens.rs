@@ -163,7 +163,7 @@ fn symbol_to_semantic_token(
         SymbolKind::Constant => {
             modifiers |= TokenModifier::READONLY;
 
-            if matches!(symbol.typ, Type::Enum(_)) {
+            if matches!(symbol.ty, Type::Enum(_)) {
                 TokenType::Enum
             } else {
                 TokenType::Variable

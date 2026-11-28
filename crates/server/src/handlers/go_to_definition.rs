@@ -1,8 +1,9 @@
 use lsp_types::{GotoDefinitionParams, GotoDefinitionResponse, Location, Range};
 use resolver::{
-    ArenaId, ExpressionKind, Primitive, Source, SourceCtx, StringKind, Type, VScriptDatabase,
-    parse, token_name_range,
+    ArenaId, Primitive, Source, SourceCtx, StringKind, Type, VScriptDatabase, parse,
+    token_name_range,
 };
+use sq_3_parser::SyntaxKind;
 
 use crate::positions;
 
@@ -26,12 +27,16 @@ pub fn handle_go_to_definition<Db: VScriptDatabase>(
         .right_biased()
         .ok_or_else(|| anyhow::format_err!("No token found"))?;
 
-    if let Some(ExpressionKind::Literal(Type::Primitive(Primitive::String {
+    // Bru?
+    if matches!(
+        token.kind(),
+        SyntaxKind::String | SyntaxKind::VerbatimString
+    ) && let Some(Type::Primitive(Primitive::String {
         kind,
         literal: Some(literal),
-    }))) = ctx.expr_kind_at(token.text_range())
-        && *kind == StringKind::Script
-        && let Ok(script) = ctx.db().get_script(&ctx.get(*literal).text)
+    })) = ctx.type_at(token.text_range())
+        && kind == StringKind::Script
+        && let Ok(script) = ctx.db().get_script(&ctx.get(literal).text)
     {
         let uri = db
             .get_url(&script)

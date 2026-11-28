@@ -195,7 +195,6 @@ pub struct Scope {
     pub locals: SymbolTable,
     pub parent: Option<Idx<Self>>,
     pub function: Option<Idx<FunctionData>>,
-    pub allowed_flow: AllowedFlowStatements,
 }
 
 pub type ScopeId = Idx<Scope>;

@@ -1,5 +1,6 @@
 use std::sync::Arc;
 
+use line_index::TextSize;
 use rustc_hash::FxHashMap;
 use sq_3_parser::{SyntaxNodePtr, TextRange};
 use string_literals::StringLiteralValues;
@@ -36,10 +37,10 @@ macro_rules! primitive_accessor {
 #[derive(Debug, PartialEq, Clone)]
 pub struct Symbol {
     pub name: Box<str>,
-    pub node: SyntaxNodePtr,
     pub name_range: TextRange,
-    pub typ: Type,
-    pub is_type_explicit: bool,
+    pub node: SyntaxNodePtr,
+    pub ty: Type,
+    pub explicit: bool,
     pub kind: SymbolKind,
     pub description: Option<String>,
     pub flags: SymbolFlags,
@@ -129,7 +130,7 @@ pub enum DisplayType {
 
 impl From<&Symbol> for DisplayType {
     fn from(value: &Symbol) -> Self {
-        match &value.typ {
+        match &value.ty {
             Type::Enum(_) => Self::Enum,
             typ => match Primitive::try_from(typ) {
                 Ok(Primitive::Class(_)) => Self::Class,
