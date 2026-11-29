@@ -9,7 +9,7 @@
     "type": "git",
     "url": "https://github.com/ocet247/tf2-vscript-support"
   },
-  "version": "3.4.3",
+  "version": "3.5.0",
   "engines": {
     "vscode": "^1.93.0"
   },
@@ -31,7 +31,7 @@
     "package": "npm run build-release && vsce package"
   },
   "dependencies": {
-    "glob": "^11.0.0",
+    "glob": "^14.0.6",
     "vscode-languageclient": "^9.0.1"
   },
   "devDependencies": {

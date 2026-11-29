@@ -1,5 +1,11 @@
 # Changelog
 
+## [3.5.0]
+- Fix errors after request retrying
+- Improve type narrowing
+- Add a complex function type
+- Make a bidirectional type inference for functions as arguments
+
 ## [3.4.3]
 - Fix renaming not working properly inside function bodies in some cases
 
