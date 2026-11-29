@@ -96,33 +96,49 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+
     if: startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch'
+
+    permissions:
+      contents: write
+      id-token: write
+
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
           node-version: 22
-      - run: npm install -g @vscode/vsce ovsx
+
+      - name: Install Publishing Tools
+        run: npm install -g @vscode/vsce@^4.0.2 ovsx@latest
+
       - name: Download All VSIXs
         uses: actions/download-artifact@v8
         with:
           pattern: tf2-vscript-support-*
           merge-multiple: true
           path: vsix
+
       - name: Create GitHub Release
         if: startsWith(github.ref, 'refs/tags/v') || inputs.create_github_release
         uses: softprops/action-gh-release@v3
         with:
           files: vsix/*.vsix
           draft: true
+
       - name: Publish to VS Code Marketplace
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_marketplace
+        shell: bash
         run: |
           for vsix in vsix/*.vsix; do
-            npx vsce publish -p ${{ secrets.MARKETPLACE_TOKEN }} --packagePath "$vsix"
+            echo "Publishing $vsix to VS Code Marketplace..."
+            vsce publish --packagePath "$vsix" --oidc
           done
+
       - name: Publish to Open VSX
         if: startsWith(github.ref, 'refs/tags/v') || inputs.publish_openvsx
+        shell: bash
         run: |
           for vsix in vsix/*.vsix; do
-            npx ovsx publish "$vsix" -p ${{ secrets.OPENVSX_TOKEN }}
+            echo "Publishing $vsix to Open VSX..."
+            ovsx publish "$vsix" --trusted-publishing
           done
