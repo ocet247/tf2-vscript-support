@@ -3861,13 +3861,13 @@ impl<'db> Analyser<'db> {
             self.analyse_expr(env, c);
         }
         let mut then_env = env.clone();
-        let mut else_env = env.clone();
         if let Some(c) = &cond {
             self.narrow(&mut then_env, c, true);
         }
         if let Some(st) = s.statement() {
             self.analyse_stmt(&mut then_env, &st);
         }
+        let mut else_env = env.clone();
         if let Some(c) = &cond {
             self.narrow(&mut else_env, c, false);
         }
@@ -5940,7 +5940,6 @@ impl<'db> Analyser<'db> {
             self.analyse_expr(env, cd);
         }
         let mut then_env = env.clone();
-        let mut else_env = env.clone();
         if let Some(cd) = &cond {
             self.narrow(&mut then_env, cd, true);
         }
@@ -5948,6 +5947,8 @@ impl<'db> Analyser<'db> {
             .then_branch()
             .and_then(|b| b.expression())
             .map_or(Type::ANY, |e| self.analyse_expr(&mut then_env, &e));
+
+        let mut else_env = env.clone();
         if let Some(cd) = &cond {
             self.narrow(&mut else_env, cd, false);
         }
