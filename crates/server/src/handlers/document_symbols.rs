@@ -1,8 +1,8 @@
+use analyser::{Analysable, AnalysisHost, DisplayType, Symbol, SymbolFlags, VScriptDatabase};
 use lsp_types::{
     DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, SymbolKind as LspSymbolKind,
     SymbolTag,
 };
-use resolver::{DisplayType, Source, SourceCtx, Symbol, SymbolFlags, VScriptDatabase};
 
 use crate::positions;
 
@@ -14,11 +14,11 @@ pub fn handle_document_symbol<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
 
-    let mut symbols: Vec<_> = ctx.all_symbols().map(|(_, symbol)| symbol).collect();
+    let mut symbols: Vec<_> = host.all_symbols().map(|(_, symbol)| symbol).collect();
 
     symbols.sort_by(|a, b| {
         let a_range = a.node.text_range();
@@ -59,14 +59,14 @@ pub fn handle_document_symbol<Db: VScriptDatabase>(
         };
 
         if !symbol.node.text_range().contains_range(symbol.name_range) {
-            log::error!("'name_range' is outside of 'range'");
+            log::error!("'name_range' is outside of 'range', {symbol:?}");
             return;
         }
 
         #[allow(deprecated)]
         let doc_symbol = DocumentSymbol {
             name,
-            detail: Some(ctx.type_to_str(&symbol.ty).into_string()),
+            detail: Some(host.type_to_str(&symbol.ty).into_string()),
             kind,
             range,
             selection_range: name_range,

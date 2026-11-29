@@ -1,4 +1,7 @@
-use crate::{SymbolId, SymbolTable, arena::ClassId};
+use crate::{
+    arena::{ClassId, SymbolId},
+    symbol::SymbolTable,
+};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Inherits {

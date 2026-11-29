@@ -10,10 +10,11 @@ use salsa::Setter;
 use sq_3_parser::Parse;
 
 use crate::{
-    Primitive, Source, SourceCtx, SourceSymbol, SymbolId, Type,
-    arena::{ArenaId, FunctionId},
-    resolver::Analyser,
+    Analysable, Analysis, AnalysisHost,
+    analyser::Analyser,
+    arena::{ArenaId, FunctionId, SymbolId},
     symbol::{FlatSymbolTable, to_flat_symbol_table},
+    types::{Primitive, Type},
 };
 
 #[salsa::db]
@@ -379,7 +380,7 @@ impl Database {
             .find_symbol(file, &[name])
             .unwrap_or_else(|| panic!("Builtin '{name}' not found"));
 
-        let source = source_symbol(self, file);
+        let source = analysis(self, file);
         let typ = &source.arena[symbol.idx()].ty;
 
         let Ok(id) = typ.to_class() else {
@@ -417,7 +418,7 @@ impl Database {
                 continue;
             };
 
-            let Ok(function_id) = source_symbol(self, builtins).arena[symbol.idx()]
+            let Ok(function_id) = analysis(self, builtins).arena[symbol.idx()]
                 .ty
                 .to_function()
             else {
@@ -452,10 +453,7 @@ impl Database {
                 continue;
             };
 
-            let Ok(id) = source_symbol(self, lib).arena[symbol.idx()]
-                .ty
-                .to_function()
-            else {
+            let Ok(id) = analysis(self, lib).arena[symbol.idx()].ty.to_function() else {
                 log::warn!(
                     "Standard library symbol '{sym_path:?}' has a wrong type. (Expected 'function')"
                 );
@@ -503,10 +501,7 @@ impl Database {
                 continue;
             };
 
-            let Ok(id) = source_symbol(self, lib).arena[symbol.idx()]
-                .ty
-                .to_function()
-            else {
+            let Ok(id) = analysis(self, lib).arena[symbol.idx()].ty.to_function() else {
                 log::warn!(
                     "Standard library symbol '{sym_path:?}' has a wrong type. (Expected 'function')"
                 );
@@ -518,7 +513,7 @@ impl Database {
     }
 
     fn find_symbol(&self, file: File, path: &[&str]) -> Option<SymbolId> {
-        let source = source_symbol(self, file);
+        let source = analysis(self, file);
 
         let mut last: Option<SymbolId> = None;
         'inner: for part in path {
@@ -580,31 +575,31 @@ pub fn parse(db: &dyn BaseDatabase, file: File) -> Parse {
 }
 
 #[salsa::tracked(returns(ref))]
-pub fn source_symbol(db: &dyn VScriptDatabase, file: File) -> SourceSymbol {
+pub fn analysis(db: &dyn VScriptDatabase, file: File) -> Analysis {
     let now = Instant::now();
     log::info!("Started source symbol");
     let p = parse(db, file);
-    let source = Analyser::symbol_from_source_file(db, file, &p.source_file());
+    let analysis = Analyser::symbol_from_source_file(db, file, &p.source_file());
     log::info!("Source symbol took {:?}", now.elapsed());
-    source
+    analysis
 }
 
 #[salsa::tracked]
 pub fn top_root_members(db: &dyn VScriptDatabase, file: File) -> FlatSymbolTable {
-    let ctx = SourceCtx::new(db, file);
-    to_flat_symbol_table(ctx.additional_table_members(ctx.root_table()))
+    let host = AnalysisHost::new(db, file);
+    to_flat_symbol_table(host.additional_table_members(host.root_table()))
 }
 
 #[salsa::tracked]
 pub fn top_source_members(db: &dyn VScriptDatabase, file: File) -> FlatSymbolTable {
-    let ctx = SourceCtx::new(db, file);
-    to_flat_symbol_table(ctx.additional_table_members(ctx.source_table()))
+    let host = AnalysisHost::new(db, file);
+    to_flat_symbol_table(host.additional_table_members(host.source_table()))
 }
 
 #[salsa::tracked]
 pub fn top_const_members(db: &dyn VScriptDatabase, file: File) -> FlatSymbolTable {
-    let ctx = SourceCtx::new(db, file);
-    to_flat_symbol_table(ctx.additional_table_members(ctx.const_table()))
+    let host = AnalysisHost::new(db, file);
+    to_flat_symbol_table(host.additional_table_members(host.const_table()))
 }
 
 #[salsa::tracked]

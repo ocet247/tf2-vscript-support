@@ -827,7 +827,7 @@ class CBaseEntity {
 
     /**
      * @type {function}
-     * @param {integer} health
+     * @param {integer|float} health
      */
     function SetHealth(health);
 

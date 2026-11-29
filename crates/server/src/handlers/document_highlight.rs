@@ -1,5 +1,5 @@
+use analyser::{Analysable, AnalysisHost, VScriptDatabase, parse, token_name_range};
 use lsp_types::{DocumentHighlight, DocumentHighlightKind, DocumentHighlightParams};
-use resolver::{Source, SourceCtx, VScriptDatabase, parse, token_name_range};
 
 use crate::positions;
 
@@ -11,7 +11,7 @@ pub fn handle_document_highlight<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position_params.position)
@@ -25,11 +25,11 @@ pub fn handle_document_highlight<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let Some(id) = ctx.symbol_at(range) else {
+    let Some(id) = host.symbol_at(range) else {
         return Ok(None);
     };
 
-    let Some(ranges) = ctx.symbol_to_ranges().get(&id) else {
+    let Some(ranges) = host.symbol_to_ranges().get(&id) else {
         return Ok(None);
     };
 

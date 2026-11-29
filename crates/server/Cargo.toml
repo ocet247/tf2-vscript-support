@@ -6,7 +6,7 @@ authors.workspace = true
 license.workspace = true
 
 [dependencies]
-resolver = { path = "../resolver" }
+analyser = { path = "../analyser" }
 sq-3-parser = { path = "../parser" }
 db = { path = "../db" }
 lsp-server = "0.7.9"

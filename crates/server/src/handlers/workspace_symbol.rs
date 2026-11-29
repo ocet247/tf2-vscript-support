@@ -1,10 +1,10 @@
 use crate::positions;
+use analyser::{Analysable, AnalysisHost, DisplayType, SymbolFlags, SymbolKind, VScriptDatabase};
 use db::file_iter;
 use lsp_types::{
     Location, SymbolInformation, SymbolKind as LspSymbolKind, SymbolTag, WorkspaceSymbolParams,
     WorkspaceSymbolResponse,
 };
-use resolver::{DisplayType, Source, SourceCtx, SymbolFlags, SymbolKind, VScriptDatabase};
 
 #[allow(clippy::unnecessary_wraps, clippy::needless_pass_by_value)]
 pub fn handle_workspace_symbol<Db: VScriptDatabase>(
@@ -15,16 +15,16 @@ pub fn handle_workspace_symbol<Db: VScriptDatabase>(
     let mut symbols = Vec::new();
 
     for (uri, file) in file_iter(db) {
-        // Quick text filter before running full analysis
+        // Quick text filter before running full host
         let text = file.text(db);
         if !query.is_empty() && !text.to_lowercase().contains(&query) {
             continue;
         }
 
-        let ctx = SourceCtx::new(db, file);
+        let host = AnalysisHost::new(db, file);
         let line_idx = positions::line_index(db, file);
 
-        for (_, symbol) in ctx.all_symbols() {
+        for (_, symbol) in host.all_symbols() {
             // Only top-level symbols worth showing
             if let SymbolKind::Local(_) = symbol.kind {
                 continue;

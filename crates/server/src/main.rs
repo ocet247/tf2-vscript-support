@@ -12,6 +12,10 @@ mod session;
 mod vendored;
 use std::{panic::RefUnwindSafe, path::PathBuf};
 
+use analyser::{
+    Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
+    VScriptDbInitConfig,
+};
 use anyhow::Result;
 use lsp_server::Connection;
 use lsp_types::{
@@ -34,10 +38,6 @@ use lsp_types::{
         SignatureHelpRequest, WorkspaceDiagnosticRefresh, WorkspaceDiagnosticRequest,
         WorkspaceSymbolRequest,
     },
-};
-use resolver::{
-    Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig,
 };
 use salsa::Setter as _;
 use serde_json::Value;

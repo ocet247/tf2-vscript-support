@@ -1,10 +1,10 @@
 use std::collections::HashMap;
 
+use analyser::{
+    Analysable, AnalysisHost, LocalKind, SymbolKind, VScriptDatabase, parse, token_name_range,
+};
 use db::file_iter;
 use lsp_types::{RenameParams, TextEdit, Url, WorkspaceEdit};
-use resolver::{
-    LocalKind, Source, SourceCtx, SymbolKind, VScriptDatabase, parse, token_name_range,
-};
 
 use crate::positions;
 
@@ -16,7 +16,7 @@ pub fn handle_rename<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position.position)
@@ -30,11 +30,11 @@ pub fn handle_rename<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let Some(symbol_id) = ctx.symbol_at(range) else {
+    let Some(symbol_id) = host.symbol_at(range) else {
         return Ok(None);
     };
 
-    if ctx.get(symbol_id).kind == SymbolKind::Local(LocalKind::VariedArgs) {
+    if host.get(symbol_id).kind == SymbolKind::Local(LocalKind::VariedArgs) {
         return Ok(None);
     }
 
@@ -43,8 +43,8 @@ pub fn handle_rename<Db: VScriptDatabase>(
 
     let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
-    if matches!(ctx.get(symbol_id).kind, SymbolKind::Local(_)) {
-        if let Some(ranges) = ctx.symbol_to_ranges().get(&symbol_id) {
+    if matches!(host.get(symbol_id).kind, SymbolKind::Local(_)) {
+        if let Some(ranges) = host.symbol_to_ranges().get(&symbol_id) {
             for &text_range in ranges {
                 let range = positions::range(line_idx, text_range).ok_or_else(|| {
                     anyhow::format_err!("Couldn't convert text range to lsp range")
@@ -73,9 +73,9 @@ pub fn handle_rename<Db: VScriptDatabase>(
             continue;
         }
 
-        let candidate_ctx = SourceCtx::new(db, candidate_file);
+        let candidate_analysis = AnalysisHost::new(db, candidate_file);
 
-        let Some(ranges) = candidate_ctx.symbol_to_ranges().get(&symbol_id) else {
+        let Some(ranges) = candidate_analysis.symbol_to_ranges().get(&symbol_id) else {
             continue;
         };
 

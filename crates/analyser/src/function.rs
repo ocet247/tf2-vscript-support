@@ -1,7 +1,10 @@
 use line_index::TextRange;
 use sq_3_parser::SyntaxNodePtr;
 
-use crate::{Container, SymbolId, symbol::Type};
+use crate::{
+    arena::{Container, SymbolId},
+    types::Type,
+};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum ParamsState {

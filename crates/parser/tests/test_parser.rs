@@ -190,7 +190,6 @@ mod tests {
     #[test]
     fn for_statement() {
         let stmt = first_stmt("for (local i = 0; i < 10; i++) {}", 0);
-        dbg!(&stmt);
         let Stmt::For(f) = stmt else {
             panic!("expected for")
         };
@@ -539,7 +538,6 @@ mod tests {
     #[test]
     fn enum_statement() {
         let stmt = first_stmt("enum Color { Red, Green, Blue = 5 }", 0);
-        dbg!(&stmt);
         let Stmt::Enum(e) = stmt else {
             panic!("expected enum")
         };

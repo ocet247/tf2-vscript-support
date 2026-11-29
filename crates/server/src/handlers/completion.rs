@@ -1,13 +1,13 @@
 use ::line_index::LineIndex;
+use analyser::{
+    Analysable, AnalysisHost, DisplayType, FindSymbol, FunctionBack, FunctionId, HasTypeFlags,
+    ImportMembers, ParamsState, Primitive, ScopeId, StringKind, Symbol, SymbolFlags, SymbolKind,
+    Type, TypeFlags, VScriptDatabase, can_use_identifier, parse,
+};
 use lsp_types::{
     Command, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionParams,
     CompletionResponse, CompletionTextEdit, Documentation, InsertTextFormat, MarkupContent,
     MarkupKind, TextEdit,
-};
-use resolver::{
-    DisplayType, FindSymbol, FunctionBack, FunctionId, HasTypeFlags, ImportMembers, ParamsState,
-    Primitive, ScopeId, Source, SourceCtx, StringKind, Symbol, SymbolFlags, SymbolKind, Type,
-    TypeFlags, VScriptDatabase, can_use_identifier, parse,
 };
 use sq_3_parser::{
     AstNode, SyntaxKind, SyntaxNode, TextRange, TextSize,
@@ -108,38 +108,38 @@ pub fn handle_completion<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position.position)
         .ok_or_else(|| anyhow::format_err!("Position is out of bounds"))?;
     let syntax = parse(db, file).syntax();
 
-    let scope = ctx.scope(offset);
+    let scope = host.scope(offset);
     let trigger_char = params.context.and_then(|c| c.trigger_character);
 
     Ok(Some(CompletionResponse::Array(
-        match context_completions(&ctx, &syntax, offset, trigger_char.as_deref()) {
+        match context_completions(&host, &syntax, offset, trigger_char.as_deref()) {
             Some(ContextCompletions::Statement) => {
-                let mut completions = completions_flat(&ctx, &syntax, offset);
+                let mut completions = completions_flat(&host, &syntax, offset);
                 completions.extend(statement_keywords());
                 completions
             }
             Some(ContextCompletions::Expression) => {
-                let mut completions = completions_flat(&ctx, &syntax, offset);
+                let mut completions = completions_flat(&host, &syntax, offset);
                 completions.extend(expression_keywords());
                 completions
             }
             Some(ContextCompletions::FromObject { typ, prefix_range }) => {
-                completions_from_object(line_idx, &ctx, &syntax, offset, scope, typ, prefix_range)
+                completions_from_object(line_idx, &host, &syntax, offset, scope, typ, prefix_range)
             }
             Some(ContextCompletions::FromQualifiedName { typ }) => {
-                completions_from_qualified_name(&ctx, offset, scope, typ)
+                completions_from_qualified_name(&host, offset, scope, typ)
             }
             Some(ContextCompletions::FromObjectAsString { typ, replace_range }) => {
                 completions_from_object_as_string(
                     line_idx,
-                    &ctx,
+                    &host,
                     &syntax,
                     offset,
                     scope,
@@ -150,8 +150,8 @@ pub fn handle_completion<Db: VScriptDatabase>(
             Some(ContextCompletions::InsideString {
                 kind,
                 replace_range,
-            }) => completions_inside_string(line_idx, &ctx, kind, replace_range),
-            Some(ContextCompletions::Root) => completions_root(&ctx, &syntax, offset, scope),
+            }) => completions_inside_string(line_idx, &host, kind, replace_range),
+            Some(ContextCompletions::Root) => completions_root(&host, &syntax, offset, scope),
             Some(ContextCompletions::AfterLocal | ContextCompletions::Table) => {
                 vec![keyword_completion!("function", Space)]
             }
@@ -159,7 +159,7 @@ pub fn handle_completion<Db: VScriptDatabase>(
                 vec![keyword_completion!("in", Space)]
             }
             Some(ContextCompletions::ForInitialiser) => {
-                let mut completions = completions_flat(&ctx, &syntax, offset);
+                let mut completions = completions_flat(&host, &syntax, offset);
                 completions.extend(expression_keywords());
                 completions.push(keyword_completion!("local", Space));
                 completions
@@ -178,7 +178,7 @@ pub fn handle_completion<Db: VScriptDatabase>(
                 ]
             }
             Some(ContextCompletions::Switch) => {
-                let mut completions = completions_flat(&ctx, &syntax, offset);
+                let mut completions = completions_flat(&host, &syntax, offset);
                 completions.extend(statement_keywords());
                 completions.push(keyword_completion!("case", Space));
                 completions.push(keyword_completion!("default"));
@@ -187,8 +187,10 @@ pub fn handle_completion<Db: VScriptDatabase>(
             Some(ContextCompletions::DocTag { replace_range }) => {
                 completion_doc_tag(line_idx, replace_range)
             }
-            Some(ContextCompletions::DocType) => completions_doc_type(&ctx, offset),
-            Some(ContextCompletions::DocParamNames { id }) => completions_doc_param_names(id, &ctx),
+            Some(ContextCompletions::DocType) => completions_doc_type(&host, offset),
+            Some(ContextCompletions::DocParamNames { id }) => {
+                completions_doc_param_names(id, &host)
+            }
             Some(ContextCompletions::DocVarNames) => {
                 let names = ["self", "activator", "caller"];
                 names
@@ -201,7 +203,7 @@ pub fn handle_completion<Db: VScriptDatabase>(
                     .collect()
             }
             Some(ContextCompletions::DocAutoGenerated { typ, replace_range }) => {
-                completion_doc_auto_generated(line_idx, &ctx, &typ, replace_range)
+                completion_doc_auto_generated(line_idx, &host, &typ, replace_range)
             }
             None => return Ok(None),
         },
@@ -249,7 +251,7 @@ enum ContextCompletions {
     },
 }
 
-fn doc_tag_name(ctx: &SourceCtx<'_>, parent: &SyntaxNode) -> Option<ContextCompletions> {
+fn doc_tag_name(host: &AnalysisHost<'_>, parent: &SyntaxNode) -> Option<ContextCompletions> {
     let Some(parent) = parent.parent() else {
         return Some(ContextCompletions::DocTag {
             replace_range: None,
@@ -273,8 +275,8 @@ fn doc_tag_name(ctx: &SourceCtx<'_>, parent: &SyntaxNode) -> Option<ContextCompl
         return None;
     }
     let range = comment.text_range();
-    let symbol = ctx.doc_to_symbol().get(&range)?;
-    let Ok(id) = ctx.get(*symbol).ty.to_function() else {
+    let symbol = host.doc_to_symbol().get(&range)?;
+    let Ok(id) = host.get(*symbol).ty.to_function() else {
         return None;
     };
 
@@ -283,7 +285,7 @@ fn doc_tag_name(ctx: &SourceCtx<'_>, parent: &SyntaxNode) -> Option<ContextCompl
 
 #[allow(clippy::too_many_lines)]
 fn context_completions(
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     syntax: &SyntaxNode,
     offset: TextSize,
     trigger_char: Option<&str>,
@@ -320,10 +322,10 @@ fn context_completions(
             // function abc::   |
             let part = ast::QualifiedNamePart::cast(parent)?;
             let name = part.name()?;
-            let symbol = ctx.range_to_symbol().get(&name.syntax().text_range())?;
+            let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
 
             Some(ContextCompletions::FromQualifiedName {
-                typ: Some(ctx.get(*symbol).ty.clone()),
+                typ: Some(host.get(*symbol).ty.clone()),
             })
         }
         SyntaxKind::String => {
@@ -338,7 +340,7 @@ fn context_completions(
             let Some(Type::Primitive(Primitive::String {
                 kind,
                 literal: Some(literal),
-            })) = ctx.type_at(token.text_range())
+            })) = host.type_at(token.text_range())
             else {
                 return None;
             };
@@ -346,7 +348,7 @@ fn context_completions(
             let expr = token.parent()?;
             if !ast::LiteralExpression::can_cast(expr.kind()) {
                 let replace_range = TextRange::new(
-                    ctx.get(literal).unquoted_range.start(),
+                    host.get(literal).unquoted_range.start(),
                     token.text_range().end(),
                 );
                 return Some(ContextCompletions::InsideString {
@@ -358,7 +360,7 @@ fn context_completions(
             let index = expr.parent()?;
             if !ast::Index::can_cast(index.kind()) {
                 let replace_range = TextRange::new(
-                    ctx.get(literal).unquoted_range.start(),
+                    host.get(literal).unquoted_range.start(),
                     token.text_range().end(),
                 );
                 return Some(ContextCompletions::InsideString {
@@ -369,15 +371,15 @@ fn context_completions(
 
             let parent = index.parent()?;
             if let Some(node) = ast::ElementAccessExpression::cast(parent) {
-                let typ = ctx.type_at(node.object()?.syntax().text_range())?;
-                let unquoted_range = ctx.get(literal).unquoted_range;
+                let typ = host.type_at(node.object()?.syntax().text_range())?;
+                let unquoted_range = host.get(literal).unquoted_range;
                 let replace_range =
                     TextRange::new(unquoted_range.start(), index.text_range().end());
 
                 Some(ContextCompletions::FromObjectAsString { typ, replace_range })
             } else {
                 let replace_range = TextRange::new(
-                    ctx.get(literal).unquoted_range.start(),
+                    host.get(literal).unquoted_range.start(),
                     token.text_range().end(),
                 );
                 Some(ContextCompletions::InsideString {
@@ -391,7 +393,7 @@ fn context_completions(
 
             let node = ast::MemberAccessExpression::cast(parent)?;
 
-            let typ = ctx.type_at(node.object()?.syntax().text_range())?;
+            let typ = host.type_at(node.object()?.syntax().text_range())?;
             Some(ContextCompletions::FromObject {
                 typ,
                 prefix_range: token.text_range().cover_offset(offset),
@@ -521,10 +523,10 @@ fn context_completions(
             if let Some(qualified_name) = ast::QualifiedName::cast(parent.clone()) {
                 if let Some(last) = qualified_name.parts().last() {
                     let name = last.name()?;
-                    let symbol = ctx.range_to_symbol().get(&name.syntax().text_range())?;
+                    let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
 
                     return Some(ContextCompletions::FromQualifiedName {
-                        typ: Some(ctx.get(*symbol).ty.clone()),
+                        typ: Some(host.get(*symbol).ty.clone()),
                     });
                 }
 
@@ -544,10 +546,10 @@ fn context_completions(
                 }
 
                 let name = last?.name()?;
-                let symbol = ctx.range_to_symbol().get(&name.syntax().text_range())?;
+                let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
 
                 return Some(ContextCompletions::FromQualifiedName {
-                    typ: Some(ctx.get(*symbol).ty.clone()),
+                    typ: Some(host.get(*symbol).ty.clone()),
                 });
             }
 
@@ -576,7 +578,7 @@ fn context_completions(
             Some(
                 if let Some(node) = ast::MemberAccessExpression::cast(member_access) {
                     let object_range = node.object()?.syntax().text_range();
-                    let typ = ctx.type_at(object_range)?;
+                    let typ = host.type_at(object_range)?;
                     let prefix_range = node.dot_token().map_or_else(
                         || TextRange::new(object_range.end(), parent.text_range().start()),
                         |dot| TextRange::new(dot.text_range().start(), parent.text_range().start()),
@@ -659,7 +661,7 @@ fn context_completions(
 
             // e.g.
             // @param {type} |
-            doc_tag_name(ctx, &parent)
+            doc_tag_name(host, &parent)
         }
         SyntaxKind::DocText | SyntaxKind::DocAsterisk => {
             if trigger_char.is_some() {
@@ -703,12 +705,12 @@ fn context_completions(
                     });
                 }
 
-                return doc_tag_name(ctx, &parent);
+                return doc_tag_name(host, &parent);
             }
 
             if !touching
                 && ast::DocTagItem::can_cast(parent.kind())
-                && let Some(completions) = doc_tag_name(ctx, &parent)
+                && let Some(completions) = doc_tag_name(host, &parent)
             {
                 return Some(completions);
             }
@@ -742,12 +744,12 @@ fn context_completions(
             }
 
             let range = parent.text_range();
-            let Some(symbol) = ctx.doc_to_symbol().get(&range) else {
+            let Some(symbol) = host.doc_to_symbol().get(&range) else {
                 return tag;
             };
 
             Some(ContextCompletions::DocAutoGenerated {
-                typ: ctx.get(*symbol).ty.clone(),
+                typ: host.get(*symbol).ty.clone(),
                 replace_range: range,
             })
         }
@@ -771,7 +773,7 @@ struct FunctionCompletion {
 }
 
 fn modify_if_function(
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     syntax: &SyntaxNode,
     offset: TextSize,
     symbol: &Symbol,
@@ -785,7 +787,7 @@ fn modify_if_function(
             ..Default::default()
         };
     }
-    // we don't use ctx.to_function_id since
+    // we don't use host.to_function_id since
     // we don't want () autocompletion on classes and such
     let Ok(Primitive::Function(Some(id))) = Primitive::try_from(&symbol.ty) else {
         return FunctionCompletion {
@@ -810,7 +812,7 @@ fn modify_if_function(
         }
     };
 
-    let func = &ctx.get(id);
+    let func = &host.get(id);
 
     if func.params.is_empty() && !matches!(func.params_state, ParamsState::VarArgs(_, _)) {
         let (label, insert_text) = modify(label, insert_text, "()", "()");
@@ -878,15 +880,15 @@ fn to_completion_kind(symbol: &Symbol) -> CompletionItemKind {
 }
 
 fn completions_flat(
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     syntax: &SyntaxNode,
     offset: TextSize,
 ) -> Vec<CompletionItem> {
-    ctx.symbols_at(offset, true)
+    host.symbols_at(offset, true)
         .into_iter()
         .map(|(name, id)| {
             let label = name.into_string();
-            let symbol = ctx.get(id);
+            let symbol = host.get(id);
             let kind = Some(to_completion_kind(symbol));
             let insert_text = None;
             let FunctionCompletion {
@@ -894,7 +896,7 @@ fn completions_flat(
                 insert_text,
                 insert_text_format,
                 command,
-            } = modify_if_function(ctx, syntax, offset, symbol, label, insert_text);
+            } = modify_if_function(host, syntax, offset, symbol, label, insert_text);
 
             CompletionItem {
                 label,
@@ -903,10 +905,10 @@ fn completions_flat(
                 command,
                 insert_text_format,
                 tags: symbol_tags(symbol),
-                detail: Some(ctx.symbol_detail(id, offset)),
+                detail: Some(host.symbol_detail(id, offset)),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
-                    value: ctx.symbol_markdown(id, symbol.ty.clone()),
+                    value: host.symbol_markdown(id, symbol.ty.clone()),
                 })),
                 ..Default::default()
             }
@@ -916,14 +918,14 @@ fn completions_flat(
 
 fn completions_from_object(
     line_idx: &LineIndex,
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     syntax: &SyntaxNode,
     offset: TextSize,
     scope: ScopeId,
     typ: Type,
     prefix_range: TextRange,
 ) -> Vec<CompletionItem> {
-    ctx.members_of_type(
+    host.members_of_type(
         typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
@@ -931,14 +933,14 @@ fn completions_from_object(
     .into_iter()
     .filter_map(|(name, id)| {
         let label = name.into_string();
-        let symbol = ctx.get(id);
+        let symbol = host.get(id);
         let kind = Some(to_completion_kind(symbol));
         let tags = symbol_tags(symbol);
         let documentation = Some(Documentation::MarkupContent(MarkupContent {
             kind: MarkupKind::Markdown,
-            value: ctx.symbol_markdown(id, symbol.ty.clone()),
+            value: host.symbol_markdown(id, symbol.ty.clone()),
         }));
-        let detail = Some(ctx.symbol_detail(id, offset));
+        let detail = Some(host.symbol_detail(id, offset));
 
         if can_use_identifier(&label) {
             let insert_text = None;
@@ -947,7 +949,7 @@ fn completions_from_object(
                 insert_text,
                 insert_text_format,
                 command,
-            } = modify_if_function(ctx, syntax, offset, symbol, label, insert_text);
+            } = modify_if_function(host, syntax, offset, symbol, label, insert_text);
 
             return Some(CompletionItem {
                 label,
@@ -973,7 +975,7 @@ fn completions_from_object(
             insert_text,
             insert_text_format,
             command,
-        } = modify_if_function(ctx, syntax, offset, symbol, label, insert_text);
+        } = modify_if_function(host, syntax, offset, symbol, label, insert_text);
 
         Some(CompletionItem {
             label,
@@ -992,15 +994,15 @@ fn completions_from_object(
 }
 
 fn completions_from_qualified_name(
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     offset: TextSize,
     scope: ScopeId,
     typ: Option<Type>,
 ) -> Vec<CompletionItem> {
     let all_members = typ.map_or_else(
-        || ctx.symbols_at(offset, false),
+        || host.symbols_at(offset, false),
         |typ| {
-            ctx.members_of_type(
+            host.members_of_type(
                 typ,
                 FindSymbol::BeforeIfInExecutionRange(offset, scope),
                 true,
@@ -1011,7 +1013,7 @@ fn completions_from_qualified_name(
     all_members
         .into_iter()
         .filter_map(|(name, id)| {
-            let symbol = ctx.get(id);
+            let symbol = host.get(id);
             if matches!(
                 symbol.kind,
                 SymbolKind::Local(_) | SymbolKind::Constant | SymbolKind::EnumMember
@@ -1034,14 +1036,14 @@ fn completions_from_qualified_name(
 
 fn completions_from_object_as_string(
     line_idx: &LineIndex,
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     syntax: &SyntaxNode,
     offset: TextSize,
     scope: ScopeId,
     typ: Type,
     replace_range: TextRange,
 ) -> Vec<CompletionItem> {
-    ctx.members_of_type(
+    host.members_of_type(
         typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
@@ -1049,7 +1051,7 @@ fn completions_from_object_as_string(
     .into_iter()
     .filter_map(|(name, id)| {
         let label = name.into_string();
-        let symbol = ctx.get(id);
+        let symbol = host.get(id);
         let kind = Some(to_completion_kind(symbol));
 
         let insert_text = Some(format!("{label}\"]"));
@@ -1058,7 +1060,7 @@ fn completions_from_object_as_string(
             insert_text,
             insert_text_format,
             command,
-        } = modify_if_function(ctx, syntax, offset, symbol, label, insert_text);
+        } = modify_if_function(host, syntax, offset, symbol, label, insert_text);
 
         let text_edit = Some(CompletionTextEdit::Edit(TextEdit {
             range: positions::range(line_idx, replace_range)?,
@@ -1072,10 +1074,10 @@ fn completions_from_object_as_string(
             command,
             insert_text_format,
             tags: symbol_tags(symbol),
-            detail: Some(ctx.symbol_detail(id, offset)),
+            detail: Some(host.symbol_detail(id, offset)),
             documentation: Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: ctx.symbol_markdown(id, symbol.ty.clone()),
+                value: host.symbol_markdown(id, symbol.ty.clone()),
             })),
             ..Default::default()
         })
@@ -1085,7 +1087,7 @@ fn completions_from_object_as_string(
 
 fn completions_inside_string(
     line_idx: &LineIndex,
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     kind: StringKind,
     replace_range: TextRange,
 ) -> Vec<CompletionItem> {
@@ -1094,7 +1096,7 @@ fn completions_inside_string(
     };
 
     match kind {
-        StringKind::Script => ctx
+        StringKind::Script => host
             .db()
             .script_literals()
             .iter()
@@ -1127,13 +1129,13 @@ fn completions_inside_string(
 }
 
 fn completions_root(
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     syntax: &SyntaxNode,
     offset: TextSize,
     scope: ScopeId,
 ) -> Vec<CompletionItem> {
-    ctx.members_of_table(
-        ctx.root_table(),
+    host.members_of_table(
+        host.root_table(),
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         ImportMembers::Root,
         true,
@@ -1141,7 +1143,7 @@ fn completions_root(
     .into_iter()
     .map(|(name, id)| {
         let label = name.into_string();
-        let symbol = ctx.get(id);
+        let symbol = host.get(id);
         let kind = Some(to_completion_kind(symbol));
         let insert_text = None;
         let FunctionCompletion {
@@ -1149,7 +1151,7 @@ fn completions_root(
             insert_text,
             insert_text_format,
             command,
-        } = modify_if_function(ctx, syntax, offset, symbol, label, insert_text);
+        } = modify_if_function(host, syntax, offset, symbol, label, insert_text);
 
         CompletionItem {
             label,
@@ -1158,10 +1160,10 @@ fn completions_root(
             command,
             insert_text_format,
             tags: symbol_tags(symbol),
-            detail: Some(ctx.symbol_detail(id, offset)),
+            detail: Some(host.symbol_detail(id, offset)),
             documentation: Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: ctx.symbol_markdown(id, symbol.ty.clone()),
+                value: host.symbol_markdown(id, symbol.ty.clone()),
             })),
             ..Default::default()
         }
@@ -1207,7 +1209,7 @@ fn completion_doc_tag(
         .collect()
 }
 
-fn completions_doc_type(ctx: &SourceCtx<'_>, offset: TextSize) -> Vec<CompletionItem> {
+fn completions_doc_type(host: &AnalysisHost<'_>, offset: TextSize) -> Vec<CompletionItem> {
     let tags = [
         "any",
         "integer",
@@ -1248,7 +1250,7 @@ fn completions_doc_type(ctx: &SourceCtx<'_>, offset: TextSize) -> Vec<Completion
         "property_array",
     ];
 
-    let symbols = ctx.symbols_at(offset, false);
+    let symbols = host.symbols_at(offset, false);
 
     tags.into_iter()
         .map(|name| CompletionItem {
@@ -1258,7 +1260,7 @@ fn completions_doc_type(ctx: &SourceCtx<'_>, offset: TextSize) -> Vec<Completion
         })
         .chain(symbols.into_iter().filter_map(|(name, id)| {
             if !matches!(
-                Primitive::try_from(&ctx.get(id).ty),
+                Primitive::try_from(&host.get(id).ty),
                 Ok(Primitive::Class(_))
             ) {
                 return None;
@@ -1272,12 +1274,12 @@ fn completions_doc_type(ctx: &SourceCtx<'_>, offset: TextSize) -> Vec<Completion
         .collect()
 }
 
-fn completions_doc_param_names(id: FunctionId, ctx: &SourceCtx) -> Vec<CompletionItem> {
-    ctx.get(id)
+fn completions_doc_param_names(id: FunctionId, host: &AnalysisHost) -> Vec<CompletionItem> {
+    host.get(id)
         .params
         .iter()
         .map(|id| {
-            let label = ctx.get(*id).name.to_string();
+            let label = host.get(*id).name.to_string();
             CompletionItem {
                 label,
                 kind: Some(CompletionItemKind::VARIABLE),
@@ -1289,7 +1291,7 @@ fn completions_doc_param_names(id: FunctionId, ctx: &SourceCtx) -> Vec<Completio
 
 fn completion_doc_auto_generated(
     line_idx: &LineIndex,
-    ctx: &SourceCtx<'_>,
+    host: &AnalysisHost<'_>,
     typ: &Type,
     replace_range: TextRange,
 ) -> Vec<CompletionItem> {
@@ -1298,20 +1300,20 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "\n * @type {{${{1:{}}}}}",
-            ctx.type_to_str(typ.null_to_any()),
+            host.type_to_str(typ.null_to_any()),
         );
         let mut stop_idx = 1u16;
-        let func = ctx.get(id);
+        let func = host.get(id);
 
         for param in &func.params {
             stop_idx += 1;
 
-            let symbol = ctx.get(*param);
+            let symbol = host.get(*param);
 
             let _ = write!(
                 text,
                 "\n * @param {{${{{stop_idx}:{}}}}} {}",
-                ctx.type_to_str(symbol.ty.null_to_any()),
+                host.type_to_str(symbol.ty.null_to_any()),
                 symbol.name
             );
         }
@@ -1324,7 +1326,7 @@ fn completion_doc_auto_generated(
                     let _ = write!(
                         text,
                         "\n * @returns {{${{{stop_idx}:{}}}}}",
-                        ctx.type_to_str(typ.null_to_any())
+                        host.type_to_str(typ.null_to_any())
                     );
                 }
             }
@@ -1334,7 +1336,7 @@ fn completion_doc_auto_generated(
                 let _ = write!(
                     text,
                     "\n * @yields {{${{{stop_idx}:{}}}}}",
-                    ctx.type_to_str(typ.null_to_any())
+                    host.type_to_str(typ.null_to_any())
                 );
             }
         }
@@ -1345,7 +1347,7 @@ fn completion_doc_auto_generated(
             let _ = write!(
                 text,
                 "\n * @throws {{${{{stop_idx}:{}}}}}",
-                ctx.type_to_str(throws)
+                host.type_to_str(throws)
             );
         }
 
@@ -1354,7 +1356,7 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "@type {{${{1:{}}}}} */",
-            ctx.type_to_str(typ.null_to_any()),
+            host.type_to_str(typ.null_to_any()),
         );
     }
 

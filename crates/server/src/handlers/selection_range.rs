@@ -1,6 +1,6 @@
+use analyser::{VScriptDatabase, parse};
 use line_index::TextRange;
 use lsp_types::{SelectionRange, SelectionRangeParams};
-use resolver::{VScriptDatabase, parse};
 use sq_3_parser::NodeOrToken;
 
 use crate::positions;

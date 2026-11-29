@@ -9,6 +9,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "683d7910e743518b0e34f1186f92494becacb047c7b6bf616c96772180fef923"
 
 [[package]]
+name = "analyser"
+version = "0.1.0"
+dependencies = [
+ "bitflags 2.11.0",
+ "db",
+ "dunce",
+ "la-arena",
+ "line-index",
+ "log",
+ "phf",
+ "rustc-hash 2.1.1",
+ "salsa",
+ "sq-3-parser",
+ "string_literals",
+ "walkdir",
+]
+
+[[package]]
 name = "android_system_properties"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -735,24 +753,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "resolver"
-version = "0.1.0"
-dependencies = [
- "bitflags 2.11.0",
- "db",
- "dunce",
- "la-arena",
- "line-index",
- "log",
- "phf",
- "rustc-hash 2.1.1",
- "salsa",
- "sq-3-parser",
- "string_literals",
- "walkdir",
-]
-
-[[package]]
 name = "rowan"
 version = "0.16.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1006,6 +1006,7 @@ checksum = "f18aa187839b2bdb1ad2fa35ead8c4c2976b64e4363c386d45ac0f7ee85c9233"
 name = "tf2-vscript-ls"
 version = "0.1.0"
 dependencies = [
+ "analyser",
  "anyhow",
  "bitflags 2.11.0",
  "crossbeam-channel",
@@ -1017,7 +1018,6 @@ dependencies = [
  "log",
  "lsp-server",
  "lsp-types",
- "resolver",
  "rustc-hash 2.1.1",
  "salsa",
  "serde",

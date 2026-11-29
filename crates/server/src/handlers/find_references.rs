@@ -1,8 +1,9 @@
+use analyser::{
+    Analysable, AnalysisHost, ArenaId, Container, SymbolKind, VScriptDatabase, parse,
+    token_name_range,
+};
 use db::file_iter;
 use lsp_types::{Location, ReferenceParams};
-use resolver::{
-    ArenaId, Container, Source, SourceCtx, SymbolKind, VScriptDatabase, parse, token_name_range,
-};
 
 use crate::positions;
 
@@ -14,7 +15,7 @@ pub fn handle_references<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position.position)
@@ -28,16 +29,16 @@ pub fn handle_references<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let Some(reference_id) = ctx.symbol_at(range) else {
+    let Some(reference_id) = host.symbol_at(range) else {
         return Ok(None);
     };
-    let reference = ctx.get(reference_id);
+    let reference = host.get(reference_id);
     // can't do token.text() if the token is a string that got unquoted
     let name_range = reference.name_range;
 
     let mut all_locations = Vec::new();
     if matches!(reference.kind, SymbolKind::Local(_)) {
-        if let Some(ranges) = ctx.symbol_to_ranges().get(&reference_id) {
+        if let Some(ranges) = host.symbol_to_ranges().get(&reference_id) {
             for text_range in ranges {
                 if *text_range == name_range {
                     continue;
@@ -64,9 +65,9 @@ pub fn handle_references<Db: VScriptDatabase>(
     let name = reference.name.as_ref();
     let class_name = if name == "constructor" {
         reference.ty.to_function().ok().and_then(|function_id| {
-            match ctx.get(function_id).imp.as_ref().map(|i| i.container) {
+            match host.get(function_id).imp.as_ref().map(|i| i.container) {
                 Some(Container::Class(class_id) | Container::Instance(class_id)) => {
-                    ctx.get(class_id).symbol.map(|s| ctx.get(s).name.as_ref())
+                    host.get(class_id).symbol.map(|s| host.get(s).name.as_ref())
                 }
                 None | Some(Container::Table(_) | Container::Enum(_)) => None,
             }
@@ -81,9 +82,9 @@ pub fn handle_references<Db: VScriptDatabase>(
             continue;
         }
 
-        let candidate_ctx = SourceCtx::new(db, candidate_file);
+        let candidate_analysis = AnalysisHost::new(db, candidate_file);
 
-        let Some(ranges) = candidate_ctx.symbol_to_ranges().get(&reference_id) else {
+        let Some(ranges) = candidate_analysis.symbol_to_ranges().get(&reference_id) else {
             continue;
         };
 

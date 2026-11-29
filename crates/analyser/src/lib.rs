@@ -1,3 +1,4 @@
+mod analyser;
 mod arena;
 mod array;
 mod class;
@@ -5,9 +6,9 @@ mod db;
 mod enum_;
 mod function;
 mod generator;
-mod resolver;
 mod symbol;
 mod table;
+mod types;
 
 use std::{collections::hash_map::Entry, fmt::Write as _};
 
@@ -29,16 +30,14 @@ use crate::{
     table::TableData,
 };
 
-pub use arena::{AllowedFlowStatements, ArenaId, Container, FunctionId, ScopeId, SymbolId};
+pub use arena::{ArenaId, Container, FunctionId, ScopeId, SymbolId};
 pub use db::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig, parse, source_symbol,
+    VScriptDbInitConfig, analysis, parse,
 };
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
-pub use symbol::{
-    DisplayType, HasTypeFlags, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind,
-    SymbolTable, ToPrimitiveError, Type, TypeFlags,
-};
+pub use symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable};
+pub use types::{DisplayType, HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags};
 
 const MARKDOWN_MEMBER_LIMIT: usize = 5;
 
@@ -59,19 +58,6 @@ pub enum DiagnosticSeverity {
     UnnecessaryHint,
     Deprecated,
 }
-
-// #[derive(Debug, Clone, PartialEq)]
-// pub enum ExpressionKind {
-//     // L value
-//     Literal(Type),
-//     // R value
-//     Symbol(SymbolId),
-// }
-
-// pub type NullableExprKind = Option<ExpressionKind>;
-
-#[derive(Debug, Default, Clone, PartialEq)]
-pub struct TypeWithRange(Type, TextRange);
 
 macro_rules! builtin {
     ($members:ident, $symbol:ident => $ty:ident) => {
@@ -194,7 +180,7 @@ fn import_members_inner(
         GetMembersInner::Root => top_root_members(db, import),
     };
 
-    let imports = &source_symbol(db, import).imports;
+    let imports = &analysis(db, import).imports;
 
     if let GetMembersInner::Target(target) = settings {
         let Some(imports) = imports.get(&target) else {
@@ -239,7 +225,7 @@ fn import_members_inner(
 ///
 /// Which might (or might not) use the same functions. Note that
 /// `SourceSymbol` is immutable once constructed so there's no mutable methods
-pub trait Source {
+pub trait Analysable {
     fn file(&self) -> File;
     fn db(&self) -> &dyn VScriptDatabase;
     fn arena(&self) -> &SourceArena;
@@ -752,7 +738,6 @@ pub trait Source {
         let imports = self.import_members(imports);
 
         if hide_unnecessary {
-            dbg!(&imports);
             for (k, v) in imports {
                 if self.get(v).flags.intersects(SymbolFlags::HIDE) {
                     members.remove(&k);
@@ -871,7 +856,27 @@ pub trait Source {
         self.range_to_type().get(&text_range).cloned()
     }
 
-    fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
+    fn primitive_to_str_generic(&self, primitive: &Primitive) -> &'static str {
+        match primitive {
+            Primitive::Any => "any",
+            Primitive::Integer(_) => "integer",
+            Primitive::Float(_) => "float",
+            Primitive::String { .. } => "string",
+            Primitive::Bool(_) => "bool",
+            Primitive::Null => "null",
+            Primitive::Instance(_) => "instance",
+            Primitive::Array(_) => "array",
+            Primitive::Table(_) => "table",
+            Primitive::Class(_) => "class",
+            Primitive::Function(_) => "function",
+            Primitive::Generator(_) => "generator",
+            Primitive::Thread(_) => "thread",
+            Primitive::Weakref => "weakref",
+            Primitive::This => "this",
+        }
+    }
+
+    fn primitive_to_str_exact(&self, primitive: &Primitive) -> Box<str> {
         match primitive {
             Primitive::Integer(Some(v)) => v.to_string().into(),
             Primitive::Float(Some(v)) => format!("{v:?}").into(),
@@ -880,6 +885,42 @@ pub trait Source {
                 literal: Some(literal),
                 ..
             } => format!("\"{}\"", self.get(*literal).text).into(),
+            Primitive::Instance(id) => {
+                if let Some(id) = id
+                    && let Some(symbol) = self.get(*id).symbol
+                {
+                    self.get(symbol).name.clone()
+                } else {
+                    "instance".into()
+                }
+            }
+            Primitive::Array(kind) => {
+                let Some(id) = kind else {
+                    return "array".into();
+                };
+
+                let kind = &self.get(*id).kind;
+
+                if *kind == Type::ANY {
+                    return "array".into();
+                }
+
+                format!("[{}]", self.type_to_str_exact(kind)).into_boxed_str()
+            }
+            Primitive::Function(id) => {
+                let Some(id) = *id else {
+                    return "function".into();
+                };
+
+                self.function_markdown(FunctionMarkdown::Anonymous, id)
+                    .into_boxed_str()
+            }
+            _ => self.primitive_to_str_generic(primitive).into(),
+        }
+    }
+
+    fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
+        match primitive {
             Primitive::Instance(id) => {
                 if let Some(id) = id
                     && let Some(symbol) = self.get(*id).symbol
@@ -914,26 +955,6 @@ pub trait Source {
         }
     }
 
-    fn primitive_to_str_generic(&self, primitive: &Primitive) -> &'static str {
-        match primitive {
-            Primitive::Any => "any",
-            Primitive::Integer(_) => "integer",
-            Primitive::Float(_) => "float",
-            Primitive::String { .. } => "string",
-            Primitive::Bool(_) => "bool",
-            Primitive::Null => "null",
-            Primitive::Instance(_) => "instance",
-            Primitive::Array(_) => "array",
-            Primitive::Table(_) => "table",
-            Primitive::Class(_) => "class",
-            Primitive::Function(_) => "function",
-            Primitive::Generator(_) => "generator",
-            Primitive::Thread(_) => "thread",
-            Primitive::Weakref => "weakref",
-            Primitive::This => "this",
-        }
-    }
-
     fn type_to_str_impl(
         &self,
         typ: &Type,
@@ -946,7 +967,7 @@ pub trait Source {
             Type::Union(id) => id
                 .primitives
                 .iter()
-                // .filter(|prim| **prim != Primitive::Any)
+                .filter(|prim| **prim != Primitive::Any)
                 .map(prim_to_str)
                 .collect::<Vec<_>>()
                 .join("|")
@@ -956,6 +977,10 @@ pub trait Source {
 
     fn type_to_str_generic(&self, typ: &Type) -> Box<str> {
         self.type_to_str_impl(typ, |prim| self.primitive_to_str_generic(prim).into())
+    }
+
+    fn type_to_str_exact(&self, typ: &Type) -> Box<str> {
+        self.type_to_str_impl(typ, |prim| self.primitive_to_str_exact(prim))
     }
 
     fn type_to_str(&self, typ: &Type) -> Box<str> {
@@ -1061,7 +1086,7 @@ pub trait Source {
                         finish(&mut str);
                         return str;
                     }
-                    _ => self.type_to_str(&ty),
+                    _ => self.type_to_str_exact(&ty),
                 };
 
                 let _ = write!(&mut str, "const {name}: {type_text}");
@@ -1091,7 +1116,12 @@ pub trait Source {
                 }
             }
             _ => {
-                let _ = write!(str, "{}: {}", name, self.type_to_str(&ty));
+                let repr = if s.ty == ty {
+                    self.type_to_str(&ty)
+                } else {
+                    self.type_to_str_exact(&ty)
+                };
+                let _ = write!(str, "{name}: {repr}");
             }
         }
 
@@ -1264,23 +1294,23 @@ pub fn token_name_range(token: &SyntaxToken) -> TextRange {
     }
 }
 
-pub struct SourceCtx<'db>(&'db dyn VScriptDatabase, File);
+pub struct AnalysisHost<'db>(&'db dyn VScriptDatabase, File);
 
-impl<'db> SourceCtx<'db> {
+impl<'db> AnalysisHost<'db> {
     pub fn new(db: &'db dyn VScriptDatabase, file: File) -> Self {
         // Wait until ready: source symbol has been computed
-        source_symbol(db, file);
+        analysis(db, file);
         Self(db, file)
     }
 
-    fn source(&self) -> &SourceSymbol {
-        source_symbol(self.0, self.1)
+    fn analysis(&self) -> &Analysis {
+        analysis(self.0, self.1)
     }
 }
 
-impl Source for SourceCtx<'_> {
+impl Analysable for AnalysisHost<'_> {
     fn arena(&self) -> &SourceArena {
-        &self.source().arena
+        &self.analysis().arena
     }
 
     fn get<T>(&self, id: T) -> &T::Data
@@ -1300,52 +1330,52 @@ impl Source for SourceCtx<'_> {
     }
 
     fn imports(&self) -> &FxHashMap<ImportTarget, Vec<File>> {
-        &self.source().imports
+        &self.analysis().imports
     }
 
     fn scope(&self, offset: TextSize) -> ScopeId {
-        self.source().arena.scope_at(offset)
+        self.analysis().arena.scope_at(offset)
     }
 
     fn source_table(&self) -> TableId {
-        TableId::new(self.1, self.source().source_table)
+        TableId::new(self.1, self.analysis().source_table)
     }
 
     fn root_table(&self) -> TableId {
-        TableId::new(self.1, self.source().root_table)
+        TableId::new(self.1, self.analysis().root_table)
     }
 
     fn const_table(&self) -> TableId {
-        TableId::new(self.1, self.source().const_table)
+        TableId::new(self.1, self.analysis().const_table)
     }
 
     fn range_to_type(&self) -> &FxHashMap<TextRange, Type> {
-        &self.source().range_to_type
+        &self.analysis().range_to_type
     }
 
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
-        &self.source().range_to_symbol
+        &self.analysis().range_to_symbol
     }
 
     fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
-        &self.source().doc_to_symbol
+        &self.analysis().doc_to_symbol
     }
 
     fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>> {
-        &self.source().symbol_to_ranges
+        &self.analysis().symbol_to_ranges
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
-        &self.source().diagnostics
+        &self.analysis().diagnostics
     }
 
     fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
-        &self.source().extensions
+        &self.analysis().extensions
     }
 }
 
 #[derive(Debug, PartialEq)]
-pub struct SourceSymbol {
+pub struct Analysis {
     imports: FxHashMap<ImportTarget, Vec<File>>,
 
     arena: SourceArena,

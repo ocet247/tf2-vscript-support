@@ -1,7 +1,7 @@
-use lsp_types::{PrepareRenameResponse, TextDocumentPositionParams};
-use resolver::{
-    METAMETHODS, Source, SourceCtx, SymbolKind, VScriptDatabase, parse, token_name_range,
+use analyser::{
+    Analysable, AnalysisHost, METAMETHODS, SymbolKind, VScriptDatabase, parse, token_name_range,
 };
+use lsp_types::{PrepareRenameResponse, TextDocumentPositionParams};
 
 use crate::positions;
 
@@ -13,7 +13,7 @@ pub fn handle_prepare_rename<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.position)
@@ -27,11 +27,11 @@ pub fn handle_prepare_rename<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let Some(symbol_id) = ctx.symbol_at(range) else {
+    let Some(symbol_id) = host.symbol_at(range) else {
         return Ok(None);
     };
 
-    let symbol = ctx.get(symbol_id);
+    let symbol = host.get(symbol_id);
     if matches!(symbol.kind, SymbolKind::Property { .. }) {
         let name = file.text(db)[range.start().into()..range.end().into()].to_string();
 

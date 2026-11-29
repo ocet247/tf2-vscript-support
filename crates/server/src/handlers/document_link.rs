@@ -1,5 +1,5 @@
+use analyser::{Analysable, AnalysisHost, Primitive, StringKind, Type, VScriptDatabase};
 use lsp_types::{DocumentLink, DocumentLinkParams};
-use resolver::{Primitive, Source, SourceCtx, StringKind, Type, VScriptDatabase};
 
 use crate::positions;
 
@@ -11,11 +11,11 @@ pub fn handle_document_link<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
 
-    let links: Vec<_> = ctx
+    let links: Vec<_> = host
         .range_to_type()
         .values()
         .filter_map(|ty| {
@@ -31,8 +31,8 @@ pub fn handle_document_link<Db: VScriptDatabase>(
                 return None;
             }
 
-            let literal = ctx.get(*literal);
-            let script = ctx.db().get_script(&literal.text).ok()?;
+            let literal = host.get(*literal);
+            let script = host.db().get_script(&literal.text).ok()?;
             let url = db.get_url(&script)?;
 
             Some(DocumentLink {

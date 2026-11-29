@@ -4,38 +4,45 @@ use sq_3_parser::{
 };
 
 use crate::{
-    HasTypeFlags, Primitive, Source, StringKind, Type, TypeWithRange,
-    resolver::{Analyser, Env},
-    symbol::Union,
+    Analysable,
+    analyser::{Analyser, Env, TypeWithRange},
+    symbol::StringKind,
+    types::{HasTypeFlags, Primitive, Type, Union},
 };
 
 impl Analyser<'_> {
-    pub(super) fn narrow_to_assigned(&self, declared: &Type, assigned: &Type) -> Type {
-        let Type::Union(union) = declared else {
-            return declared.clone();
-        };
+    pub(super) fn narrow_to_assigned(
+        &self,
+        declared: &Type,
+        is_explicit: bool,
+        assigned: &Type,
+    ) -> Type {
+        if !is_explicit {
+            return assigned.clone();
+        }
         if !assigned.is_strict() {
             return declared.clone();
         }
-        let assigned: Vec<Primitive> = match assigned {
-            Type::Primitive(p) => vec![*p],
-            Type::Union(u) => u.primitives.iter().copied().collect(),
-            Type::Enum(_) | Type::Never => return declared.clone(),
-        };
-        let kept: Vec<Primitive> = union
-            .primitives
-            .iter()
-            .copied()
-            .filter(|d| assigned.iter().any(|a| self.primitive_accepts(*d, *a)))
-            .collect();
+        // let assigned: Vec<Primitive> = match assigned {
+        //     Type::Primitive(p) => vec![*p],
+        //     Type::Union(u) => u.primitives.iter().copied().collect(),
+        //     Type::Enum(_) | Type::Never => return declared.clone(),
+        // };
+        // let kept: Vec<Primitive> = union
+        //     .primitives
+        //     .iter()
+        //     .copied()
+        //     .filter(|d| assigned.iter().any(|a| self.primitive_accepts(*d, *a)))
+        //     .collect();
 
-        dbg!(&kept);
+        // dbg!(&kept);
 
-        if kept.is_empty() {
-            declared.clone()
-        } else {
-            rebuild_union(kept)
-        }
+        // if kept.is_empty() {
+        //     declared.clone()
+        // } else {
+        //     rebuild_union(kept)
+        // }
+        assigned.clone()
     }
 
     pub(super) fn narrowed_expr(
@@ -230,7 +237,11 @@ impl Analyser<'_> {
 
 fn remove_primitive_from_type(typ: &Type, remove_primitive: Primitive) -> Type {
     match typ {
-        Type::Primitive(prim) if *prim == remove_primitive => Type::Never,
+        Type::Primitive(prim) if *prim == remove_primitive =>
+        // Type::Never,
+        {
+            Type::ANY
+        }
         Type::Union(union) => {
             let mut primitives = Vec::with_capacity(union.primitives.len());
             for primitive in union.primitives.iter() {
@@ -240,7 +251,8 @@ fn remove_primitive_from_type(typ: &Type, remove_primitive: Primitive) -> Type {
             }
 
             match primitives.as_slice() {
-                [] => Type::Never,
+                // [] => Type::Never,
+                [] => Type::ANY,
                 [primitive] => Type::Primitive(*primitive),
                 _ => Type::Union(Union {
                     primitives: primitives.into(),
@@ -253,7 +265,8 @@ fn remove_primitive_from_type(typ: &Type, remove_primitive: Primitive) -> Type {
 
 fn map_type(typ: &Type, f: impl Fn(&Primitive) -> Option<Primitive>) -> Type {
     match typ {
-        Type::Primitive(prim) => f(prim).map_or(Type::Never, Type::Primitive),
+        //                                          Type::Never
+        Type::Primitive(prim) => f(prim).map_or(Type::ANY, Type::Primitive),
         Type::Union(union) => rebuild_union(union.primitives.iter().filter_map(f).collect()),
         Type::Enum(_) | Type::Never => typ.clone(),
     }
@@ -344,13 +357,12 @@ fn to_falsy_primitive(prim: &Primitive) -> Option<Primitive> {
 }
 
 fn rebuild_union(primitives: Vec<Primitive>) -> Type {
-    match primitives.as_slice() {
-        [] => Type::Never,
-        [p] => Type::Primitive(*p),
-        _ => Type::Union(Union {
-            primitives: primitives.into(),
-        }),
-    }
+    let mut iter = primitives.into_iter().map(Type::Primitive);
+    let Some(first) = iter.next() else {
+        return Type::ANY;
+    };
+
+    iter.fold(first, |acc, next| acc.merge(&next))
 }
 
 pub(super) fn remove_falsy_from_type(typ: &Type) -> Type {

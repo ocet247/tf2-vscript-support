@@ -1,4 +1,4 @@
-use crate::{SymbolTable, arena::TableId};
+use crate::{arena::TableId, symbol::SymbolTable};
 
 #[derive(Default, Debug, Clone, PartialEq, Eq)]
 pub struct TableData {

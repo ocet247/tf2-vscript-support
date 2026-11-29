@@ -4,15 +4,16 @@ use la_arena::{Arena, Idx};
 use line_index::{TextRange, TextSize};
 
 use crate::{
-    File, FunctionFlags, VScriptDatabase,
+    File,
     array::ArrayData,
     class::ClassData,
-    db::source_symbol,
+    db::{VScriptDatabase, analysis},
     enum_::EnumData,
-    function::{FunctionData, FunctionImpl},
+    function::{FunctionData, FunctionFlags, FunctionImpl},
     generator::GeneratorData,
-    symbol::{Primitive, Symbol, SymbolTable, Type},
+    symbol::{Symbol, SymbolTable},
     table::TableData,
+    types::{Primitive, Type},
 };
 
 pub trait ArenaId: Clone + Copy + PartialEq + Eq {
@@ -48,7 +49,7 @@ macro_rules! arena_id {
             }
 
             fn get_data<'a>(&self, db: &'a dyn VScriptDatabase) -> &'a Self::Data {
-                let source = source_symbol(db, self.file);
+                let source = analysis(db, self.file);
                 &source.arena[self.idx]
             }
         }
@@ -179,14 +180,6 @@ pub struct StringLiteralData {
     pub text: Box<str>,
     pub range: TextRange,
     pub unquoted_range: TextRange,
-}
-
-bitflags::bitflags! {
-    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
-    pub struct AllowedFlowStatements: u8 {
-        const BREAK    = 0b01;
-        const CONTINUE = 0b10;
-    }
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]

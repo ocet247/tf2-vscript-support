@@ -1,11 +1,11 @@
+use analyser::{
+    Analysable, AnalysisHost, ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
+    Primitive, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
+};
 use line_index::{LineIndex, TextRange};
 use lsp_types::{
     InlayHint, InlayHintKind, InlayHintLabel, InlayHintLabelPart, InlayHintParams,
     InlayHintTooltip, Location, MarkupContent, MarkupKind,
-};
-use resolver::{
-    ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind, Primitive, Source,
-    SourceCtx, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
 };
 use sq_3_parser::{
     AstNode as _, SyntaxNode,
@@ -26,7 +26,7 @@ pub fn handle_inlay_hint<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let syntax = parse(db, file).syntax();
     let line_idx = positions::line_index(db, file);
@@ -37,7 +37,7 @@ pub fn handle_inlay_hint<Db: VScriptDatabase>(
     if db.config().type_hints {
         hints.extend(type_hints(
             line_idx,
-            &ctx,
+            &host,
             &range,
             &syntax,
             db.config().enum_member_value_hints,
@@ -45,11 +45,11 @@ pub fn handle_inlay_hint<Db: VScriptDatabase>(
     }
 
     if db.config().parameter_hints {
-        hints.extend(parameter_hints(line_idx, &ctx, range, &syntax));
+        hints.extend(parameter_hints(line_idx, &host, range, &syntax));
     }
 
     if db.config().return_value_hints {
-        hints.extend(return_value_hints(&syntax, line_idx, &ctx, range));
+        hints.extend(return_value_hints(&syntax, line_idx, &host, range));
     }
 
     if hints.is_empty() {
@@ -59,23 +59,23 @@ pub fn handle_inlay_hint<Db: VScriptDatabase>(
     }
 }
 
-fn symbol_location(ctx: &SourceCtx, symbol_id: SymbolId) -> Option<Location> {
+fn symbol_location(host: &AnalysisHost, symbol_id: SymbolId) -> Option<Location> {
     let file = symbol_id.file();
-    let symbol = ctx.get(symbol_id);
-    let uri = ctx.db().get_url(&file)?;
-    let line_idx = positions::line_index(ctx.db(), file);
+    let symbol = host.get(symbol_id);
+    let uri = host.db().get_url(&file)?;
+    let line_idx = positions::line_index(host.db(), file);
     let range = positions::range(line_idx, symbol.name_range)?;
     Some(Location { uri, range })
 }
 
 fn type_hints(
     line_idx: &LineIndex,
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     range: &TextRange,
     syntax: &SyntaxNode,
     enum_member_value_allowed: bool,
 ) -> impl Iterator<Item = InlayHint> {
-    ctx.all_symbols().filter_map(move |(_, symbol)| {
+    host.all_symbols().filter_map(move |(_, symbol)| {
         if !range.contains_range(symbol.name_range) {
             return None;
         }
@@ -97,7 +97,7 @@ fn type_hints(
                     && var
                         .initialiser()
                         .and_then(|i| i.expression())
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
+                        .is_some_and(|e| expr_obviously_has_type(host, &e, &symbol.ty))
                 {
                     return None;
                 }
@@ -105,7 +105,7 @@ fn type_hints(
                 if let Some(var) = ast::Property::cast(node.clone())
                     && var
                         .value()
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
+                        .is_some_and(|e| expr_obviously_has_type(host, &e, &symbol.ty))
                 {
                     return None;
                 }
@@ -113,17 +113,17 @@ fn type_hints(
                 if let Some(var) = ast::BinaryExpression::cast(node)
                     && var
                         .rhs()
-                        .is_some_and(|e| expr_obviously_has_type(ctx, &e, &symbol.ty))
+                        .is_some_and(|e| expr_obviously_has_type(host, &e, &symbol.ty))
                 {
                     return None;
                 }
 
                 let position = positions::range(line_idx, symbol.name_range)?.end;
-                let label_text = format!(": {}", ctx.type_to_str(&symbol.ty));
+                let label_text = format!(": {}", host.type_to_str(&symbol.ty));
                 let (label, tooltip) = if let Ok(id) = symbol.ty.to_instance()
-                    && let Some(class_symbol_id) = ctx.get(id).symbol
+                    && let Some(class_symbol_id) = host.get(id).symbol
                 {
-                    if let Some(location) = symbol_location(ctx, class_symbol_id) {
+                    if let Some(location) = symbol_location(host, class_symbol_id) {
                         (
                             InlayHintLabel::LabelParts(vec![InlayHintLabelPart {
                                 value: label_text,
@@ -134,7 +134,7 @@ fn type_hints(
                             None,
                         )
                     } else {
-                        let content = ctx.symbol_markdown(class_symbol_id, symbol.ty.clone());
+                        let content = host.symbol_markdown(class_symbol_id, symbol.ty.clone());
                         let tooltip = Some(InlayHintTooltip::MarkupContent(MarkupContent {
                             kind: MarkupKind::Markdown,
                             value: content,
@@ -188,7 +188,7 @@ fn type_hints(
     })
 }
 
-fn expr_obviously_has_type(ctx: &SourceCtx, expr: &Expr, typ: &Type) -> bool {
+fn expr_obviously_has_type(host: &AnalysisHost, expr: &Expr, typ: &Type) -> bool {
     let Ok(primitive) = Primitive::try_from(typ) else {
         return false;
     };
@@ -267,9 +267,9 @@ fn expr_obviously_has_type(ctx: &SourceCtx, expr: &Expr, typ: &Type) -> bool {
                 return false;
             };
 
-            ctx.symbol_at(callee.syntax().text_range())
+            host.symbol_at(callee.syntax().text_range())
                 .is_some_and(|symbol_id| {
-                    let Ok(class) = ctx.get(symbol_id).ty.to_class() else {
+                    let Ok(class) = host.get(symbol_id).ty.to_class() else {
                         return false;
                     };
 
@@ -282,7 +282,7 @@ fn expr_obviously_has_type(ctx: &SourceCtx, expr: &Expr, typ: &Type) -> bool {
 
 fn parameter_hints(
     line_idx: &LineIndex,
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     range: TextRange,
     syntax: &SyntaxNode,
 ) -> impl Iterator<Item = InlayHint> {
@@ -299,15 +299,15 @@ fn parameter_hints(
                 return None;
             }
 
-            let ty = ctx.type_at(callee.syntax().text_range())?;
+            let ty = host.type_at(callee.syntax().text_range())?;
 
             let Some(FunctionIdResolution::Function(func_id)) =
-                ctx.to_function_id(&ty, callee.syntax().text_range().end())
+                host.to_function_id(&ty, callee.syntax().text_range().end())
             else {
                 return None;
             };
 
-            let func = ctx.get(func_id);
+            let func = host.get(func_id);
 
             Some(
                 call.arguments()
@@ -317,14 +317,14 @@ fn parameter_hints(
                             return None;
                         }
 
-                        let param = ctx.get(param_id);
+                        let param = host.get(param_id);
 
                         if param.name.starts_with('_') {
                             return None;
                         }
 
                         if func.params.len() == 1 {
-                            let flags = ctx.get(func.params[0]).ty.type_flags();
+                            let flags = host.get(func.params[0]).ty.type_flags();
 
                             if !flags.intersects(TypeFlags::BOOL)
                                 && !flags.intersects(TypeFlags::NULL)
@@ -344,7 +344,7 @@ fn parameter_hints(
                         let position = positions::range(line_idx, arg.syntax().text_range())?.start;
                         let label_text = format!("{}:", param.name);
                         let (label, tooltip) = if let Some(location) =
-                            symbol_location(ctx, param_id)
+                            symbol_location(host, param_id)
                         {
                             (
                                 InlayHintLabel::LabelParts(vec![InlayHintLabelPart {
@@ -356,7 +356,7 @@ fn parameter_hints(
                                 None,
                             )
                         } else {
-                            let content = ctx.symbol_markdown(param_id, param.ty.clone());
+                            let content = host.symbol_markdown(param_id, param.ty.clone());
                             let tooltip = Some(InlayHintTooltip::MarkupContent(MarkupContent {
                                 kind: MarkupKind::Markdown,
                                 value: content,
@@ -384,10 +384,10 @@ fn parameter_hints(
 fn return_value_hints(
     root: &SyntaxNode,
     line_idx: &LineIndex,
-    ctx: &SourceCtx,
+    host: &AnalysisHost,
     range: TextRange,
 ) -> impl Iterator<Item = InlayHint> {
-    ctx.all_functions().filter_map(move |(_, func, imp)| {
+    host.all_functions().filter_map(move |(_, func, imp)| {
         let parameter_list = imp
             .node
             .to_node(root)
@@ -407,10 +407,10 @@ fn return_value_hints(
                     return None;
                 }
 
-                format!("-> {}", ctx.type_to_str(typ))
+                format!("-> {}", host.type_to_str(typ))
             }
             FunctionBack::Yield(typ) => {
-                format!("~> {}", ctx.type_to_str(typ))
+                format!("~> {}", host.type_to_str(typ))
             }
         };
 

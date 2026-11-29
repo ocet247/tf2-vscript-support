@@ -1,11 +1,11 @@
+use analyser::{
+    Analysable, AnalysisHost, DisplayType, LocalKind, Symbol, SymbolFlags, SymbolKind, Type,
+    VScriptDatabase,
+};
 use line_index::{LineIndex, TextRange};
 use lsp_types::{
     SemanticToken, SemanticTokens, SemanticTokensParams, SemanticTokensRangeParams,
     SemanticTokensRangeResult, SemanticTokensResult,
-};
-use resolver::{
-    DisplayType, LocalKind, Source, SourceCtx, Symbol, SymbolFlags, SymbolKind, Type,
-    VScriptDatabase,
 };
 
 use crate::positions;
@@ -36,11 +36,11 @@ pub fn handle_semantic_tokens_full<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
 
-    let mut entries: Vec<_> = ctx.range_to_symbol().clone().into_iter().collect();
+    let mut entries: Vec<_> = host.range_to_symbol().clone().into_iter().collect();
     entries.sort_by_key(|(range, _)| range.start());
 
     let mut prev_line = 0u32;
@@ -49,7 +49,7 @@ pub fn handle_semantic_tokens_full<Db: VScriptDatabase>(
     let tokens = entries
         .into_iter()
         .filter_map(|(text_range, id)| {
-            let symbol = ctx.get(id);
+            let symbol = host.get(id);
             symbol_to_semantic_token(
                 symbol,
                 line_idx,
@@ -79,13 +79,13 @@ pub fn handle_semantic_tokens_range<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let highlight_range = positions::text_range(line_idx, params.range)
         .ok_or_else(|| anyhow::format_err!("Range is out of bounds"))?;
 
-    let mut entries: Vec<_> = ctx.range_to_symbol().clone().into_iter().collect();
+    let mut entries: Vec<_> = host.range_to_symbol().clone().into_iter().collect();
     entries.sort_by_key(|(range, _)| range.start());
 
     let mut prev_line = 0u32;
@@ -95,7 +95,7 @@ pub fn handle_semantic_tokens_range<Db: VScriptDatabase>(
         .into_iter()
         .filter(|(text_range, _)| highlight_range.contains_range(*text_range))
         .filter_map(|(text_range, id)| {
-            let symbol = ctx.get(id);
+            let symbol = host.get(id);
             symbol_to_semantic_token(
                 symbol,
                 line_idx,

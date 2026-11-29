@@ -27,27 +27,24 @@ use sq_3_parser::{
 use string_literals::CLASSNAMES_TO_CLASSES;
 
 use crate::{
-    Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionBack, FunctionData, FunctionFlags,
-    FunctionIdResolution, ImportMembers, ParamsState, Source, SourceSymbol, TypeWithRange,
-    UnusedVariables, VScriptDatabase,
+    Analysable, Analysis, Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionIdResolution,
+    ImportMembers,
+    analyser::narrowing::remove_falsy_from_type,
     arena::{
-        AllowedFlowStatements, ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId,
-        FunctionId, GeneratorId, ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData,
-        StringLiteralId, SymbolId, TableId, TypeConversionError,
+        ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId, FunctionId, GeneratorId,
+        ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData, StringLiteralId, SymbolId,
+        TableId, TypeConversionError,
     },
     array::ArrayData,
     class::{ClassData, Inherits},
-    db::NativeFunction,
+    db::{NativeFunction, UnusedVariables, VScriptDatabase},
     enum_::EnumData,
-    function::FunctionImpl,
+    function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
-    resolver::narrowing::remove_falsy_from_type,
-    symbol::{
-        HasTypeFlags, LocalKind, Primitive, StringKind, Symbol, SymbolFlags, SymbolKind,
-        SymbolTable, ToPrimitiveError, Type, TypeFlags, Union, insert_symbol, merge_types,
-    },
+    symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
+    types::{HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags, Union},
 };
 
 macro_rules! dispatch_union {
@@ -75,7 +72,7 @@ macro_rules! dispatch_union {
                     ) {
                         merged = Some(match merged {
                             None => result,
-                            Some(existing) => merge_types(&existing, &result),
+                            Some(existing) => existing.merge(&result),
                         });
                     }
                 }
@@ -110,6 +107,9 @@ enum AssignmentLeftHandSide {
     },
     Invalid(Type),
 }
+
+#[derive(Debug, Clone, PartialEq)]
+struct TypeWithRange(Type, TextRange);
 
 const fn to_operand_and_arguments(
     parent: Type,
@@ -227,7 +227,7 @@ impl Env {
     }
 }
 
-enum SpecialScopeCtx {
+enum SpecialScope {
     Switch {
         breaks: Vec<Env>,
     },
@@ -237,7 +237,7 @@ enum SpecialScopeCtx {
     },
 }
 
-impl SpecialScopeCtx {
+impl SpecialScope {
     const fn new(is_loop: bool) -> Self {
         if is_loop {
             Self::Loop {
@@ -253,11 +253,6 @@ impl SpecialScopeCtx {
 struct LoopOutcome {
     back_edge: Env,
     exit: Env,
-}
-
-struct BreakTarget {
-    start: TextSize,
-    snapshots: Vec<FxHashMap<SymbolId, Type>>,
 }
 
 pub struct Analyser<'db> {
@@ -277,10 +272,7 @@ pub struct Analyser<'db> {
     /// container that we take symbols from. That one is stored on the scope and can
     /// be acquired via .`execution_container()`
     container: Container,
-
-    special_scopes: Vec<SpecialScopeCtx>,
-
-    function: Option<Idx<FunctionData>>,
+    special_scopes: Vec<SpecialScope>,
     /// Persists for the lifetime of the resolver - a function's trace gets checked
     /// out (removed) while its body is being resolved and checked back in when done.
     /// Never deleted, so a function can be re-resolved as many times as a call site
@@ -304,7 +296,7 @@ pub struct Analyser<'db> {
     extensions: FxHashMap<ImportTarget, SymbolTable>,
 }
 
-impl Source for Analyser<'_> {
+impl Analysable for Analyser<'_> {
     fn file(&self) -> File {
         self.file
     }
@@ -380,7 +372,7 @@ impl<'db> Analyser<'db> {
         db: &'db dyn VScriptDatabase,
         file: File,
         node: &SourceFile,
-    ) -> SourceSymbol {
+    ) -> Analysis {
         let mut arena = SourceArena::default();
         // Source table is not always the root table, it depends on which entity
         // was the script executed. script_execute and non-edict entities execute stuff
@@ -436,7 +428,6 @@ impl<'db> Analyser<'db> {
             source_table,
             const_table,
             root_table,
-            function: None,
             traces: FxHashMap::default(),
             resolved_once: FxHashSet::default(),
             pending_functions: Vec::new(),
@@ -498,7 +489,7 @@ impl<'db> Analyser<'db> {
 
         let checks = std::mem::take(&mut this.pending_signature_checks);
         for (expected, actual, range) in checks {
-            this.check_function_signature(&mut env, expected, actual, range);
+            this.check_function_signature(&env, expected, actual, range);
         }
 
         if !is_native && this.db.config().unused_variables != UnusedVariables::Off {
@@ -507,7 +498,7 @@ impl<'db> Analyser<'db> {
 
         this.deprecated_diagnostics();
 
-        SourceSymbol {
+        Analysis {
             imports: this.imports,
             arena: this.arena,
             const_table,
@@ -567,8 +558,9 @@ impl<'db> Analyser<'db> {
                 ) {
                     return None;
                 }
-                dbg!(self.symbol_at(token_name_range(&token)))
+                self.symbol_at(token_name_range(&token))
             }
+            Expr::Parenthesised(e) => self.condition_symbol(&e.inner()?),
             _ => None,
         }
     }
@@ -749,12 +741,25 @@ impl<'db> Analyser<'db> {
         &mut self.arena[self.scope]
     }
 
+    fn current_function(&self) -> Option<Idx<FunctionData>> {
+        self.arena[self.scope].function
+    }
+
     fn enter_scope(&mut self, range: TextRange) {
         self.scope = self.arena.alloc(Scope {
             parent: Some(self.scope),
             locals: SymbolTable::default(),
             range,
-            function: self.function,
+            function: self.current_function(),
+        });
+    }
+
+    fn enter_function_scope(&mut self, range: TextRange, function: Idx<FunctionData>) {
+        self.scope = self.arena.alloc(Scope {
+            parent: Some(self.scope),
+            locals: SymbolTable::default(),
+            range,
+            function: Some(function),
         });
     }
 
@@ -765,7 +770,7 @@ impl<'db> Analyser<'db> {
     }
 
     fn execution_container(&self) -> Container {
-        self.function
+        self.current_function()
             .and_then(|idx| self.arena[idx].imp.as_ref())
             .map_or_else(
                 || Container::Table(self.source_table()),
@@ -1090,7 +1095,7 @@ impl<'db> Analyser<'db> {
             };
 
             if let Some(typ) = last_type {
-                last_type = Some(merge_types(&typ, &next_type));
+                last_type = Some(typ.merge(&next_type));
             } else {
                 last_type = Some(next_type);
             }
@@ -1392,7 +1397,7 @@ impl<'db> Analyser<'db> {
             } else if flags == TypeFlags::NULL {
                 new.0
             } else {
-                merge_types(current, &new.0)
+                current.merge(&new.0)
             }
         }
     }
@@ -1407,11 +1412,6 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    /// Non-mutating, non-diagnosing compatibility probe. Deliberately shallow for
-    /// nested function types (any two `Function` primitives are considered
-    /// compatible at this level) to avoid unbounded recursion through
-    /// self-referential callback signatures - full covariance/contravariance on
-    /// nested callbacks is out of scope here.
     fn primitive_accepts(&self, target: Primitive, source: Primitive) -> bool {
         if matches!(target, Primitive::Any) || matches!(source, Primitive::Any) {
             return true;
@@ -1653,12 +1653,7 @@ impl<'db> Analyser<'db> {
                     // can take. Even though we infer the parameter at the call site we're not guaranteed
                     // to consider all types at the first call. So Unknown is added unless the type is
                     // explicitly specified
-                    // ```
-                    // local function abc(wow = null) { if (wow) wow.AcceptInput(...) };
-                    // abc(null) // This causes the function body to error
-                    // abc(GetListenServerHost())
-                    // ```
-                    let typ = expr_type.0.add_any();
+                    let typ = expr_type.0.clone();
 
                     let id = self.symbol_with_info(
                         env,
@@ -1795,7 +1790,7 @@ impl<'db> Analyser<'db> {
                     self.find_member_id(Container::Instance(id), metamethod, range.start())
                 else {
                     if let Some(keyword) = error_keyword {
-                        let repr = self.primitive_to_str(&callable);
+                        let repr = self.primitive_to_str_exact(&callable);
                         self.diagnostics.push(Diagnostic {
                             message: format!("'{repr}' does not support {keyword}: class has no '{metamethod}' metamethod"),
                             range,
@@ -1964,7 +1959,7 @@ impl<'db> Analyser<'db> {
         should_error: bool,
     ) -> Option<Type> {
         match operand {
-            Primitive::Class(_) => Some(Type::default()),
+            Primitive::Class(_) => Some(Type::ANY),
             Primitive::Table(_) => Some(
                 self.call_metamethod_primitive(env, operand, range, "_delslot", &[index], None)
                     .unwrap_or(Type::ANY),
@@ -2216,7 +2211,7 @@ impl<'db> Analyser<'db> {
                     if let Some((k, v)) = self.iterable_primitive(env, *prim, iterable.1, false) {
                         merged = Some(match merged {
                             None => (k, v),
-                            Some((ek, ev)) => (merge_types(&ek, &k), merge_types(&ev, &v)),
+                            Some((ek, ev)) => (ek.merge(&k), ev.merge(&v)),
                         });
                     }
                 }
@@ -2243,7 +2238,9 @@ impl<'db> Analyser<'db> {
     ) -> Option<Type> {
         match callable {
             Primitive::Function(id) => {
-                let id = id?;
+                let Some(id) = id else {
+                    return Some(Type::ANY);
+                };
                 let idx = id.idx();
                 let first_encounter = id.file() == self.file && !self.resolved_once.contains(&idx);
 
@@ -2479,10 +2476,7 @@ impl<'db> Analyser<'db> {
 
         let id = FunctionId::new(self.file, idx);
 
-        let save_idx = self.function;
-        self.function = Some(idx);
-
-        self.enter_scope(range);
+        self.enter_function_scope(range, idx);
 
         let raw_param_types = node.parameter_list().map_or_else(Vec::new, |param_list| {
             self.collect_params(env, id.idx(), param_list.parameters(), expected)
@@ -2499,8 +2493,6 @@ impl<'db> Analyser<'db> {
         );
 
         self.exit_scope();
-
-        self.function = save_idx;
 
         id
     }
@@ -2913,8 +2905,6 @@ impl<'db> Analyser<'db> {
         self.container = imp.bindenv.unwrap_or(imp.container);
         let save_scope = self.scope;
         self.scope = trace.scope;
-        let save_function = self.function;
-        self.function = Some(idx);
         let save_special_scopes = std::mem::take(&mut self.special_scopes);
 
         // let range = self.arena[self.scope].range;
@@ -2928,7 +2918,6 @@ impl<'db> Analyser<'db> {
 
         self.container = save_container;
         self.scope = save_scope;
-        self.function = save_function;
         self.special_scopes = save_special_scopes;
 
         self.resolved_once.insert(idx);
@@ -2960,6 +2949,16 @@ impl<'db> Analyser<'db> {
     }
 
     fn process_deferred_function_body(&mut self, body: &FunctionBody, idx: Idx<FunctionData>) {
+        let is_return_explicit = self
+            .imp(idx)
+            .flags
+            .intersects(FunctionFlags::RETURN_EXPLICIT);
+
+        let is_yield_explicit = self
+            .imp(idx)
+            .flags
+            .intersects(FunctionFlags::YIELD_EXPLICIT);
+
         let mut env = Env::new();
         match body {
             FunctionBody::Expr(expr) => {
@@ -2971,22 +2970,24 @@ impl<'db> Analyser<'db> {
                     FunctionBack::Yield(_) => return,
                 };
 
-                let is_explicit = self
-                    .imp(idx)
-                    .flags
-                    .intersects(FunctionFlags::RETURN_EXPLICIT);
-
-                let new = self.update_type(&ret, is_explicit, new_ret, CheckTypeSource::Return);
+                let new =
+                    self.update_type(&ret, is_return_explicit, new_ret, CheckTypeSource::Return);
                 self.arena[idx].back = FunctionBack::Return(new);
             }
             FunctionBody::Stmt(stmt) => {
                 self.analyse_stmt(&mut env, stmt);
-            }
-        }
-        if env.reachable {
-            match &mut self.arena[idx].back {
-                FunctionBack::Return(ret) | FunctionBack::Yield(ret) => {
-                    *ret = merge_types(ret, &Type::NULL);
+
+                match &mut self.arena[idx].back {
+                    FunctionBack::Return(ret) => {
+                        if env.reachable && !is_return_explicit {
+                            *ret = ret.merge(&Type::NULL);
+                        }
+                    }
+                    FunctionBack::Yield(yld) => {
+                        if env.reachable && !is_yield_explicit {
+                            *yld = yld.merge(&Type::NULL);
+                        }
+                    }
                 }
             }
         }
@@ -3034,9 +3035,9 @@ impl<'db> Analyser<'db> {
                 let id = context.to_array().ok()?;
                 let other = arguments.first()?;
                 let other_id = other.0.to_array().ok()?;
-                let typ = self.get(id).kind.clone();
-                let other_typ = self.get(other_id).kind.clone();
-                let new = self.array(merge_types(&typ, &other_typ));
+                let ty = self.get(id).kind.add_any();
+                let other_ty = self.get(other_id).kind.clone();
+                let new = self.array(ty.merge(&other_ty));
                 return Some(Type::Primitive(Primitive::Array(Some(new))));
             }
             // NativeFunction::ArrayFind => todo!(),
@@ -3855,7 +3856,7 @@ impl<'db> Analyser<'db> {
             let declared = &self.get(*k).ty;
             let ta = a.narrowed.get(k).unwrap_or(declared);
             let tb = b.narrowed.get(k).unwrap_or(declared);
-            out.narrowed.insert(k.clone(), merge_types(ta, tb));
+            out.narrowed.insert(*k, ta.merge(tb));
         }
         out
     }
@@ -3897,7 +3898,7 @@ impl<'db> Analyser<'db> {
         let range = self.arena[self.scope].range;
         for _ in 0..2 {
             let out = pass(self, &head);
-            self.diagnostics.retain(|d| !range.contains_range(d.range));
+            self.purge_range_bookkeeping(range);
             let next = self.join(entry.clone(), out.back_edge);
             if next == head {
                 break;
@@ -3922,13 +3923,12 @@ impl<'db> Analyser<'db> {
             if let Some(c) = &cond {
                 this.narrow(&mut body_env, c, true);
             }
-            this.special_scopes.push(SpecialScopeCtx::new(true));
+            this.special_scopes.push(SpecialScope::new(true));
             if let Some(b) = &body {
                 this.analyse_stmt(&mut body_env, b);
             }
 
-            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
-            else {
+            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
                 panic!("Just pushed at the top");
             };
             let mut back = body_env;
@@ -3960,12 +3960,11 @@ impl<'db> Analyser<'db> {
         let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
         self.run_loop(env, |this, head| {
             let mut body_env = head.clone();
-            this.special_scopes.push(SpecialScopeCtx::new(true));
+            this.special_scopes.push(SpecialScope::new(true));
             if let Some(b) = &body {
                 this.analyse_stmt(&mut body_env, b);
             }
-            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
-            else {
+            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
                 panic!("Just pushed at the top");
             };
 
@@ -4060,12 +4059,11 @@ impl<'db> Analyser<'db> {
 
         self.run_loop(env, |this, head| {
             let mut body_env = head.clone();
-            this.special_scopes.push(SpecialScopeCtx::new(true));
+            this.special_scopes.push(SpecialScope::new(true));
             if let Some(b) = &body {
                 this.analyse_stmt(&mut body_env, b);
             }
-            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
-            else {
+            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
                 panic!("Just pushed at the top");
             };
 
@@ -4116,12 +4114,11 @@ impl<'db> Analyser<'db> {
             if let Some(c) = &cond {
                 this.narrow(&mut body_env, c, true);
             }
-            this.special_scopes.push(SpecialScopeCtx::new(true));
+            this.special_scopes.push(SpecialScope::new(true));
             if let Some(b) = &body {
                 this.analyse_stmt(&mut body_env, b);
             }
-            let Some(SpecialScopeCtx::Loop { breaks, continues }) = this.special_scopes.pop()
-            else {
+            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
                 panic!("Just pushed at the top");
             };
             let mut back = body_env;
@@ -4159,7 +4156,7 @@ impl<'db> Analyser<'db> {
             self.analyse_expr(env, d);
         }
         let entry = env.clone();
-        self.special_scopes.push(SpecialScopeCtx::new(false));
+        self.special_scopes.push(SpecialScope::new(false));
         self.enter_scope(s.syntax().text_range());
         let mut fall = Env::unreachable();
         let mut has_default = false;
@@ -4190,7 +4187,7 @@ impl<'db> Analyser<'db> {
         }
 
         self.exit_scope();
-        let Some(SpecialScopeCtx::Switch { breaks }) = self.special_scopes.pop() else {
+        let Some(SpecialScope::Switch { breaks }) = self.special_scopes.pop() else {
             panic!("Just pushed at the top");
         };
 
@@ -4250,12 +4247,20 @@ impl<'db> Analyser<'db> {
     fn analyse_return(&mut self, env: &mut Env, stmt: &ReturnStatement) {
         let value = stmt.value().map_or_else(
             || TypeWithRange(Type::NULL, stmt.syntax().text_range()),
-            |v| self.analyse_expr_with_range(env, &v),
+            |v| {
+                let range = v.syntax().text_range();
+                let value = self.analyse_expr(env, &v);
+                if matches!(v, Expr::This(_)) {
+                    TypeWithRange(Type::THIS, range)
+                } else {
+                    TypeWithRange(value, range)
+                }
+            },
         );
 
         env.reachable = false;
 
-        let Some(function) = self.function else {
+        let Some(function) = self.current_function() else {
             if stmt.value().is_some() {
                 self.diagnostics.push(Diagnostic {
                     message: "Value returned by the source file execution scope cannot be received in any way".to_owned(),
@@ -4288,11 +4293,19 @@ impl<'db> Analyser<'db> {
 
     fn analyse_yield(&mut self, env: &mut Env, stmt: &YieldStatement) {
         let value = stmt.value().map_or_else(
-            || TypeWithRange(Type::ANY, stmt.syntax().text_range()),
-            |v| self.analyse_expr_with_range(env, &v),
+            || TypeWithRange(Type::NULL, stmt.syntax().text_range()),
+            |v| {
+                let range = v.syntax().text_range();
+                let value = self.analyse_expr(env, &v);
+                if matches!(v, Expr::This(_)) {
+                    TypeWithRange(Type::THIS, range)
+                } else {
+                    TypeWithRange(value, range)
+                }
+            },
         );
 
-        let Some(function) = self.function else {
+        let Some(function) = self.current_function() else {
             self.diagnostics.push(Diagnostic {
                 message: "Yielding in the source file execution scope".to_owned(),
                 range: stmt.syntax().text_range(),
@@ -4344,9 +4357,9 @@ impl<'db> Analyser<'db> {
             .special_scopes
             .iter_mut()
             .rev() // innermost first
-            .find_map(|ctx| match ctx {
-                SpecialScopeCtx::Loop { continues, .. } => Some(continues),
-                SpecialScopeCtx::Switch { .. } => None,
+            .find_map(|scope| match scope {
+                SpecialScope::Loop { continues, .. } => Some(continues),
+                SpecialScope::Switch { .. } => None,
             });
 
         match target {
@@ -4363,7 +4376,7 @@ impl<'db> Analyser<'db> {
 
     fn analyse_break(&mut self, env: &mut Env, stmt: &BreakStatement) {
         match self.special_scopes.last_mut() {
-            Some(SpecialScopeCtx::Loop { breaks, .. } | SpecialScopeCtx::Switch { breaks }) => {
+            Some(SpecialScope::Loop { breaks, .. } | SpecialScope::Switch { breaks }) => {
                 breaks.push(env.clone());
             }
             None => self.diagnostics.push(Diagnostic {
@@ -4383,7 +4396,7 @@ impl<'db> Analyser<'db> {
             .map_or(Type::ANY, |v| self.analyse_expr(env, &v));
 
         env.reachable = false;
-        let Some(function) = self.function else {
+        let Some(function) = self.current_function() else {
             return;
         };
 
@@ -4653,15 +4666,15 @@ impl<'db> Analyser<'db> {
             .map(|element| self.analyse_expr(env, &element))
             .collect();
 
-        let Some(mut typ) = types.pop() else {
+        let Some(mut ty) = types.pop() else {
             return Type::ARRAY;
         };
 
         for next_type in types {
-            typ = merge_types(&typ, &next_type);
+            ty = ty.merge(&next_type);
         }
 
-        Type::Primitive(Primitive::Array(Some(self.array(typ))))
+        Type::Primitive(Primitive::Array(Some(self.array(ty))))
     }
 
     fn symbol_value(&self, env: &Env, id: SymbolId) -> Type {
@@ -4888,29 +4901,34 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    fn expr_to_type_with_range_contextual(
+    fn analyse_expr_as_argument(
         &mut self,
         env: &mut Env,
         expr: &Expr,
-        callee: Option<FunctionId>,
+        callee: FunctionId,
         arg_index: usize,
     ) -> TypeWithRange {
-        let expected = callee.and_then(|id| {
-            let param_symbol = *self.get(id).params.get(arg_index)?;
-            self.get(param_symbol).ty.to_function().ok()
-        });
-        let range = expr.syntax().text_range();
-
-        let kind = match (expected, expr) {
-            (Some(sig), Expr::Function(fexpr)) => {
-                self.function_expression_with_expected(env, fexpr, Some(sig))
-            }
-            (Some(sig), Expr::Lambda(lexpr)) => {
-                self.lambda_expression_with_expected(env, lexpr, Some(sig))
-            }
-            _ => self.analyse_expr(env, expr),
+        let Some(&param_id) = self.get(callee).params.get(arg_index) else {
+            return self.analyse_expr_with_range(env, expr);
         };
 
+        let symbol = self.get(param_id);
+        if !symbol.explicit {
+            return self.analyse_expr_with_range(env, expr);
+        }
+
+        let expected = symbol.ty.clone();
+        let Ok(sig) = expected.to_function() else {
+            return self.analyse_expr_with_range(env, expr);
+        };
+
+        let kind = match expr {
+            Expr::Function(fexpr) => self.function_expression_with_expected(env, fexpr, Some(sig)),
+            Expr::Lambda(lexpr) => self.lambda_expression_with_expected(env, lexpr, Some(sig)),
+            _ => return self.analyse_expr_with_range(env, expr),
+        };
+
+        let range = expr.syntax().text_range();
         self.range_to_type.insert(range, kind.clone());
 
         TypeWithRange(kind, range)
@@ -4922,13 +4940,16 @@ impl<'db> Analyser<'db> {
         };
 
         let obj = self.analyse_expr_with_range(env, &callee);
-        let callee_id = obj.0.to_function().ok();
-
-        let arguments: Vec<_> = expr
-            .arguments()
-            .enumerate()
-            .map(|(i, arg)| self.expr_to_type_with_range_contextual(env, &arg, callee_id, i))
-            .collect();
+        let arguments: Vec<TypeWithRange> = if let Ok(callee_id) = obj.0.to_function() {
+            expr.arguments()
+                .enumerate()
+                .map(|(i, arg)| self.analyse_expr_as_argument(env, &arg, callee_id, i))
+                .collect()
+        } else {
+            expr.arguments()
+                .map(|arg| self.analyse_expr_with_range(env, &arg))
+                .collect()
+        };
 
         let context = self
             .special_context(expr)
@@ -4966,51 +4987,42 @@ impl<'db> Analyser<'db> {
 
                 let expr_range = expr.syntax().text_range();
                 let offset = expr_range.end();
+                let name = name_token.text();
 
-                let filter = |(name, id): (Box<str>, SymbolId)| {
-                    (name_token.text() == name.as_ref()).then_some(id)
-                };
-
-                let locals = || self.local_members(offset).into_iter().find_map(filter);
-                let consts = || {
-                    self.members_of_table(
-                        self.const_table(),
-                        FindSymbol::OnlyBefore(offset),
-                        ImportMembers::Const,
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(filter)
-                };
-                let members = || {
-                    self.members_of_container(
-                        self.execution_container(),
-                        FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(filter)
-                };
-                let root = || {
-                    self.members_of_table(
-                        self.root_table(),
-                        FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
-                        ImportMembers::Root,
-                        false,
-                    )
-                    .into_iter()
-                    .find_map(filter)
-                };
-
-                // Locals/consts sit outside any container, so they carry no `parent`
                 // (that's what makes reassigning them at container precedence illegal -
                 // see the "Cannot create a new slot..." diagnostic elsewhere).
-                let found = locals()
-                    .map(|id| (id, None))
-                    .or_else(|| consts().map(|id| (id, None)))
-                    .or_else(|| members().map(|id| (id, Some(self.execution_container().into()))))
+                let found = self
+                    .local_members(offset)
+                    .get(name)
+                    .map(|&id| (id, None))
                     .or_else(|| {
-                        root().map(|id| {
+                        self.members_of_table(
+                            self.const_table(),
+                            FindSymbol::OnlyBefore(offset),
+                            ImportMembers::Const,
+                            false,
+                        )
+                        .get(name)
+                        .map(|&id| (id, None))
+                    })
+                    .or_else(|| {
+                        self.members_of_container(
+                            self.execution_container(),
+                            FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                            false,
+                        )
+                        .get(name)
+                        .map(|&id| (id, Some(self.execution_container().into())))
+                    })
+                    .or_else(|| {
+                        self.members_of_table(
+                            self.root_table(),
+                            FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
+                            ImportMembers::Root,
+                            false,
+                        )
+                        .get(name)
+                        .map(|&id| {
                             (
                                 id,
                                 Some(Type::Primitive(Primitive::Table(Some(self.root_table())))),
@@ -5054,8 +5066,7 @@ impl<'db> Analyser<'db> {
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
-                .into_iter()
-                .find_map(|(member_name, id)| (name == member_name).then_some(id))
+                .get(&name)
                 .map_or_else(
                     || AssignmentLeftHandSide::CanCreate {
                         parent: ty.clone(),
@@ -5063,7 +5074,7 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |id| {
+                    |&id| {
                         self.range_to_type
                             .insert(expr_range, self.symbol_value(env, id));
                         AssignmentLeftHandSide::Exists {
@@ -5087,6 +5098,10 @@ impl<'db> Analyser<'db> {
 
                 let expr_range = expr.syntax().text_range();
                 let kind = self.analyse_expr(env, &index);
+                if !matches!(index, Expr::Literal(_)) {
+                    return AssignmentLeftHandSide::Invalid(obj);
+                }
+
                 let Type::Primitive(Primitive::String {
                     literal: Some(id), ..
                 }) = kind
@@ -5108,8 +5123,7 @@ impl<'db> Analyser<'db> {
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
-                .into_iter()
-                .find_map(|(name, id)| (name == text).then_some(id))
+                .get(&text)
                 .map_or_else(
                     || AssignmentLeftHandSide::CanCreate {
                         parent: obj.clone(),
@@ -5117,7 +5131,7 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |id| {
+                    |&id| {
                         self.range_to_type
                             .insert(expr_range, self.symbol_value(env, id));
                         AssignmentLeftHandSide::Exists {
@@ -5144,8 +5158,7 @@ impl<'db> Analyser<'db> {
                     ImportMembers::Root,
                     false,
                 )
-                .into_iter()
-                .find_map(|(member_name, id)| (name == member_name).then_some(id))
+                .get(&name)
                 .map_or_else(
                     || AssignmentLeftHandSide::CanCreate {
                         parent: Type::Primitive(Primitive::Table(Some(root))),
@@ -5153,7 +5166,7 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |id| {
+                    |&id| {
                         self.range_to_type
                             .insert(expr_range, self.symbol_value(env, id));
                         AssignmentLeftHandSide::Exists {
@@ -5224,9 +5237,7 @@ impl<'db> Analyser<'db> {
                 self.arithmetic_assign_operator(
                     env,
                     left,
-                    right.unwrap_or_else(|| {
-                        TypeWithRange(Type::default(), expr.syntax().text_range())
-                    }),
+                    right.unwrap_or_else(|| TypeWithRange(Type::ANY, expr.syntax().text_range())),
                     operator,
                 )
             }
@@ -5395,7 +5406,7 @@ impl<'db> Analyser<'db> {
             || TypeWithRange(Type::ANY, expr.syntax().text_range()),
             |r| {
                 TypeWithRange (
-                r.clone().add_any(),
+                r.clone(),
                 expr
                     .rhs()
                     .expect(
@@ -5466,7 +5477,7 @@ impl<'db> Analyser<'db> {
                 name_range,
             }) => {
                 self.new_reference(name_range, symbol);
-                if !self.get(symbol).is_modifiable() {
+                if self.get(symbol).flags.intersects(SymbolFlags::CONST) {
                     let name = &self.get(symbol).name;
                     self.diagnostics.push(Diagnostic {
                         message: format!("Symbol '{name}' is not modifiable"),
@@ -5495,14 +5506,10 @@ impl<'db> Analyser<'db> {
                     self.update_type(&declared, is_explicit, right, CheckTypeSource::Variable);
 
                 if let Some(symbol) = self.get_mut(symbol) {
-                    symbol.ty = new.clone();
+                    symbol.ty = new;
                 }
 
-                let flow = if is_explicit {
-                    self.narrow_to_assigned(&new, &assigned)
-                } else {
-                    assigned.add_any()
-                };
+                let flow = self.narrow_to_assigned(&declared, is_explicit, &assigned);
                 env.narrowed.insert(symbol, flow);
                 // self.apply_narrowing(symbol, expr_range.end(), flow);
             }
@@ -5754,7 +5761,7 @@ impl<'db> Analyser<'db> {
             remove_falsy_from_type(&left_kind)
         };
 
-        merge_types(&left_kind, &right_kind)
+        left_kind.merge(&right_kind)
     }
 
     fn arithmetic_operator(
@@ -5814,7 +5821,7 @@ impl<'db> Analyser<'db> {
 
                 let type_with_range = TypeWithRange(ty.clone(), expr_range);
 
-                if !self.get(symbol).is_modifiable() {
+                if self.get(symbol).flags.intersects(SymbolFlags::CONST) {
                     let name = &self.get(symbol).name;
                     self.diagnostics.push(Diagnostic {
                         message: format!("Symbol '{name}' is not modifiable"),
@@ -5851,13 +5858,9 @@ impl<'db> Analyser<'db> {
                 );
 
                 if let Some(s) = self.get_mut(symbol) {
-                    s.ty = new.clone();
+                    s.ty = new;
                 }
-                let flow = if is_explicit {
-                    self.narrow_to_assigned(&new, &assigned)
-                } else {
-                    assigned.add_any()
-                };
+                let flow = self.narrow_to_assigned(&declared, is_explicit, &assigned);
                 env.narrowed.insert(symbol, flow);
                 // self.apply_narrowing(symbol, expr_range.end(), flow);
 
@@ -5933,7 +5936,7 @@ impl<'db> Analyser<'db> {
             .and_then(|b| b.expression())
             .map_or(Type::ANY, |e| self.analyse_expr(&mut else_env, &e));
         // *env = self.join(then_env, else_env);
-        merge_types(&tt, &et)
+        tt.merge(&et)
     }
 
     fn prefix_unary_expression(&mut self, env: &mut Env, expr: &PrefixUnaryExpression) -> Type {

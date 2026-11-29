@@ -1,5 +1,5 @@
+use analyser::{Analysable, AnalysisHost, VScriptDatabase, parse, token_name_range};
 use lsp_types::{Hover, HoverContents, HoverParams, MarkupContent, MarkupKind};
-use resolver::{Source, SourceCtx, VScriptDatabase, parse, token_name_range};
 use sq_3_parser::SyntaxKind;
 
 use crate::positions;
@@ -12,7 +12,7 @@ pub fn handle_hover<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position_params.position)
@@ -26,8 +26,8 @@ pub fn handle_hover<Db: VScriptDatabase>(
 
     let range = token_name_range(&token);
 
-    let content = if let Some((id, ty)) = ctx.symbol_and_type_at(&token) {
-        ctx.symbol_markdown(id, ty)
+    let content = if let Some((id, ty)) = host.symbol_and_type_at(&token) {
+        host.symbol_markdown(id, ty)
     } else if token.kind() == SyntaxKind::Identifier {
         format!("```sqDoc\n{}: any\n```", token.text())
     } else {

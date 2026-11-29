@@ -1,10 +1,10 @@
+use analyser::{
+    Analysable, AnalysisHost, FunctionBack, FunctionIdResolution, ParamsState, Primitive, Type,
+    VScriptDatabase, parse, token_name_range,
+};
 use lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
     SignatureHelpParams, SignatureInformation,
-};
-use resolver::{
-    FunctionBack, FunctionIdResolution, ParamsState, Primitive, Source, SourceCtx, Type,
-    VScriptDatabase, parse, token_name_range,
 };
 use sq_3_parser::{AstNode, ast};
 use std::fmt::Write as _;
@@ -19,7 +19,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
     let line_idx = positions::line_index(db, file);
     let offset = positions::text_size(line_idx, params.text_document_position_params.position)
@@ -45,17 +45,15 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         .last_token()
         .ok_or_else(|| anyhow::format_err!("No token found"))?;
 
-    let range = token_name_range(&token);
-
-    let (ty, name) = if let Some((id, ty)) = ctx.symbol_and_type_at(&token) {
-        (ty, ctx.get(id).name.to_string())
-    } else if let Some(ty) = ctx.type_at(callee.syntax().text_range()) {
+    let (ty, name) = if let Some((id, ty)) = host.symbol_and_type_at(&token) {
+        (ty, host.get(id).name.to_string())
+    } else if let Some(ty) = host.type_at(callee.syntax().text_range()) {
         (ty, String::new())
     } else {
         return Ok(None);
     };
 
-    let id = match ctx.to_function_id(&ty, offset) {
+    let id = match host.to_function_id(&ty, offset) {
         Some(FunctionIdResolution::Function(id)) => id,
         Some(FunctionIdResolution::DefaultConstructor) => {
             return Ok(Some(SignatureHelp {
@@ -84,7 +82,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         }
     }
 
-    let func = ctx.get(id);
+    let func = host.get(id);
     let mut label = format!("{name}(");
     let mut param_infos: Vec<ParameterInformation> = Vec::new();
     let default_after = if let ParamsState::Default(after) = func.params_state {
@@ -99,7 +97,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         }
 
         let start = u32::try_from(label.len()).unwrap_or(u32::MAX);
-        let param = ctx.get(param_id);
+        let param = host.get(param_id);
 
         label.push_str(&param.name);
         if let Some(default_after) = default_after
@@ -107,7 +105,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         {
             label.push('?');
         }
-        let _ = write!(label, ": {}", ctx.type_to_str(&param.ty));
+        let _ = write!(label, ": {}", host.type_to_str(&param.ty));
 
         param_infos.push(ParameterInformation {
             label: ParameterLabel::LabelOffsets([
@@ -133,11 +131,11 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         }
 
         let start = u32::try_from(label.len()).unwrap_or(u32::MAX);
-        let vararg = ctx.get(vararg_id);
+        let vararg = host.get(vararg_id);
 
         label.push_str("...vargv");
         if let Type::Primitive(Primitive::Array(Some(arr_id))) = &vararg.ty {
-            let _ = write!(label, ": {}", ctx.type_to_str(&ctx.get(*arr_id).kind));
+            let _ = write!(label, ": {}", host.type_to_str(&host.get(*arr_id).kind));
         }
 
         param_infos.push(ParameterInformation {
@@ -162,11 +160,11 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
     match &func.back {
         FunctionBack::Return(typ) => {
             if *typ != Type::NULL {
-                let _ = write!(label, " -> {}", ctx.type_to_str(typ));
+                let _ = write!(label, " -> {}", host.type_to_str(typ));
             }
         }
         FunctionBack::Yield(typ) => {
-            let _ = write!(label, " ~> {}", ctx.type_to_str(typ));
+            let _ = write!(label, " ~> {}", host.type_to_str(typ));
         }
     }
 
@@ -176,7 +174,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
             parameters: Some(param_infos),
             documentation: func
                 .symbol
-                .and_then(|s| ctx.get(s).description.clone())
+                .and_then(|s| host.get(s).description.clone())
                 .map(|d| {
                     Documentation::MarkupContent(MarkupContent {
                         kind: MarkupKind::Markdown,

@@ -1,3 +1,4 @@
+use analyser::{Analysable as _, AnalysisHost, VScriptDatabase, parse};
 use db::{File, file_iter};
 use lsp_types::{
     Diagnostic, DiagnosticSeverity, DiagnosticTag, DocumentDiagnosticParams,
@@ -6,7 +7,6 @@ use lsp_types::{
     WorkspaceDiagnosticReportResult, WorkspaceDocumentDiagnosticReport,
     WorkspaceFullDocumentDiagnosticReport,
 };
-use resolver::{Source as _, SourceCtx, VScriptDatabase, parse};
 
 use crate::positions;
 
@@ -100,26 +100,26 @@ fn compute_syntax_diagnostics<Db: VScriptDatabase>(db: &Db, file: File) -> Vec<D
 
 fn compute_semantic_diagnostics<Db: VScriptDatabase>(db: &Db, file: File) -> Vec<Diagnostic> {
     let line_idx = positions::line_index(db, file);
-    let ctx = SourceCtx::new(db, file);
+    let host = AnalysisHost::new(db, file);
 
-    ctx.diagnostics()
+    host.diagnostics()
         .iter()
         .filter_map(|diagnostic| {
             let (severity, tags) = match diagnostic.severity {
-                resolver::DiagnosticSeverity::Error => (DiagnosticSeverity::ERROR, None),
-                resolver::DiagnosticSeverity::Warning => (DiagnosticSeverity::WARNING, None),
-                resolver::DiagnosticSeverity::Information => {
+                analyser::DiagnosticSeverity::Error => (DiagnosticSeverity::ERROR, None),
+                analyser::DiagnosticSeverity::Warning => (DiagnosticSeverity::WARNING, None),
+                analyser::DiagnosticSeverity::Information => {
                     (DiagnosticSeverity::INFORMATION, None)
                 }
-                resolver::DiagnosticSeverity::UnnecessaryWarn => (
+                analyser::DiagnosticSeverity::UnnecessaryWarn => (
                     DiagnosticSeverity::WARNING,
                     Some(vec![DiagnosticTag::UNNECESSARY]),
                 ),
-                resolver::DiagnosticSeverity::UnnecessaryHint => (
+                analyser::DiagnosticSeverity::UnnecessaryHint => (
                     DiagnosticSeverity::HINT,
                     Some(vec![DiagnosticTag::UNNECESSARY]),
                 ),
-                resolver::DiagnosticSeverity::Deprecated => (
+                analyser::DiagnosticSeverity::Deprecated => (
                     DiagnosticSeverity::HINT,
                     Some(vec![DiagnosticTag::DEPRECATED]),
                 ),
