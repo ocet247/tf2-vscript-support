@@ -29,7 +29,7 @@ pub fn handle_hover<Db: VScriptDatabase>(
     let content = if let Some((id, ty)) = host.symbol_and_type_at(&token) {
         host.symbol_markdown(id, ty)
     } else if token.kind() == SyntaxKind::Identifier {
-        format!("```sqDoc\n{}: any\n```", token.text())
+        format!("```sqDoc\n{}: unknown\n```", token.text())
     } else {
         return Ok(None);
     };

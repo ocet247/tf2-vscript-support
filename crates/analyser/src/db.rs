@@ -570,6 +570,7 @@ pub fn parse(db: &dyn BaseDatabase, file: File) -> Parse {
     let now = Instant::now();
     log::info!("Started parsing");
     let result = Parse::new(file.text(db));
+    eprintln!("{:#?}", result.syntax());
     log::info!("Parsing took {:?}", now.elapsed());
     result
 }

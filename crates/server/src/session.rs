@@ -367,15 +367,3 @@ fn response_error(id: RequestId, error: &anyhow::Error) -> Response {
         }),
     }
 }
-
-fn content_modified_error(id: RequestId) -> Response {
-    Response {
-        id,
-        result: None,
-        error: Some(ResponseError {
-            code: lsp_server::ErrorCode::ContentModified as i32,
-            message: "content modified".to_owned(),
-            data: None,
-        }),
-    }
-}
