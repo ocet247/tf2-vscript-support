@@ -570,9 +570,6 @@ impl<'db> Analyser<'db> {
         let id = if let Some(&id) = self.range_to_symbol.get(&name_range) {
             if let Some(existing) = self.get_mut(id) {
                 existing.ty = symbol.ty;
-                existing.explicit = symbol.explicit;
-                existing.flags = symbol.flags;
-                existing.description = symbol.description;
             }
             id
         } else {
@@ -584,54 +581,26 @@ impl<'db> Analyser<'db> {
         id
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn symbol_with_info<T: HasDoc>(
+    fn symbol_with_comment(
         &mut self,
         env: &mut Env,
-        node: &T,
-        kind: SymbolKind,
-        name: Box<str>,
-        name_range: TextRange,
-        extra_flags: SymbolFlags,
-        fallback_type: Type,
+        mut symbol: Symbol,
+        doc: &DocComment,
         check_type: Option<(TypeWithRange, CheckTypeSource)>,
     ) -> SymbolId {
-        let syntax_node = SyntaxNodePtr::new(node.syntax());
-        let Some(doc) = node.doc() else {
-            return self.symbol(
-                env,
-                Symbol {
-                    name,
-                    kind,
-                    name_range,
-                    node: syntax_node,
-                    explicit: false,
-                    ty: fallback_type,
-                    description: None,
-                    flags: extra_flags,
-                },
-            );
-        };
-        let info = self.resolve_variable_doc(env, &doc, &name, name_range);
-        let typ = info.ty.as_ref().map_or(fallback_type, |doc_type| {
-            check_type.map_or_else(
-                || doc_type.clone(),
-                |(expr_type, source)| self.check_type(doc_type, &expr_type.0, source, expr_type.1),
-            )
-        });
-        let id = self.symbol(
-            env,
-            Symbol {
-                name,
-                kind,
-                name_range,
-                node: syntax_node,
-                explicit: info.ty.is_some(),
-                ty: typ,
-                description: info.description,
-                flags: extra_flags | info.flags,
-            },
-        );
+        let info = self.resolve_variable_doc(env, &doc, &symbol.name, symbol.name_range);
+
+        if let Some((ty, source)) = check_type {
+            symbol.ty = if let Some(doc_ty) = info.ty {
+                self.check_type(&doc_ty, &ty.0, source, ty.1)
+            } else {
+                ty.0
+            }
+        }
+        symbol.flags |= info.flags;
+        symbol.description = info.description;
+
+        let id = self.symbol(env, symbol);
         self.doc_to_symbol.insert(info.range, id);
         id
     }
@@ -1581,6 +1550,7 @@ impl<'db> Analyser<'db> {
 
         ok
     }
+
     fn collect_params(
         &mut self,
         env: &mut Env,
@@ -1595,15 +1565,56 @@ impl<'db> Analyser<'db> {
             match param {
                 Parameter::Variable(var) => {
                     let Some((name_range, name)) = get_name(&var) else {
-                        let Some(expr) = var.initialiser().and_then(|i| i.expression()) else {
-                            continue;
+                        if let Some(expr) = var.initialiser().and_then(|i| i.expression()) {
+                            self.analyse_expr(env, &expr);
                         };
 
-                        self.analyse_expr(env, &expr);
                         continue;
                     };
 
-                    let Some(expr) = var.initialiser().and_then(|i| i.expression()) else {
+                    let mut symbol = Symbol {
+                        name: name.clone(),
+                        name_range,
+                        node: SyntaxNodePtr::new(var.syntax()),
+                        kind: SymbolKind::Local(LocalKind::Parameter),
+                        ty: Type::ANY,
+                        explicit: false,
+                        description: None,
+                        flags: SymbolFlags::empty(),
+                    };
+
+                    let init = var.initialiser().and_then(|i| i.expression());
+                    let id;
+                    if let Some(init) = init {
+                        match params_state {
+                            ParamsState::NoDefault => {
+                                params_state = ParamsState::Default(count);
+                            }
+                            ParamsState::Default(_) => {}
+                            ParamsState::VarArgs(var_args_at, _) => {
+                                self.diagnostics.push(Diagnostic {
+                                    message: "Parameters cannot be preceded by varied arguments"
+                                        .to_owned(),
+                                    range: var.syntax().text_range(),
+                                    ..Default::default()
+                                });
+                                params_state = ParamsState::Default(var_args_at);
+                            }
+                        }
+
+                        let expr_type = self.analyse_expr_with_range(env, &init);
+                        raw_param_types.push(Some(expr_type.clone()));
+                        if let Some(doc) = var.doc() {
+                            id = self.symbol_with_comment(
+                                env,
+                                symbol,
+                                &doc,
+                                Some((expr_type, CheckTypeSource::Parameter)),
+                            );
+                        } else {
+                            id = self.symbol(env, symbol);
+                        }
+                    } else {
                         match params_state {
                             ParamsState::Default(_) => {
                                 self.diagnostics.push(Diagnostic {
@@ -1625,66 +1636,24 @@ impl<'db> Analyser<'db> {
                             ParamsState::NoDefault => {}
                         }
 
-                        let fallback_typ = expected
-                            .and_then(|sig| self.get(sig).params.get(count).copied())
-                            .map_or(Type::ANY, |sym| self.get(sym).ty.clone());
-
-                        let id = self.symbol_with_info(
-                            env,
-                            &var,
-                            SymbolKind::Local(LocalKind::Parameter),
-                            name.clone(),
-                            name_range,
-                            SymbolFlags::default(),
-                            fallback_typ,
-                            None,
-                        );
-
-                        insert_symbol(&mut self.current_scope().locals, name, id);
-                        self.arena[idx].params.push(id);
                         raw_param_types.push(None);
-                        continue;
-                    };
+                        let fallback_ty = expected
+                            .and_then(|sig| self.get(sig).params.get(count).copied())
+                            .map(|sym| self.get(sym).ty.clone());
 
-                    let expr_type = self.analyse_expr_with_range(env, &expr);
-                    raw_param_types.push(Some(expr_type.clone()));
-
-                    // We don't know for sure whether default value is of the only type the parameter
-                    // can take. Even though we infer the parameter at the call site we're not guaranteed
-                    // to consider all types at the first call. So Unknown is added unless the type is
-                    // explicitly specified
-                    let typ = expr_type.0.clone();
-
-                    let id = self.symbol_with_info(
-                        env,
-                        &var,
-                        SymbolKind::Local(LocalKind::Parameter),
-                        name.clone(),
-                        name_range,
-                        SymbolFlags::default(),
-                        typ,
-                        Some((expr_type, CheckTypeSource::Parameter)),
-                    );
-
-                    insert_symbol(&mut self.current_scope().locals, name, id);
-                    // TODO: if signature was explicitly assigned, check the validity of said param
-                    self.arena[idx].params.push(id);
-
-                    match params_state {
-                        ParamsState::NoDefault => {
-                            params_state = ParamsState::Default(count);
+                        if let Some(fallback) = fallback_ty {
+                            symbol.ty = fallback;
                         }
-                        ParamsState::Default(_) => {}
-                        ParamsState::VarArgs(var_args_at, _) => {
-                            self.diagnostics.push(Diagnostic {
-                                message: "Parameters cannot be preceded by varied arguments"
-                                    .to_owned(),
-                                range: var.syntax().text_range(),
-                                ..Default::default()
-                            });
-                            params_state = ParamsState::Default(var_args_at);
+
+                        if let Some(doc) = var.doc() {
+                            id = self.symbol_with_comment(env, symbol, &doc, None);
+                        } else {
+                            id = self.symbol(env, symbol);
                         }
                     }
+
+                    insert_symbol(&mut self.current_scope().locals, name, id);
+                    self.arena[idx].params.push(id);
                 }
                 Parameter::Ellipsis(var_args) => match params_state {
                     ParamsState::NoDefault => {
@@ -1693,13 +1662,13 @@ impl<'db> Analyser<'db> {
                             env,
                             Symbol {
                                 name: "vargv".into(),
-                                ty: Type::Primitive(Primitive::Array(Some(array))),
-                                kind: SymbolKind::Local(LocalKind::VariedArgs),
                                 name_range: var_args.syntax().text_range(),
                                 node: SyntaxNodePtr::new(var_args.syntax()),
+                                kind: SymbolKind::Local(LocalKind::VariedArgs),
+                                ty: Type::Primitive(Primitive::Array(Some(array))),
+                                explicit: false,
                                 description: None,
                                 flags: SymbolFlags::default(),
-                                explicit: false,
                             },
                         );
 
@@ -2054,7 +2023,7 @@ impl<'db> Analyser<'db> {
         let operand_flags = operand.type_flags();
         let with_flags = with.0.type_flags();
 
-        if (operator == BinaryOperator::Add || operator == BinaryOperator::AddAssign)
+        if matches!(operator, BinaryOperator::Add | BinaryOperator::AddAssign)
             && (operand_flags.intersects(TypeFlags::STRING)
                 || with_flags.intersects(TypeFlags::STRING))
         {
@@ -2062,10 +2031,7 @@ impl<'db> Analyser<'db> {
                 kind: StringKind::Arbitrary,
                 literal: None,
             });
-            if operand_flags == TypeFlags::STRING {
-                return Some(ret);
-            }
-            return Some(ret.add_any());
+            return Some(ret);
         }
 
         if !operand_flags.intersects(TypeFlags::ARITHMETIC) {
@@ -3149,242 +3115,288 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    fn collect_table_member(&mut self, env: &mut Env, member: &Member) {
+    fn analyse_table_member(&mut self, env: &mut Env, member: &Member) {
         match member {
-            Member::Property(property) => self.collect_table_property(env, property),
+            Member::Property(property) => self.analyse_table_property(env, property),
             Member::Method(method) => {
-                let id = self.collect_function(env, method, None);
+                let function_id = self.collect_function(env, method, None);
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
                 };
 
-                let ty = Type::Primitive(Primitive::Function(Some(id)));
-
-                let symbol = self.symbol_with_info(
-                    env,
-                    method,
-                    SymbolKind::Property {
+                let symbol = Symbol {
+                    name: name.clone(),
+                    name_range,
+                    node: SyntaxNodePtr::new(method.syntax()),
+                    kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    name.clone(),
-                    name_range,
-                    SymbolFlags::default(),
-                    ty.clone(),
-                    Some((
-                        TypeWithRange(
-                            ty,
-                            method
-                                .function_token()
-                                .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
-                        ),
-                        CheckTypeSource::Variable,
-                    )),
-                );
+                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    explicit: false,
+                    description: None,
+                    flags: SymbolFlags::empty(),
+                };
 
-                self.arena[id.idx()].symbol = Some(symbol);
-                self.add_current_container_member(name, symbol);
+                let id = if let Some(doc) = method.doc() {
+                    let ty = TypeWithRange(
+                        symbol.ty.clone(),
+                        method
+                            .function_token()
+                            .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
+                    );
+                    self.symbol_with_comment(
+                        env,
+                        symbol,
+                        &doc,
+                        Some((ty, CheckTypeSource::Variable)),
+                    )
+                } else {
+                    self.symbol(env, symbol)
+                };
+
+                self.arena[function_id.idx()].symbol = Some(id);
+                self.add_current_container_member(name, id);
             }
             Member::Constructor(constructor) => {
-                let id = self.collect_function(env, constructor, None);
+                let function_id = self.collect_function(env, constructor, None);
 
                 let Some(keyword) = constructor.constructor_keyword() else {
                     return;
                 };
                 let name_range = keyword.text_range();
 
-                let ty = Type::Primitive(Primitive::Function(Some(id)));
-
-                let symbol = self.symbol_with_info(
-                    env,
-                    constructor,
-                    SymbolKind::Property {
+                let symbol = Symbol {
+                    name: "constructor".into(),
+                    name_range,
+                    node: SyntaxNodePtr::new(constructor.syntax()),
+                    kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    "constructor".into(),
-                    name_range,
-                    SymbolFlags::default(),
-                    ty.clone(),
-                    Some((
-                        TypeWithRange(
-                            ty,
-                            constructor.constructor_keyword().map_or_else(
-                                || constructor.syntax().text_range(),
-                                |t| t.text_range(),
-                            ),
-                        ),
-                        CheckTypeSource::Variable,
-                    )),
-                );
+                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    explicit: false,
+                    description: None,
+                    flags: SymbolFlags::empty(),
+                };
 
-                self.arena[id.idx()].symbol = Some(symbol);
-                self.add_current_container_member("constructor".into(), symbol);
+                let id = if let Some(doc) = constructor.doc() {
+                    let ty = TypeWithRange(
+                        symbol.ty.clone(),
+                        constructor
+                            .constructor_keyword()
+                            .map_or_else(|| constructor.syntax().text_range(), |t| t.text_range()),
+                    );
+                    self.symbol_with_comment(
+                        env,
+                        symbol,
+                        &doc,
+                        Some((ty, CheckTypeSource::Variable)),
+                    )
+                } else {
+                    self.symbol(env, symbol)
+                };
+
+                self.arena[function_id.idx()].symbol = Some(id);
+                self.add_current_container_member("constructor".into(), id);
             }
         }
     }
 
-    fn collect_class_member(&mut self, env: &mut Env, member: &Member) {
+    fn analyse_class_member(&mut self, env: &mut Env, member: &Member) {
         match member {
-            Member::Property(property) => self.collect_class_property(env, property),
+            Member::Property(property) => self.analyse_class_property(env, property),
             Member::Method(method) => {
-                let id = self.collect_function(env, method, None);
-                let did_swap = self.try_swap_to_instance(method, Some(id));
+                let function_id = self.collect_function(env, method, None);
+                let did_swap = self.try_swap_to_instance(method, Some(function_id));
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
                 };
 
-                let ty = Type::Primitive(Primitive::Function(Some(id)));
-
-                let symbol = self.symbol_with_info(
-                    env,
-                    method,
-                    SymbolKind::Property {
+                let symbol = Symbol {
+                    name: name.clone(),
+                    name_range,
+                    node: SyntaxNodePtr::new(method.syntax()),
+                    kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    name.clone(),
-                    name_range,
-                    if did_swap {
+                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    explicit: false,
+                    description: None,
+                    flags: if did_swap {
                         SymbolFlags::default()
                     } else {
                         SymbolFlags::STATIC
                     },
-                    ty.clone(),
-                    Some((
-                        TypeWithRange(
-                            ty,
-                            method
-                                .function_token()
-                                .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
-                        ),
-                        CheckTypeSource::Variable,
-                    )),
-                );
+                };
 
-                self.arena[id.idx()].symbol = Some(symbol);
-                self.add_current_container_member(name, symbol);
+                let id = if let Some(doc) = method.doc() {
+                    let ty = TypeWithRange(
+                        symbol.ty.clone(),
+                        method
+                            .function_token()
+                            .map_or_else(|| method.syntax().text_range(), |t| t.text_range()),
+                    );
+                    self.symbol_with_comment(
+                        env,
+                        symbol,
+                        &doc,
+                        Some((ty, CheckTypeSource::Variable)),
+                    )
+                } else {
+                    self.symbol(env, symbol)
+                };
+
+                self.arena[function_id.idx()].symbol = Some(id);
+                self.add_current_container_member(name, id);
             }
             Member::Constructor(constructor) => {
-                let id = self.collect_function(env, constructor, None);
-                let did_swap = self.try_swap_to_instance(constructor, Some(id));
+                let function_id = self.collect_function(env, constructor, None);
+                let did_swap = self.try_swap_to_instance(constructor, Some(function_id));
 
                 let Some(keyword) = constructor.constructor_keyword() else {
                     return;
                 };
                 let name_range = keyword.text_range();
-
-                let ty = Type::Primitive(Primitive::Function(Some(id)));
-
-                let symbol = self.symbol_with_info(
-                    env,
-                    constructor,
-                    SymbolKind::Property {
+                let symbol = Symbol {
+                    name: "constructor".into(),
+                    name_range,
+                    node: SyntaxNodePtr::new(constructor.syntax()),
+                    kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    "constructor".into(),
-                    name_range,
-                    if did_swap {
+                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    explicit: false,
+                    description: None,
+                    flags: if did_swap {
                         SymbolFlags::default()
                     } else {
                         SymbolFlags::STATIC
                     },
-                    ty.clone(),
-                    Some((
-                        TypeWithRange(
-                            ty,
-                            constructor.constructor_keyword().map_or_else(
-                                || constructor.syntax().text_range(),
-                                |t| t.text_range(),
-                            ),
-                        ),
-                        CheckTypeSource::Variable,
-                    )),
-                );
+                };
 
-                self.arena[id.idx()].symbol = Some(symbol);
-                self.add_current_container_member("constructor".into(), symbol);
+                let id = if let Some(doc) = constructor.doc() {
+                    let ty = TypeWithRange(
+                        symbol.ty.clone(),
+                        constructor
+                            .constructor_keyword()
+                            .map_or_else(|| constructor.syntax().text_range(), |t| t.text_range()),
+                    );
+                    self.symbol_with_comment(
+                        env,
+                        symbol,
+                        &doc,
+                        Some((ty, CheckTypeSource::Variable)),
+                    )
+                } else {
+                    self.symbol(env, symbol)
+                };
+
+                self.arena[function_id.idx()].symbol = Some(id);
+                self.add_current_container_member("constructor".into(), id);
             }
         }
     }
 
-    fn collect_table_property(&mut self, env: &mut Env, property: &Property) {
-        let expr_typ = property.value().map_or_else(
-            || TypeWithRange(Type::ANY, property.syntax().text_range()),
-            |v| self.analyse_expr_with_range(env, &v),
-        );
+    fn analyse_table_property(&mut self, env: &mut Env, property: &Property) {
+        let init_ty = property
+            .value()
+            .map(|v| self.analyse_expr_with_range(env, &v));
 
-        let Some(name_node) = property.name() else {
+        let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
+        else {
             return;
         };
 
-        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
-            return;
-        };
-
-        let typ = expr_typ.0.add_any();
-
-        let symbol = self.symbol_with_info(
-            env,
-            property,
-            SymbolKind::Property {
+        let mut symbol = Symbol {
+            name: name.clone(),
+            name_range,
+            node: SyntaxNodePtr::new(property.syntax()),
+            kind: SymbolKind::Property {
                 show_inlay_hint: true,
             },
-            name.clone(),
-            name_range,
-            SymbolFlags::default(),
-            typ,
-            Some((expr_typ, CheckTypeSource::Variable)),
-        );
+            ty: Type::ANY,
+            explicit: false,
+            description: None,
+            flags: SymbolFlags::empty(),
+        };
 
-        self.add_current_container_member(name, symbol);
+        let id = match (property.doc(), init_ty) {
+            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((init_ty, CheckTypeSource::Variable)),
+            ),
+            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (None, Some(init_ty)) => {
+                symbol.ty = init_ty.0.add_any();
+                self.symbol(env, symbol)
+            }
+            (None, None) => self.symbol(env, symbol),
+        };
+
+        self.add_current_container_member(name, id);
     }
 
-    fn collect_class_property(&mut self, env: &mut Env, property: &Property) {
-        let expr_typ = property.value().map_or_else(
-            || TypeWithRange(Type::ANY, property.syntax().text_range()),
-            |v| self.analyse_expr_with_range(env, &v),
+    fn analyse_class_property(&mut self, env: &mut Env, property: &Property) {
+        let init_ty = property
+            .value()
+            .map(|v| self.analyse_expr_with_range(env, &v));
+
+        let did_swap = self.try_swap_to_instance(
+            property,
+            init_ty.as_ref().and_then(|t| t.0.to_function().ok()),
         );
 
-        let did_swap = self.try_swap_to_instance(property, expr_typ.0.to_function().ok());
-
-        let Some(name_node) = property.name() else {
+        let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
+        else {
             return;
         };
 
-        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
-            return;
-        };
-
-        let typ = expr_typ.0.add_any();
-
-        let symbol = self.symbol_with_info(
-            env,
-            property,
-            SymbolKind::Property {
+        let mut symbol = Symbol {
+            name: name.clone(),
+            name_range,
+            node: SyntaxNodePtr::new(property.syntax()),
+            kind: SymbolKind::Property {
                 show_inlay_hint: true,
             },
-            name.clone(),
-            name_range,
-            if did_swap {
-                SymbolFlags::default()
+            ty: Type::ANY,
+            explicit: false,
+            description: None,
+            flags: if did_swap {
+                SymbolFlags::empty()
             } else {
                 SymbolFlags::STATIC
             },
-            typ,
-            Some((expr_typ, CheckTypeSource::Variable)),
-        );
+        };
 
-        self.add_current_container_member(name, symbol);
+        let id = match (property.doc(), init_ty) {
+            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((init_ty, CheckTypeSource::Variable)),
+            ),
+            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (None, Some(init_ty)) => {
+                symbol.ty = init_ty.0.add_any();
+                self.symbol(env, symbol)
+            }
+            (None, None) => self.symbol(env, symbol),
+        };
+
+        self.add_current_container_member(name, id);
     }
 
     /// returns whether the value was assigned via '=' (used to increment the internal auto assign counter)
-    fn collect_enum_property(
+    fn analyse_enum_property(
         &mut self,
         env: &mut Env,
         property: &Property,
         default_value: i32,
     ) -> bool {
-        let (has_value, expr_typ) = property.value().map_or_else(
+        let (has_value, expr_ty) = property.value().map_or_else(
             || {
                 (
                     false,
@@ -3400,26 +3412,34 @@ impl<'db> Analyser<'db> {
             },
         );
 
-        let Some(name_node) = property.name() else {
+        let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
+        else {
             return has_value;
         };
 
-        let Some((name_range, name)) = self.get_member_name(env, name_node) else {
-            return has_value;
-        };
-
-        let symbol = self.symbol_with_info(
-            env,
-            property,
-            SymbolKind::EnumMember,
-            name.clone(),
+        let symbol = Symbol {
+            name: name.clone(),
             name_range,
-            SymbolFlags::default(),
-            expr_typ.0.clone(),
-            Some((expr_typ, CheckTypeSource::Variable)),
-        );
+            node: SyntaxNodePtr::new(property.syntax()),
+            kind: SymbolKind::EnumMember,
+            ty: expr_ty.0.clone(),
+            explicit: false,
+            description: None,
+            flags: SymbolFlags::CONST,
+        };
 
-        self.add_current_container_member(name, symbol);
+        let id = if let Some(doc) = property.doc() {
+            self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((expr_ty, CheckTypeSource::Variable)),
+            )
+        } else {
+            self.symbol(env, symbol)
+        };
+
+        self.add_current_container_member(name, id);
 
         has_value
     }
@@ -3446,7 +3466,7 @@ impl<'db> Analyser<'db> {
         }
 
         match stmt {
-            Stmt::LocalVariable(stmt) => self.analyse_local(env, stmt),
+            Stmt::LocalVariable(stmt) => self.analyse_local_statement(env, stmt),
             Stmt::LocalFunction(stmt) => self.analyse_local_function(env, stmt),
             Stmt::Block(stmt) => self.analyse_block(env, stmt),
             Stmt::Const(stmt) => self.analyse_const(env, stmt),
@@ -3470,76 +3490,81 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    fn analyse_local(&mut self, env: &mut Env, s: &LocalVariableDeclaration) {
+    fn analyse_local_statement(&mut self, env: &mut Env, s: &LocalVariableDeclaration) {
         let stmt_doc = s.doc();
         for decl in s.declarations() {
             let doc = decl.doc().or_else(|| stmt_doc.clone());
-            let init = decl.initialiser().and_then(|i| i.expression());
-            let init_ty = init.as_ref().map(|e| self.analyse_expr(env, e));
+            let init_ty = decl
+                .initialiser()
+                .and_then(|i| i.expression())
+                .map(|e| self.analyse_expr_with_range(env, &e));
+
             let Some((name_range, name)) = get_name(&decl) else {
                 continue;
             };
-            let info = doc.map(|d| self.resolve_variable_doc(env, &d, &name, name_range));
-            let explicit = info.as_ref().and_then(|i| i.ty.clone());
-            let ty = match (&explicit, &init_ty) {
-                (Some(t), Some(it)) => self.check_type(
-                    t,
-                    it,
-                    CheckTypeSource::Variable,
-                    init.expect("").syntax().text_range(),
-                ),
-                (Some(t), None) => t.clone(),
-                (None, Some(it)) => it.clone(),
-                (None, None) => Type::NULL,
+
+            let mut symbol = Symbol {
+                name: name.clone(),
+                name_range,
+                node: SyntaxNodePtr::new(decl.syntax()),
+                kind: SymbolKind::Local(LocalKind::Variable),
+                ty: Type::NULL,
+
+                explicit: false,
+                description: None,
+                flags: SymbolFlags::empty(),
             };
 
-            let (description, flags) = info.map_or_default(|i| (i.description, i.flags));
-
-            let id = self.symbol(
-                env,
-                Symbol {
-                    name: name.clone(),
-                    name_range,
-                    node: SyntaxNodePtr::new(decl.syntax()),
-                    ty,
-                    explicit: explicit.is_some(),
-                    kind: SymbolKind::Local(LocalKind::Variable),
-                    description,
-                    flags,
-                },
-            );
+            let id = match (doc, init_ty) {
+                (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+                    env,
+                    symbol,
+                    &doc,
+                    Some((init_ty, CheckTypeSource::Variable)),
+                ),
+                (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+                (None, Some(init_ty)) => {
+                    symbol.ty = init_ty.0;
+                    self.symbol(env, symbol)
+                }
+                (None, None) => self.symbol(env, symbol),
+            };
 
             insert_symbol(&mut self.current_scope().locals, name, id);
         }
     }
 
     fn analyse_local_function(&mut self, env: &mut Env, decl: &LocalFunctionDeclaration) {
-        let id = self.collect_function(env, decl, None);
+        let function_id = self.collect_function(env, decl, None);
         let Some((name_range, name)) = get_name(decl) else {
             return;
         };
 
-        let typ = Type::Primitive(Primitive::Function(Some(id)));
-        let symbol = self.symbol_with_info(
-            env,
-            decl,
-            SymbolKind::Local(LocalKind::Function),
-            name.clone(),
+        let symbol = Symbol {
+            name: name.clone(),
             name_range,
-            SymbolFlags::default(),
-            typ.clone(),
-            Some((
-                TypeWithRange(
-                    typ,
-                    decl.function_token()
-                        .map_or_else(|| decl.syntax().text_range(), |t| t.text_range()),
-                ),
-                CheckTypeSource::Variable,
-            )),
-        );
+            node: SyntaxNodePtr::new(decl.syntax()),
+            kind: SymbolKind::Local(LocalKind::Function),
+            ty: Type::Primitive(Primitive::Function(Some(function_id))),
 
-        self.arena[id.idx()].symbol = Some(symbol);
-        insert_symbol(&mut self.current_scope().locals, name, symbol);
+            explicit: false,
+            description: None,
+            flags: SymbolFlags::empty(),
+        };
+
+        let id = if let Some(doc) = decl.doc() {
+            let ty = TypeWithRange(
+                symbol.ty.clone(),
+                decl.function_token()
+                    .map_or_else(|| decl.syntax().text_range(), |t| t.text_range()),
+            );
+            self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+        } else {
+            self.symbol(env, symbol)
+        };
+
+        self.arena[function_id.idx()].symbol = Some(id);
+        insert_symbol(&mut self.current_scope().locals, name, id);
     }
 
     fn analyse_block(&mut self, env: &mut Env, stmt: &BlockStatement) {
@@ -3551,30 +3576,42 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_const(&mut self, env: &mut Env, stmt: &ConstStatement) {
-        let expr_typ = stmt.value().and_then(|v| v.expression()).map_or_else(
-            || TypeWithRange(Type::ANY, stmt.syntax().text_range()),
-            |expr| {
-                self.check_constant(&expr);
-                self.analyse_expr_with_range(env, &expr)
-            },
-        );
+        let init_ty = stmt.value().and_then(|v| v.expression()).map(|expr| {
+            self.check_constant(&expr);
+            self.analyse_expr_with_range(env, &expr)
+        });
 
         let Some((name_range, name)) = get_name(stmt) else {
             return;
         };
 
-        let symbol = self.symbol_with_info(
-            env,
-            stmt,
-            SymbolKind::Constant,
-            name.clone(),
+        let mut symbol = Symbol {
+            name: name.clone(),
             name_range,
-            SymbolFlags::CONST,
-            expr_typ.0.clone(),
-            Some((expr_typ, CheckTypeSource::Variable)),
-        );
+            node: SyntaxNodePtr::new(stmt.syntax()),
+            kind: SymbolKind::Constant,
+            ty: init_ty.as_ref().map_or(Type::ANY, |t| t.0.clone()),
+            explicit: false,
+            description: None,
+            flags: SymbolFlags::CONST,
+        };
 
-        insert_symbol(&mut self.arena[self.const_table].members, name, symbol);
+        let id = match (stmt.doc(), init_ty) {
+            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((init_ty, CheckTypeSource::Variable)),
+            ),
+            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (None, Some(init_ty)) => {
+                symbol.ty = init_ty.0;
+                self.symbol(env, symbol)
+            }
+            (None, None) => self.symbol(env, symbol),
+        };
+
+        insert_symbol(&mut self.arena[self.const_table].members, name, id);
     }
 
     fn analyse_class_statement(&mut self, env: &mut Env, stmt: &ClassStatement) {
@@ -3596,7 +3633,7 @@ impl<'db> Analyser<'db> {
         let save_symbol = self.container;
         self.container = Container::Class(class);
         for member in stmt.members() {
-            self.collect_class_member(env, &member);
+            self.analyse_class_member(env, &member);
         }
         self.container = save_symbol;
     }
@@ -3700,40 +3737,42 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_function_statement(&mut self, env: &mut Env, stmt: &FunctionStatement) {
-        let id = self.collect_function(env, stmt, None);
+        let function_id = self.collect_function(env, stmt, None);
 
         let Some(qualified_name) = stmt.name() else {
             return;
         };
 
-        let container = self.function_statement_container(env, id, &qualified_name);
+        let container = self.function_statement_container(env, function_id, &qualified_name);
         let Some((name_range, name)) = get_name(&qualified_name) else {
             return;
         };
 
-        let typ = Type::Primitive(Primitive::Function(Some(id)));
-
-        let symbol = self.symbol_with_info(
-            env,
-            stmt,
-            SymbolKind::Property {
+        let symbol = Symbol {
+            name: name.clone(),
+            name_range,
+            node: SyntaxNodePtr::new(stmt.syntax()),
+            kind: SymbolKind::Property {
                 show_inlay_hint: false,
             },
-            name.clone(),
-            name_range,
-            SymbolFlags::default(),
-            typ.clone(),
-            Some((
-                TypeWithRange(
-                    typ,
-                    stmt.function_token()
-                        .map_or_else(|| stmt.syntax().text_range(), |t| t.text_range()),
-                ),
-                CheckTypeSource::Variable,
-            )),
-        );
+            ty: Type::Primitive(Primitive::Function(Some(function_id))),
+            explicit: false,
+            description: None,
+            flags: SymbolFlags::empty(),
+        };
 
-        self.arena[id.idx()].symbol = Some(symbol);
+        let id = if let Some(doc) = stmt.doc() {
+            let ty = TypeWithRange(
+                symbol.ty.clone(),
+                stmt.function_token()
+                    .map_or_else(|| stmt.syntax().text_range(), |t| t.text_range()),
+            );
+            self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+        } else {
+            self.symbol(env, symbol)
+        };
+
+        self.arena[function_id.idx()].symbol = Some(id);
 
         let container = match container {
             Ok(container) => container,
@@ -3741,42 +3780,43 @@ impl<'db> Analyser<'db> {
             Err(FunctionContainerError::FailedToResolve) => return,
         };
 
-        self.add_container_member(container, name, symbol);
-        if let Some(function) = self.get_mut(id).and_then(|data| data.imp.as_mut()) {
+        self.add_container_member(container, name, id);
+        if let Some(function) = self.get_mut(function_id).and_then(|data| data.imp.as_mut()) {
             function.container = container;
         }
     }
 
     fn analyse_enum(&mut self, env: &mut Env, stmt: &EnumStatement) {
-        let id = EnumId::new(self.file, self.arena.alloc(EnumData::default()));
+        let function_id = EnumId::new(self.file, self.arena.alloc(EnumData::default()));
 
         if let Some((name_range, name)) = get_name(stmt) {
-            let typ = Type::Enum(id);
-
-            let symbol = self.symbol_with_info(
-                env,
-                stmt,
-                SymbolKind::Constant,
-                name.clone(),
+            let symbol = Symbol {
+                name: name.clone(),
                 name_range,
-                SymbolFlags::CONST,
-                typ.clone(),
-                Some((
-                    TypeWithRange(typ, stmt.syntax().text_range()),
-                    CheckTypeSource::Variable,
-                )),
-            );
+                node: SyntaxNodePtr::new(stmt.syntax()),
+                kind: SymbolKind::Constant,
+                ty: Type::Enum(function_id),
+                explicit: false,
+                description: None,
+                flags: SymbolFlags::CONST,
+            };
 
-            self.arena[id.idx()].symbol = Some(symbol);
+            let id = if let Some(doc) = stmt.doc() {
+                let ty = TypeWithRange(symbol.ty.clone(), stmt.syntax().text_range());
+                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            } else {
+                self.symbol(env, symbol)
+            };
 
-            insert_symbol(&mut self.arena[self.const_table].members, name, symbol);
+            self.arena[function_id.idx()].symbol = Some(id);
+            insert_symbol(&mut self.arena[self.const_table].members, name, id);
         }
 
         let save_symbol = self.container;
-        self.container = Container::Enum(id);
+        self.container = Container::Enum(function_id);
         let mut value = 0;
         for property in stmt.members() {
-            if !self.collect_enum_property(env, &property, value) {
+            if !self.analyse_enum_property(env, &property, value) {
                 value += 1;
             }
         }
@@ -4020,41 +4060,49 @@ impl<'db> Analyser<'db> {
         if let Some(key) = stmt.key()
             && let Some((name_range, name)) = get_name(&key)
         {
-            let symbol = self.symbol_with_info(
-                env,
-                &key,
-                SymbolKind::Local(LocalKind::Variable),
-                name.clone(),
+            let symbol = Symbol {
+                name: name.clone(),
                 name_range,
-                SymbolFlags::default(),
-                key_type.clone(),
-                Some((
-                    TypeWithRange(key_type, key.syntax().text_range()),
-                    CheckTypeSource::Variable,
-                )),
-            );
+                node: SyntaxNodePtr::new(key.syntax()),
+                kind: SymbolKind::Local(LocalKind::Variable),
+                ty: key_type,
+                explicit: false,
+                description: None,
+                flags: SymbolFlags::empty(),
+            };
 
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
+            let id = if let Some(doc) = key.doc() {
+                let ty = TypeWithRange(symbol.ty.clone(), key.syntax().text_range());
+                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            } else {
+                self.symbol(env, symbol)
+            };
+
+            insert_symbol(&mut self.current_scope().locals, name, id);
         }
 
         if let Some(value) = stmt.value()
             && let Some((name_range, name)) = get_name(&value)
         {
-            let symbol = self.symbol_with_info(
-                env,
-                &value,
-                SymbolKind::Local(LocalKind::Variable),
-                name.clone(),
+            let symbol = Symbol {
+                name: name.clone(),
                 name_range,
-                SymbolFlags::default(),
-                value_type.clone(),
-                Some((
-                    TypeWithRange(value_type, value.syntax().text_range()),
-                    CheckTypeSource::Variable,
-                )),
-            );
+                node: SyntaxNodePtr::new(value.syntax()),
+                kind: SymbolKind::Local(LocalKind::Variable),
+                ty: value_type,
+                explicit: false,
+                description: None,
+                flags: SymbolFlags::empty(),
+            };
 
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
+            let id = if let Some(doc) = value.doc() {
+                let ty = TypeWithRange(symbol.ty.clone(), value.syntax().text_range());
+                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            } else {
+                self.symbol(env, symbol)
+            };
+
+            insert_symbol(&mut self.current_scope().locals, name, id);
         }
 
         self.run_loop(env, |this, head| {
@@ -4089,7 +4137,7 @@ impl<'db> Analyser<'db> {
         if let Some(init) = s.initialiser() {
             match init.kind() {
                 Some(ForInitialiserKind::LocalVariableDeclaration(d)) => {
-                    self.analyse_local(env, &d);
+                    self.analyse_local_statement(env, &d);
                 }
                 Some(ForInitialiserKind::LocalFunctionDeclaration(f)) => {
                     self.analyse_local_function(env, &f);
@@ -4220,22 +4268,25 @@ impl<'db> Analyser<'db> {
         if let Some(binding) = cc.binding()
             && let Some((name_range, name)) = get_name(&binding)
         {
-            let ty = Type::STRING.add_any();
-            let symbol = self.symbol_with_info(
-                env,
-                &binding,
-                SymbolKind::Local(LocalKind::Exception),
-                name.clone(),
+            let symbol = Symbol {
+                name: name.clone(),
                 name_range,
-                SymbolFlags::default(),
-                ty.clone(),
-                Some((
-                    TypeWithRange(ty, binding.syntax().text_range()),
-                    CheckTypeSource::Variable,
-                )),
-            );
+                node: SyntaxNodePtr::new(binding.syntax()),
+                kind: SymbolKind::Local(LocalKind::Exception),
+                ty: Type::STRING.add_any(),
+                explicit: false,
+                description: None,
+                flags: SymbolFlags::empty(),
+            };
 
-            insert_symbol(&mut self.current_scope().locals, name, symbol);
+            let id = if let Some(doc) = binding.doc() {
+                let ty = TypeWithRange(symbol.ty.clone(), binding.syntax().text_range());
+                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            } else {
+                self.symbol(env, symbol)
+            };
+
+            insert_symbol(&mut self.current_scope().locals, name, id);
         }
         if let Some(st) = cc.body() {
             self.analyse_stmt(&mut catch_env, &st);
@@ -4640,7 +4691,7 @@ impl<'db> Analyser<'db> {
         let save_symbol = self.container;
         self.container = Container::Table(table);
         for member in expr.members() {
-            self.collect_table_member(env, &member);
+            self.analyse_table_member(env, &member);
         }
         self.container = save_symbol;
 
@@ -4653,7 +4704,7 @@ impl<'db> Analyser<'db> {
         let save_symbol = self.container;
         self.container = Container::Class(class);
         for member in expr.members() {
-            self.collect_class_member(env, &member);
+            self.analyse_class_member(env, &member);
         }
         self.container = save_symbol;
 
@@ -5269,25 +5320,38 @@ impl<'db> Analyser<'db> {
                     return;
                 }
 
-                let typ = value.0.clone();
-                let symbol = self.symbol_with_info(
-                    env,
-                    expr,
-                    SymbolKind::Property { show_inlay_hint },
-                    new_key.clone(),
+                let typ = value.0.add_any();
+
+                let symbol = Symbol {
+                    name: new_key.clone(),
                     name_range,
-                    SymbolFlags::default(),
-                    typ.clone(),
-                    Some((value, CheckTypeSource::Variable)),
-                );
+                    node: SyntaxNodePtr::new(expr.syntax()),
+                    kind: SymbolKind::Property { show_inlay_hint },
+                    ty: value.0.add_any(),
+                    explicit: false,
+                    description: None,
+                    flags: SymbolFlags::empty(),
+                };
+
+                let id = if let Some(doc) = expr.doc() {
+                    let ty = TypeWithRange(symbol.ty.clone(), expr.syntax().text_range());
+                    self.symbol_with_comment(
+                        env,
+                        symbol,
+                        &doc,
+                        Some((ty, CheckTypeSource::Variable)),
+                    )
+                } else {
+                    self.symbol(env, symbol)
+                };
 
                 self.range_to_type
-                    .insert(expr_range, self.symbol_value(env, symbol));
+                    .insert(expr_range, self.symbol_value(env, id));
 
-                self.set_symbol(&typ, symbol);
+                self.set_symbol(&typ, id);
 
                 if let NewSlotResult::CanAdd(container) = result {
-                    self.add_container_member(container, new_key, symbol);
+                    self.add_container_member(container, new_key, id);
 
                     if is_literal
                         && let Ok(id) = typ.to_function()
@@ -5331,28 +5395,41 @@ impl<'db> Analyser<'db> {
                     }
 
                     let name = self.get(symbol).name.clone();
-                    let typ = value.0.clone();
-                    let symbol = self.symbol_with_info(
-                        env,
-                        expr,
-                        SymbolKind::Property { show_inlay_hint },
-                        name.clone(),
+                    let symbol = Symbol {
+                        name: name.clone(),
                         name_range,
-                        SymbolFlags::default(),
-                        typ.clone(),
-                        Some((value, CheckTypeSource::Variable)),
-                    );
+                        node: SyntaxNodePtr::new(expr.syntax()),
+                        kind: SymbolKind::Property { show_inlay_hint },
+                        ty: value.0.add_any(),
+                        explicit: false,
+                        description: None,
+                        flags: SymbolFlags::empty(),
+                    };
+
+                    let ty = symbol.ty.clone();
+
+                    let id = if let Some(doc) = expr.doc() {
+                        let ty = TypeWithRange(symbol.ty.clone(), expr.syntax().text_range());
+                        self.symbol_with_comment(
+                            env,
+                            symbol,
+                            &doc,
+                            Some((ty, CheckTypeSource::Variable)),
+                        )
+                    } else {
+                        self.symbol(env, symbol)
+                    };
 
                     self.range_to_type
-                        .insert(expr_range, self.symbol_value(env, symbol));
+                        .insert(expr_range, self.symbol_value(env, id));
 
-                    self.set_symbol(&typ, symbol);
+                    self.set_symbol(&ty, id);
 
                     if let NewSlotResult::CanAdd(container) = result {
-                        self.add_container_member(container, name, symbol);
+                        self.add_container_member(container, name, id);
 
                         if is_literal
-                            && let Ok(id) = typ.to_function()
+                            && let Ok(id) = ty.to_function()
                             && let Some(function) = self.get_mut(id)
                             && let Some(imp) = function.imp.as_mut()
                         {

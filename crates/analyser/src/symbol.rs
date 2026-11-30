@@ -9,9 +9,10 @@ pub struct Symbol {
     pub name: Box<str>,
     pub name_range: TextRange,
     pub node: SyntaxNodePtr,
-    pub ty: Type,
-    pub explicit: bool,
     pub kind: SymbolKind,
+    pub ty: Type,
+    // These only come from the doc comments
+    pub explicit: bool,
     pub description: Option<String>,
     pub flags: SymbolFlags,
 }
