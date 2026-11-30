@@ -921,36 +921,25 @@ pub trait Analysable {
 
     fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
         match primitive {
-            Primitive::Instance(id) => {
-                if let Some(id) = id
-                    && let Some(symbol) = self.get(*id).symbol
-                {
+            Primitive::Instance(Some(id)) => {
+                if let Some(symbol) = self.get(*id).symbol {
                     self.get(symbol).name.clone()
                 } else {
                     "instance".into()
                 }
             }
-            Primitive::Array(kind) => {
-                let Some(id) = kind else {
-                    return "array".into();
-                };
+            Primitive::Array(Some(id)) => {
+                let ty = &self.get(*id).kind;
 
-                let kind = &self.get(*id).kind;
-
-                if *kind == Type::ANY {
+                if *ty == Type::ANY {
                     return "array".into();
                 }
 
-                format!("[{}]", self.type_to_str(kind)).into_boxed_str()
+                format!("[{}]", self.type_to_str(ty)).into_boxed_str()
             }
-            Primitive::Function(id) => {
-                let Some(id) = *id else {
-                    return "function".into();
-                };
-
-                self.function_markdown(FunctionMarkdown::Anonymous, id)
-                    .into_boxed_str()
-            }
+            Primitive::Function(Some(id)) => self
+                .function_markdown(FunctionMarkdown::Anonymous, *id)
+                .into_boxed_str(),
             _ => self.primitive_to_str_generic(primitive).into(),
         }
     }

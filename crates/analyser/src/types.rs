@@ -477,10 +477,10 @@ fn merge_primitives(left: Primitive, right: Primitive) -> Option<Primitive> {
             literal: None,
         },
 
-        // (Primitive::Instance(Some(left_id)), Primitive::Instance(Some(right_id))) => {
-        //     return (left_id == right_id).then_some(left);
-        // }
-        (Primitive::Instance(_), Primitive::Instance(_)) => Primitive::Instance(None),
+        (Primitive::Instance(Some(left_id)), Primitive::Instance(Some(right_id))) => {
+            return (left_id == right_id).then_some(left);
+        }
+        // (Primitive::Instance(_), Primitive::Instance(_)) => Primitive::Instance(None),
         (Primitive::Table(_), Primitive::Table(_)) => Primitive::Table(None),
         (Primitive::Class(_), Primitive::Class(_)) => Primitive::Class(None),
         (Primitive::Array(_), Primitive::Array(_)) => Primitive::Array(None),
