@@ -166,12 +166,12 @@ pub fn can_use_identifier(name: &str) -> bool {
         return false;
     }
 
-    if !first.is_ascii_alphabetic() && first != '_' {
+    if !first.is_ascii_alphabetic() {
         return false;
     }
 
     for char in chars {
-        if !char.is_alphanumeric() && char != '_' {
+        if !char.is_alphanumeric() {
             return false;
         }
     }
