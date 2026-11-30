@@ -147,23 +147,31 @@ impl TryFrom<&Type> for Primitive {
     }
 }
 
-pub const fn primitive_to_str_generic(primitive: &Primitive) -> &str {
-    match primitive {
-        Primitive::Any => "any",
-        Primitive::Integer(_) => "integer",
-        Primitive::Float(_) => "float",
-        Primitive::String { .. } => "string",
-        Primitive::Bool(_) => "bool",
-        Primitive::Null => "null",
-        Primitive::Instance(_) => "instance",
-        Primitive::Array(_) => "array",
-        Primitive::Table(_) => "table",
-        Primitive::Class(_) => "class",
-        Primitive::Function(_) => "function",
-        Primitive::Generator(_) => "generator",
-        Primitive::Thread(_) => "thread",
-        Primitive::Weakref => "weakref",
-        Primitive::This => "this",
+impl Primitive {
+    const fn order(&self) -> u8 {
+        match self {
+            Self::Any => 0,
+
+            Self::Bool(_) => 10,
+            Self::Integer(_) => 11,
+            Self::Float(_) => 12,
+            Self::String { .. } => 13,
+
+            Self::Array(_) => 20,
+            Self::Table(_) => 21,
+
+            Self::Class(_) => 30,
+            Self::Instance(_) => 31,
+
+            Self::Function(_) => 40,
+            Self::Generator(_) => 41,
+            Self::Thread(_) => 42,
+
+            Self::Weakref => 50,
+            Self::This => 51,
+
+            Self::Null => 255,
+        }
     }
 }
 
@@ -473,6 +481,7 @@ fn type_from_primitives(primitives: impl IntoIterator<Item = Primitive>) -> Type
     for prim in primitives {
         insert_primitive(&mut merged, prim);
     }
+    merged.sort_unstable_by_key(|p| p.order());
     match merged.as_slice() {
         // [] => Type::Never,
         [] => Type::ANY,
@@ -511,4 +520,24 @@ fn merge_primitives(left: Primitive, right: Primitive) -> Option<Primitive> {
             return None;
         }
     })
+}
+
+pub const fn primitive_to_str_generic(primitive: &Primitive) -> &str {
+    match primitive {
+        Primitive::Any => "any",
+        Primitive::Integer(_) => "integer",
+        Primitive::Float(_) => "float",
+        Primitive::String { .. } => "string",
+        Primitive::Bool(_) => "bool",
+        Primitive::Null => "null",
+        Primitive::Instance(_) => "instance",
+        Primitive::Array(_) => "array",
+        Primitive::Table(_) => "table",
+        Primitive::Class(_) => "class",
+        Primitive::Function(_) => "function",
+        Primitive::Generator(_) => "generator",
+        Primitive::Thread(_) => "thread",
+        Primitive::Weakref => "weakref",
+        Primitive::This => "this",
+    }
 }
