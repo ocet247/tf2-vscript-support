@@ -287,9 +287,8 @@ pub trait Analysable {
 
     fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
         typ.find(|p| match p {
-            Primitive::Class(id) => {
-                let Some(member) =
-                    self.find_member_id(Container::Class(id?), "constructor", offset)
+            Primitive::Class(Some(id)) => {
+                let Some(member) = self.find_member_id(Container::Class(id), "constructor", offset)
                 else {
                     return Some(FunctionIdResolution::DefaultConstructor);
                 };
@@ -297,9 +296,9 @@ pub trait Analysable {
                 // TODO
                 self.to_function_id(&self.get(member).ty, offset)
             }
-            Primitive::Function(id) => Some(FunctionIdResolution::Function(id?)),
-            Primitive::Table(id) => {
-                let table = self.get(id?);
+            Primitive::Function(Some(id)) => Some(FunctionIdResolution::Function(id)),
+            Primitive::Table(Some(id)) => {
+                let table = self.get(id);
                 let delegate_idx = table.delegate?;
 
                 let member =
@@ -307,8 +306,8 @@ pub trait Analysable {
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
-            Primitive::Instance(id) => {
-                let member = self.find_member_id(Container::Instance(id?), "_call", offset)?;
+            Primitive::Instance(Some(id)) => {
+                let member = self.find_member_id(Container::Instance(id), "_call", offset)?;
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
@@ -840,31 +839,29 @@ pub trait Analysable {
 
     fn type_to_symbol(&self, typ: &Type) -> Option<SymbolId> {
         typ.find_with_filter(
-            |prim| {
-                Some(match prim {
-                    Primitive::Instance(id) => {
-                        if let Some(id) = id
-                            && let Some(class_id) = self.get(id).symbol
-                        {
-                            class_id
-                        } else {
-                            instance_symbol(self.db())?
-                        }
+            |prim| match prim {
+                Primitive::Instance(id) => {
+                    if let Some(id) = id
+                        && let Some(class_id) = self.get(id).symbol
+                    {
+                        Some(class_id)
+                    } else {
+                        instance_symbol(self.db())
                     }
-                    Primitive::Integer(_) => integer_symbol(self.db())?,
-                    Primitive::Float(_) => float_symbol(self.db())?,
-                    Primitive::String { .. } => string_symbol(self.db())?,
-                    Primitive::Bool(_) => boolean_symbol(self.db())?,
-                    Primitive::Array(_) => array_symbol(self.db())?,
-                    Primitive::Table(_) => table_symbol(self.db())?,
-                    Primitive::Class(_) => class_symbol(self.db())?,
-                    Primitive::Function(_) => function_symbol(self.db())?,
-                    Primitive::Generator(_) => generator_symbol(self.db())?,
-                    Primitive::Thread(_) => thread_symbol(self.db())?,
-                    Primitive::Weakref => weakref_symbol(self.db())?,
-                    Primitive::Null => null_symbol(self.db())?,
-                    Primitive::Any | Primitive::This => return None,
-                })
+                }
+                Primitive::Integer(_) => integer_symbol(self.db()),
+                Primitive::Float(_) => float_symbol(self.db()),
+                Primitive::String { .. } => string_symbol(self.db()),
+                Primitive::Bool(_) => boolean_symbol(self.db()),
+                Primitive::Array(_) => array_symbol(self.db()),
+                Primitive::Table(_) => table_symbol(self.db()),
+                Primitive::Class(_) => class_symbol(self.db()),
+                Primitive::Function(_) => function_symbol(self.db()),
+                Primitive::Generator(_) => generator_symbol(self.db()),
+                Primitive::Thread(_) => thread_symbol(self.db()),
+                Primitive::Weakref => weakref_symbol(self.db()),
+                Primitive::Null => null_symbol(self.db()),
+                Primitive::Any | Primitive::This => None,
             },
             |prim| !matches!(prim, Primitive::Null),
         )
