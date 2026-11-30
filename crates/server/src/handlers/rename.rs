@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use analyser::{
-    Analysable, AnalysisHost, LocalKind, SymbolKind, VScriptDatabase, parse, token_name_range,
+    Analysable, AnalysisHost, LocalKind, SymbolKind, VScriptDatabase, can_use_identifier, parse,
+    token_name_range,
 };
 use db::file_iter;
 use lsp_types::{RenameParams, TextEdit, Url, WorkspaceEdit};
@@ -44,6 +45,12 @@ pub fn handle_rename<Db: VScriptDatabase>(
     let mut changes: HashMap<Url, Vec<TextEdit>> = HashMap::new();
 
     if matches!(host.get(symbol_id).kind, SymbolKind::Local(_)) {
+        if !can_use_identifier(&new_name) {
+            return Err(anyhow::format_err!(
+                "Name of local variables must only contain alphanumeric characters and no numbers at the start"
+            ));
+        }
+
         if let Some(ranges) = host.symbol_to_ranges().get(&symbol_id) {
             for &text_range in ranges {
                 let range = positions::range(line_idx, text_range).ok_or_else(|| {
@@ -73,9 +80,9 @@ pub fn handle_rename<Db: VScriptDatabase>(
             continue;
         }
 
-        let candidate_analysis = AnalysisHost::new(db, candidate_file);
+        let candidate_host = AnalysisHost::new(db, candidate_file);
 
-        let Some(ranges) = candidate_analysis.symbol_to_ranges().get(&symbol_id) else {
+        let Some(ranges) = candidate_host.symbol_to_ranges().get(&symbol_id) else {
             continue;
         };
 
