@@ -28,6 +28,7 @@ use crate::{
     function::FunctionImpl,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     table::TableData,
+    types::primitive_to_str_generic,
 };
 
 pub use arena::{ArenaId, Container, FunctionId, ScopeId, SymbolId};
@@ -122,6 +123,27 @@ pub enum FunctionMarkdown<'a> {
     Full(&'a str),
     OnlyTypes,
     Anonymous,
+}
+
+bitflags::bitflags! {
+    #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+    pub struct TypeFormatFlags: u8 {
+        const INTEGER_LITERAL    = 1 << 0;
+        const FLOAT_LITERAL      = 1 << 1;
+        const BOOL_LITERAL       = 1 << 2;
+        const STRING_LITERAL     = 1 << 3;
+        const INSTANCE_NAME      = 1 << 4;
+        const ARRAY_ELEMENT_TYPE = 1 << 5;
+        const FUNCTION_SIGNATURE = 1 << 6;
+    }
+}
+
+impl TypeFormatFlags {
+    pub const NO_LITERALS_AND_FUNCTIONS: Self = Self::INSTANCE_NAME.union(Self::ARRAY_ELEMENT_TYPE);
+
+    pub const NO_LITERALS: Self = Self::INSTANCE_NAME
+        .union(Self::ARRAY_ELEMENT_TYPE)
+        .union(Self::FUNCTION_SIGNATURE);
 }
 
 #[must_use]
@@ -856,124 +878,69 @@ pub trait Analysable {
         self.range_to_type().get(&text_range).cloned()
     }
 
-    fn primitive_to_str_generic(&self, primitive: &Primitive) -> &'static str {
+    fn primitive_to_str(&self, primitive: &Primitive, expand: TypeFormatFlags) -> Box<str> {
         match primitive {
-            Primitive::Any => "any",
-            Primitive::Integer(_) => "integer",
-            Primitive::Float(_) => "float",
-            Primitive::String { .. } => "string",
-            Primitive::Bool(_) => "bool",
-            Primitive::Null => "null",
-            Primitive::Instance(_) => "instance",
-            Primitive::Array(_) => "array",
-            Primitive::Table(_) => "table",
-            Primitive::Class(_) => "class",
-            Primitive::Function(_) => "function",
-            Primitive::Generator(_) => "generator",
-            Primitive::Thread(_) => "thread",
-            Primitive::Weakref => "weakref",
-            Primitive::This => "this",
-        }
-    }
+            Primitive::Integer(Some(v)) if expand.contains(TypeFormatFlags::INTEGER_LITERAL) => {
+                v.to_string().into()
+            }
 
-    fn primitive_to_str_exact(&self, primitive: &Primitive) -> Box<str> {
-        match primitive {
-            Primitive::Integer(Some(v)) => v.to_string().into(),
-            Primitive::Float(Some(v)) => format!("{v:?}").into(),
-            Primitive::Bool(Some(v)) => v.to_string().into(),
+            Primitive::Float(Some(v)) if expand.contains(TypeFormatFlags::FLOAT_LITERAL) => {
+                format!("{v:?}").into()
+            }
+
+            Primitive::Bool(Some(v)) if expand.contains(TypeFormatFlags::BOOL_LITERAL) => {
+                v.to_string().into()
+            }
+
             Primitive::String {
                 literal: Some(literal),
                 ..
-            } => format!("\"{}\"", self.get(*literal).text).into(),
-            Primitive::Instance(id) => {
-                if let Some(id) = id
-                    && let Some(symbol) = self.get(*id).symbol
-                {
-                    self.get(symbol).name.clone()
-                } else {
-                    "instance".into()
-                }
+            } if expand.contains(TypeFormatFlags::STRING_LITERAL) => {
+                format!("\"{}\"", self.get(*literal).text).into()
             }
-            Primitive::Array(kind) => {
-                let Some(id) = kind else {
-                    return "array".into();
-                };
 
-                let kind = &self.get(*id).kind;
-
-                if *kind == Type::ANY {
-                    return "array".into();
-                }
-
-                format!("[{}]", self.type_to_str_exact(kind)).into_boxed_str()
-            }
-            Primitive::Function(id) => {
-                let Some(id) = *id else {
-                    return "function".into();
-                };
-
-                self.function_markdown(FunctionMarkdown::Anonymous, id)
-                    .into_boxed_str()
-            }
-            _ => self.primitive_to_str_generic(primitive).into(),
-        }
-    }
-
-    fn primitive_to_str(&self, primitive: &Primitive) -> Box<str> {
-        match primitive {
-            Primitive::Instance(Some(id)) => {
+            Primitive::Instance(Some(id)) if expand.contains(TypeFormatFlags::INSTANCE_NAME) => {
                 if let Some(symbol) = self.get(*id).symbol {
                     self.get(symbol).name.clone()
                 } else {
                     "instance".into()
                 }
             }
-            Primitive::Array(Some(id)) => {
+
+            Primitive::Array(Some(id)) if expand.contains(TypeFormatFlags::ARRAY_ELEMENT_TYPE) => {
                 let ty = &self.get(*id).kind;
 
                 if *ty == Type::ANY {
                     return "array".into();
                 }
 
-                format!("[{}]", self.type_to_str(ty)).into_boxed_str()
+                format!("[{}]", self.type_to_str(ty, expand)).into_boxed_str()
             }
-            Primitive::Function(Some(id)) => self
-                .function_markdown(FunctionMarkdown::Anonymous, *id)
-                .into_boxed_str(),
-            _ => self.primitive_to_str_generic(primitive).into(),
+
+            Primitive::Function(Some(id))
+                if expand.contains(TypeFormatFlags::FUNCTION_SIGNATURE) =>
+            {
+                self.function_markdown(FunctionMarkdown::Anonymous, *id)
+                    .into_boxed_str()
+            }
+            _ => primitive_to_str_generic(primitive).into(),
         }
     }
 
-    fn type_to_str_impl(
-        &self,
-        typ: &Type,
-        prim_to_str: impl Fn(&Primitive) -> Box<str>,
-    ) -> Box<str> {
+    fn type_to_str(&self, typ: &Type, expand: TypeFormatFlags) -> Box<str> {
         match typ {
             Type::Never => "never".into(),
             Type::Enum(_) => "enum".into(),
-            Type::Primitive(prim) => prim_to_str(prim),
+            Type::Primitive(prim) => self.primitive_to_str(prim, expand),
             Type::Union(id) => id
                 .primitives
                 .iter()
                 .filter(|prim| **prim != Primitive::Any)
-                .map(prim_to_str)
+                .map(|p| self.primitive_to_str(p, expand))
                 .collect::<Vec<_>>()
                 .join("|")
                 .into_boxed_str(),
         }
-    }
-
-    fn type_to_str_generic(&self, typ: &Type) -> Box<str> {
-        self.type_to_str_impl(typ, |prim| self.primitive_to_str_generic(prim).into())
-    }
-
-    fn type_to_str_exact(&self, typ: &Type) -> Box<str> {
-        self.type_to_str_impl(typ, |prim| self.primitive_to_str_exact(prim))
-    }
-
-    fn type_to_str(&self, typ: &Type) -> Box<str> {
-        self.type_to_str_impl(typ, |prim| self.primitive_to_str(prim))
     }
 
     #[must_use]
@@ -983,7 +950,9 @@ pub trait Analysable {
             Ok(Primitive::Function(Some(id))) => {
                 self.function_markdown(FunctionMarkdown::OnlyTypes, id)
             }
-            _ => self.type_to_str(typ).into_string(),
+            _ => self
+                .type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                .into_string(),
         }
     }
 
@@ -1020,7 +989,11 @@ pub trait Analysable {
             str.push_str(" {\n");
 
             for (name, typ) in members.into_iter().take(MARKDOWN_MEMBER_LIMIT) {
-                let _ = writeln!(str, "\t{name}: {},", self.type_to_str(typ));
+                let _ = writeln!(
+                    str,
+                    "\t{name}: {},",
+                    self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                );
             }
 
             if total > MARKDOWN_MEMBER_LIMIT {
@@ -1075,7 +1048,7 @@ pub trait Analysable {
                         finish(&mut str);
                         return str;
                     }
-                    _ => self.type_to_str_exact(&ty),
+                    _ => self.type_to_str(&ty, TypeFormatFlags::all()),
                 };
 
                 let _ = write!(&mut str, "const {name}: {type_text}");
@@ -1105,11 +1078,12 @@ pub trait Analysable {
                 }
             }
             _ => {
-                let repr = if s.ty == ty {
-                    self.type_to_str(&ty)
+                let flags = if s.ty == ty {
+                    TypeFormatFlags::NO_LITERALS
                 } else {
-                    self.type_to_str_exact(&ty)
+                    TypeFormatFlags::all()
                 };
+                let repr = self.type_to_str(&ty, flags);
                 let _ = write!(str, "{name}: {repr}");
             }
         }
@@ -1139,7 +1113,7 @@ pub trait Analysable {
             let param = self.get(param_id);
             match kind {
                 FunctionMarkdown::OnlyTypes => {
-                    label.push_str(&self.type_to_str(&param.ty));
+                    label.push_str(&self.type_to_str(&param.ty, TypeFormatFlags::NO_LITERALS));
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
                     label.push_str(&param.name);
@@ -1148,7 +1122,11 @@ pub trait Analysable {
                     {
                         label.push('?');
                     }
-                    let _ = write!(label, ": {}", self.type_to_str(&param.ty));
+                    let _ = write!(
+                        label,
+                        ": {}",
+                        self.type_to_str(&param.ty, TypeFormatFlags::NO_LITERALS)
+                    );
                 }
             }
         }
@@ -1162,7 +1140,9 @@ pub trait Analysable {
                     label.push_str("...");
                     let symbol = self.get(id);
                     if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
-                        label.push_str(&self.type_to_str(&self.get(*id).kind));
+                        label.push_str(
+                            &self.type_to_str(&self.get(*id).kind, TypeFormatFlags::NO_LITERALS),
+                        );
                     }
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
@@ -1171,7 +1151,11 @@ pub trait Analysable {
                     if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
                         let typ = &self.get(*id).kind;
 
-                        let _ = write!(label, ": {}", self.type_to_str(typ));
+                        let _ = write!(
+                            label,
+                            ": {}",
+                            self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                        );
                     }
                 }
             }
@@ -1186,11 +1170,19 @@ pub trait Analysable {
         match &func.back {
             FunctionBack::Return(typ) => {
                 if *typ != Type::NULL {
-                    let _ = write!(label, " -> {}", self.type_to_str(typ));
+                    let _ = write!(
+                        label,
+                        " -> {}",
+                        self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                    );
                 }
             }
             FunctionBack::Yield(typ) => {
-                let _ = write!(label, " ~> {}", self.type_to_str(typ));
+                let _ = write!(
+                    label,
+                    " ~> {}",
+                    self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                );
             }
         }
 

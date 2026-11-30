@@ -2,7 +2,7 @@ use ::line_index::LineIndex;
 use analyser::{
     Analysable, AnalysisHost, DisplayType, FindSymbol, FunctionBack, FunctionId, HasTypeFlags,
     ImportMembers, ParamsState, Primitive, ScopeId, StringKind, Symbol, SymbolFlags, SymbolKind,
-    Type, TypeFlags, VScriptDatabase, can_use_identifier, parse,
+    Type, TypeFlags, TypeFormatFlags, VScriptDatabase, can_use_identifier, parse,
 };
 use lsp_types::{
     Command, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionParams,
@@ -1300,7 +1300,10 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "\n * @type {{${{1:{}}}}}",
-            host.type_to_str(typ.null_to_any()),
+            host.type_to_str(
+                typ.null_to_any(),
+                TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS
+            ),
         );
         let mut stop_idx = 1u16;
         let func = host.get(id);
@@ -1313,7 +1316,7 @@ fn completion_doc_auto_generated(
             let _ = write!(
                 text,
                 "\n * @param {{${{{stop_idx}:{}}}}} {}",
-                host.type_to_str(symbol.ty.null_to_any()),
+                host.type_to_str(symbol.ty.null_to_any(), TypeFormatFlags::NO_LITERALS),
                 symbol.name
             );
         }
@@ -1326,7 +1329,7 @@ fn completion_doc_auto_generated(
                     let _ = write!(
                         text,
                         "\n * @returns {{${{{stop_idx}:{}}}}}",
-                        host.type_to_str(typ.null_to_any())
+                        host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS)
                     );
                 }
             }
@@ -1336,7 +1339,7 @@ fn completion_doc_auto_generated(
                 let _ = write!(
                     text,
                     "\n * @yields {{${{{stop_idx}:{}}}}}",
-                    host.type_to_str(typ.null_to_any())
+                    host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS)
                 );
             }
         }
@@ -1347,7 +1350,7 @@ fn completion_doc_auto_generated(
             let _ = write!(
                 text,
                 "\n * @throws {{${{{stop_idx}:{}}}}}",
-                host.type_to_str(throws)
+                host.type_to_str(throws, TypeFormatFlags::all())
             );
         }
 
@@ -1356,7 +1359,7 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "@type {{${{1:{}}}}} */",
-            host.type_to_str(typ.null_to_any()),
+            host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS),
         );
     }
 

@@ -1,4 +1,6 @@
-use analyser::{Analysable, AnalysisHost, DisplayType, Symbol, SymbolFlags, VScriptDatabase};
+use analyser::{
+    Analysable, AnalysisHost, DisplayType, Symbol, SymbolFlags, TypeFormatFlags, VScriptDatabase,
+};
 use lsp_types::{
     DocumentSymbol, DocumentSymbolParams, DocumentSymbolResponse, SymbolKind as LspSymbolKind,
     SymbolTag,
@@ -66,7 +68,10 @@ pub fn handle_document_symbol<Db: VScriptDatabase>(
         #[allow(deprecated)]
         let doc_symbol = DocumentSymbol {
             name,
-            detail: Some(host.type_to_str(&symbol.ty).into_string()),
+            detail: Some(
+                host.type_to_str(&symbol.ty, TypeFormatFlags::NO_LITERALS)
+                    .into_string(),
+            ),
             kind,
             range,
             selection_range: name_range,

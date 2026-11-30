@@ -1,6 +1,6 @@
 use analyser::{
     Analysable, AnalysisHost, ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
-    Primitive, SymbolId, SymbolKind, Type, TypeFlags, VScriptDatabase, parse,
+    Primitive, SymbolId, SymbolKind, Type, TypeFlags, TypeFormatFlags, VScriptDatabase, parse,
 };
 use line_index::{LineIndex, TextRange};
 use lsp_types::{
@@ -119,7 +119,10 @@ fn type_hints(
                 }
 
                 let position = positions::range(line_idx, symbol.name_range)?.end;
-                let label_text = format!(": {}", host.type_to_str(&symbol.ty));
+                let label_text = format!(
+                    ": {}",
+                    host.type_to_str(&symbol.ty, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                );
                 let (label, tooltip) = if let Ok(id) = symbol.ty.to_instance()
                     && let Some(class_symbol_id) = host.get(id).symbol
                 {
@@ -407,10 +410,16 @@ fn return_value_hints(
                     return None;
                 }
 
-                format!("-> {}", host.type_to_str(typ))
+                format!(
+                    "-> {}",
+                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                )
             }
             FunctionBack::Yield(typ) => {
-                format!("~> {}", host.type_to_str(typ))
+                format!(
+                    "~> {}",
+                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                )
             }
         };
 

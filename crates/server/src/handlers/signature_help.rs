@@ -1,6 +1,6 @@
 use analyser::{
     Analysable, AnalysisHost, FunctionBack, FunctionIdResolution, ParamsState, Primitive, Type,
-    VScriptDatabase, parse, token_name_range,
+    TypeFormatFlags, VScriptDatabase, parse, token_name_range,
 };
 use lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
@@ -105,7 +105,11 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         {
             label.push('?');
         }
-        let _ = write!(label, ": {}", host.type_to_str(&param.ty));
+        let _ = write!(
+            label,
+            ": {}",
+            host.type_to_str(&param.ty, TypeFormatFlags::all())
+        );
 
         param_infos.push(ParameterInformation {
             label: ParameterLabel::LabelOffsets([
@@ -135,7 +139,11 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
 
         label.push_str("...vargv");
         if let Type::Primitive(Primitive::Array(Some(arr_id))) = &vararg.ty {
-            let _ = write!(label, ": {}", host.type_to_str(&host.get(*arr_id).kind));
+            let _ = write!(
+                label,
+                ": {}",
+                host.type_to_str(&host.get(*arr_id).kind, TypeFormatFlags::all())
+            );
         }
 
         param_infos.push(ParameterInformation {
@@ -160,11 +168,19 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
     match &func.back {
         FunctionBack::Return(typ) => {
             if *typ != Type::NULL {
-                let _ = write!(label, " -> {}", host.type_to_str(typ));
+                let _ = write!(
+                    label,
+                    " -> {}",
+                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                );
             }
         }
         FunctionBack::Yield(typ) => {
-            let _ = write!(label, " ~> {}", host.type_to_str(typ));
+            let _ = write!(
+                label,
+                " ~> {}",
+                host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+            );
         }
     }
 

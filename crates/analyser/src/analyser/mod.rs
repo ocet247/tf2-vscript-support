@@ -28,7 +28,7 @@ use string_literals::CLASSNAMES_TO_CLASSES;
 
 use crate::{
     Analysable, Analysis, Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionIdResolution,
-    ImportMembers,
+    ImportMembers, TypeFormatFlags,
     analyser::narrowing::remove_falsy_from_type,
     arena::{
         ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId, FunctionId, GeneratorId,
@@ -44,7 +44,9 @@ use crate::{
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
-    types::{HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags, Union},
+    types::{
+        HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags, Union, primitive_to_str_generic,
+    },
 };
 
 macro_rules! dispatch_union {
@@ -77,7 +79,7 @@ macro_rules! dispatch_union {
                     }
                 }
                 if merged.is_none() && union.is_strict() {
-                    $self.no_support(&$self.type_to_str(&$operand.0), $error_keyword, $operand.1);
+                    $self.no_support(&$self.type_to_str(&$operand.0, TypeFormatFlags::NO_LITERALS), $error_keyword, $operand.1);
                 }
                 merged
             }
@@ -632,7 +634,7 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Trying to inherit from '{}'",
-                            self.type_to_str_generic(&typ)
+                            self.type_to_str(&typ, TypeFormatFlags::empty())
                         ),
                         range: expr.syntax().text_range(),
                         ..Default::default()
@@ -820,7 +822,7 @@ impl<'db> Analyser<'db> {
         } else {
             format!(
                 "'{}' has no member named '{}'",
-                self.type_to_str_generic(obj),
+                self.type_to_str(obj, TypeFormatFlags::empty()),
                 member_name
             )
         };
@@ -1232,28 +1234,28 @@ impl<'db> Analyser<'db> {
         let message = |this: &Self| match source {
             CheckTypeSource::Variable => format!(
                 "Trying to assign a variable of type '{}' to '{}'",
-                this.type_to_str(doc_type),
-                this.type_to_str(other_type)
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
             ),
             CheckTypeSource::VarArgs | CheckTypeSource::Parameter => format!(
                 "Expected parameter of type '{}', but got '{}'",
-                this.type_to_str(doc_type),
-                this.type_to_str(other_type)
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
             ),
             CheckTypeSource::Return => format!(
                 "Trying to return a value of type '{}' in a function with declared return type of '{}'",
-                this.type_to_str(other_type),
-                this.type_to_str(doc_type),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
             CheckTypeSource::Throw => format!(
                 "Trying to throw a value of type '{}' in a function with declared throw type of '{}'",
-                this.type_to_str(other_type),
-                this.type_to_str(doc_type),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
             CheckTypeSource::Yield => format!(
                 "Trying to yield a value of type '{}' in a function with declared yield type of '{}'",
-                this.type_to_str(other_type),
-                this.type_to_str(doc_type),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
         };
 
@@ -1494,8 +1496,8 @@ impl<'db> Analyser<'db> {
                 message: format!(
                     "Parameter '{}' expects '{}', which is incompatible with the caller-provided '{}'",
                     act_name,
-                    self.type_to_str(&act_typ),
-                    self.type_to_str(&exp_typ),
+                    self.type_to_str(&act_typ, TypeFormatFlags::NO_LITERALS),
+                    self.type_to_str(&exp_typ, TypeFormatFlags::NO_LITERALS),
                 ),
                 range: self.get(act_param).name_range,
                 severity: DiagnosticSeverity::Warning,
@@ -1514,8 +1516,8 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Function returns '{}', which is incompatible with the expected return type '{}'",
-                            self.type_to_str(&act_ret),
-                            self.type_to_str(&exp_ret),
+                            self.type_to_str(&act_ret, TypeFormatFlags::NO_LITERALS),
+                            self.type_to_str(&exp_ret, TypeFormatFlags::NO_LITERALS),
                         ),
                         range: error_range,
                         severity: DiagnosticSeverity::Warning,
@@ -1528,8 +1530,8 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Generator yields '{}', which is incompatible with the expected yield type '{}'",
-                            self.type_to_str(&act_ret),
-                            self.type_to_str(&exp_ret),
+                            self.type_to_str(&act_ret, TypeFormatFlags::NO_LITERALS),
+                            self.type_to_str(&exp_ret, TypeFormatFlags::NO_LITERALS),
                         ),
                         range: error_range,
                         severity: DiagnosticSeverity::Warning,
@@ -1759,7 +1761,7 @@ impl<'db> Analyser<'db> {
                     self.find_member_id(Container::Instance(id), metamethod, range.start())
                 else {
                     if let Some(keyword) = error_keyword {
-                        let repr = self.primitive_to_str_exact(&callable);
+                        let repr = self.primitive_to_str(&callable, TypeFormatFlags::NO_LITERALS);
                         self.diagnostics.push(Diagnostic {
                             message: format!("'{repr}' does not support {keyword}: class has no '{metamethod}' metamethod"),
                             range,
@@ -1780,7 +1782,7 @@ impl<'db> Analyser<'db> {
             Primitive::Any => None,
             _ => {
                 if let Some(keyword) = error_keyword {
-                    self.no_support(self.primitive_to_str_generic(&callable), keyword, range);
+                    self.no_support(primitive_to_str_generic(&callable), keyword, range);
                 }
                 None
             }
@@ -1821,7 +1823,7 @@ impl<'db> Analyser<'db> {
                 }
                 if should_error && union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&operand.0),
+                        &self.type_to_str(&operand.0, TypeFormatFlags::empty()),
                         error_keyword,
                         operand.1,
                     );
@@ -1909,7 +1911,7 @@ impl<'db> Analyser<'db> {
 
                 if union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&operand.0),
+                        &self.type_to_str(&operand.0, TypeFormatFlags::empty()),
                         "new slot operator",
                         operand.1,
                     );
@@ -2036,14 +2038,18 @@ impl<'db> Analyser<'db> {
 
         if !operand_flags.intersects(TypeFlags::ARITHMETIC) {
             if should_error && !operand_flags.intersects(TypeFlags::ANY) {
-                self.no_support(self.primitive_to_str_generic(&operand), keyword, range);
+                self.no_support(primitive_to_str_generic(&operand), keyword, range);
             }
 
             if !with_flags.intersects(TypeFlags::ARITHMETIC)
                 && !with_flags.intersects(TypeFlags::ANY)
             {
                 if should_error {
-                    self.no_support(&self.type_to_str_generic(&with.0), keyword, with.1);
+                    self.no_support(
+                        &self.type_to_str(&with.0, TypeFormatFlags::empty()),
+                        keyword,
+                        with.1,
+                    );
                 }
                 return None;
             }
@@ -2092,8 +2098,8 @@ impl<'db> Analyser<'db> {
                 self.no_support(
                     &format!(
                         "{}' and '{}",
-                        self.primitive_to_str_generic(&operand),
-                        self.type_to_str_generic(&with.0)
+                        primitive_to_str_generic(&operand),
+                        self.type_to_str(&with.0, TypeFormatFlags::empty())
                     ),
                     keyword,
                     with.1,
@@ -2183,7 +2189,7 @@ impl<'db> Analyser<'db> {
                 }
                 if merged.is_none() && union.is_strict() {
                     self.no_support(
-                        &self.type_to_str_generic(&iterable.0),
+                        &self.type_to_str(&iterable.0, TypeFormatFlags::empty()),
                         "iterating",
                         iterable.1,
                     );
@@ -2413,7 +2419,7 @@ impl<'db> Analyser<'db> {
                         self.diagnostics.push(Diagnostic {
                             message: format!(
                                 "Trying to use '{}' as function's environment",
-                                self.type_to_str_generic(&typ)
+                                self.type_to_str(&typ, TypeFormatFlags::empty())
                             ),
                             range,
                             severity: DiagnosticSeverity::Warning,
@@ -2793,7 +2799,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Trying to use '{}' as function's environment",
-                    self.type_to_str_generic(&doc_type)
+                    self.type_to_str(&doc_type, TypeFormatFlags::empty())
                 ),
                 range: tag_type.syntax().text_range(),
                 severity: DiagnosticSeverity::Warning,
@@ -4924,8 +4930,8 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Trying to index into '{}' using '{}'",
-                            self.type_to_str_generic(&ot),
-                            self.type_to_str_generic(&typ)
+                            self.type_to_str(&ot, TypeFormatFlags::empty()),
+                            self.type_to_str(&typ, TypeFormatFlags::empty())
                         ),
                         range: index.syntax().text_range(),
                         severity: DiagnosticSeverity::Error,
@@ -5624,8 +5630,8 @@ impl<'db> Analyser<'db> {
                 self.diagnostics.push(Diagnostic {
                     message: format!(
                         "Trying to index into '{}' using '{}' (only integers are applicable)",
-                        self.type_to_str_generic(&right.0),
-                        self.type_to_str_generic(&with.0)
+                        self.type_to_str(&right.0, TypeFormatFlags::empty()),
+                        self.type_to_str(&with.0, TypeFormatFlags::empty())
                     ),
                     range: with.1,
                     severity: DiagnosticSeverity::Warning,
@@ -5635,7 +5641,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Indexing into '{}' will always return false",
-                    self.type_to_str_generic(&right.0)
+                    self.type_to_str(&right.0, TypeFormatFlags::empty())
                 ),
                 range: right.1,
                 severity: DiagnosticSeverity::Warning,
@@ -5653,7 +5659,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Using '{}' as left-hand side of 'instanceof' operator (only 'instance' is applicable)",
-                    self.type_to_str_generic(&left.0)
+                    self.type_to_str(&left.0, TypeFormatFlags::empty())
                 ),
                 range: left.1,
                 ..Default::default()
@@ -5666,7 +5672,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Using '{}' as right-hand side of 'instanceof' operator (only 'class' is applicable)",
-                    self.type_to_str_generic(&right.0)
+                    self.type_to_str(&right.0, TypeFormatFlags::empty())
                 ),
                 range: right.1,
                 ..Default::default()
@@ -5691,7 +5697,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "'{}' does not support comparison",
-                    self.type_to_str_generic(&comparable.0),
+                    self.type_to_str(&comparable.0, TypeFormatFlags::empty()),
                 ),
                 range: comparable.1,
                 ..Default::default()
@@ -5774,8 +5780,8 @@ impl<'db> Analyser<'db> {
         self.diagnostics.push(Diagnostic {
             message: format!(
                 "'{}' does not support comparison with '{}'",
-                self.type_to_str_generic(&left.0),
-                self.type_to_str_generic(&right.0)
+                self.type_to_str(&left.0, TypeFormatFlags::empty()),
+                self.type_to_str(&right.0, TypeFormatFlags::empty())
             ),
             range: right.1,
             ..Default::default()
@@ -5793,7 +5799,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "'{}' does not support bitwise operations",
-                    self.type_to_str_generic(&operand.0),
+                    self.type_to_str(&operand.0, TypeFormatFlags::empty()),
                 ),
                 range: operand.1,
                 ..Default::default()
@@ -5959,8 +5965,8 @@ impl<'db> Analyser<'db> {
                         self.diagnostics.push(Diagnostic {
                             message: format!(
                                 "Trying to index into '{}' using '{}'",
-                                self.type_to_str_generic(&parent),
-                                self.type_to_str_generic(&name.0)
+                                self.type_to_str(&parent, TypeFormatFlags::empty()),
+                                self.type_to_str(&name.0, TypeFormatFlags::empty())
                             ),
                             range: expr_range,
                             severity: DiagnosticSeverity::Error,
@@ -6404,7 +6410,7 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Type '{}' cannot receive new members",
-                            self.type_to_str_generic(&expr.0)
+                            self.type_to_str(&expr.0, TypeFormatFlags::empty())
                         ),
                         range: expr.1,
                         severity: DiagnosticSeverity::Warning,
@@ -6439,7 +6445,7 @@ impl<'db> Analyser<'db> {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Type '{}' cannot receive new members",
-                    self.type_to_str_generic(&expr.0)
+                    self.type_to_str(&expr.0, TypeFormatFlags::empty())
                 ),
                 range: expr.1,
                 severity: DiagnosticSeverity::Warning,

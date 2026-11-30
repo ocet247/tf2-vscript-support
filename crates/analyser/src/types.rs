@@ -147,6 +147,26 @@ impl TryFrom<&Type> for Primitive {
     }
 }
 
+pub const fn primitive_to_str_generic(primitive: &Primitive) -> &str {
+    match primitive {
+        Primitive::Any => "any",
+        Primitive::Integer(_) => "integer",
+        Primitive::Float(_) => "float",
+        Primitive::String { .. } => "string",
+        Primitive::Bool(_) => "bool",
+        Primitive::Null => "null",
+        Primitive::Instance(_) => "instance",
+        Primitive::Array(_) => "array",
+        Primitive::Table(_) => "table",
+        Primitive::Class(_) => "class",
+        Primitive::Function(_) => "function",
+        Primitive::Generator(_) => "generator",
+        Primitive::Thread(_) => "thread",
+        Primitive::Weakref => "weakref",
+        Primitive::This => "this",
+    }
+}
+
 pub enum ToPrimitiveError {
     WrongType,
     WrongTypeWithAny,
