@@ -837,12 +837,15 @@ pub trait Analysable {
         last
     }
 
-    fn type_to_symbol(&self, typ: &Type) -> Option<SymbolId> {
-        typ.find_with_filter(
-            |prim| match prim {
+    fn type_to_symbols(&self, typ: &Type) -> Vec<SymbolId> {
+        let primitives = typ.primitives();
+        let has_multiple_types = primitives.len() > 1;
+        primitives
+            .iter()
+            .filter_map(|prim| match prim {
                 Primitive::Instance(id) => {
                     if let Some(id) = id
-                        && let Some(class_id) = self.get(id).symbol
+                        && let Some(class_id) = self.get(*id).symbol
                     {
                         Some(class_id)
                     } else {
@@ -860,11 +863,10 @@ pub trait Analysable {
                 Primitive::Generator(_) => generator_symbol(self.db()),
                 Primitive::Thread(_) => thread_symbol(self.db()),
                 Primitive::Weakref => weakref_symbol(self.db()),
-                Primitive::Null => null_symbol(self.db()),
-                Primitive::Any | Primitive::This => None,
-            },
-            |prim| !matches!(prim, Primitive::Null),
-        )
+                Primitive::Null if !has_multiple_types => null_symbol(self.db()),
+                _ => None,
+            })
+            .collect()
     }
 
     fn symbol_at(&self, range: TextRange) -> Option<SymbolId> {

@@ -34,24 +34,28 @@ pub fn handle_go_to_type_definition<Db: VScriptDatabase>(
     };
 
     let symbol = host.get(symbol_id);
-    let Some(type_id) = host.type_to_symbol(&symbol.ty) else {
-        return Ok(None);
-    };
+    let locations: Vec<Location> = host
+        .type_to_symbols(&symbol.ty)
+        .into_iter()
+        .filter_map(|id| {
+            let file = id.file();
+            let line_idx = positions::line_index(db, file);
+            let name_range = host.get(id).name_range;
 
-    let file = type_id.file();
-    let line_idx = positions::line_index(db, file);
-    let name_range = host.get(type_id).name_range;
+            let uri = db.get_url(&file)?;
+            // .ok_or_else(|| anyhow::format_err!("Definition file wasn't found in workspace"))?;
+            Some(Location {
+                uri,
+                range: positions::range(line_idx, name_range)?,
+            })
+        })
+        .collect();
 
-    let uri = db
-        .get_url(&file)
-        .ok_or_else(|| anyhow::format_err!("Definition file wasn't found in workspace"))?;
-
-    let range = positions::range(line_idx, name_range).ok_or_else(|| {
-        anyhow::format_err!("Couldn't convert text range to lsp range for definition file")
-    })?;
-
-    Ok(Some(GotoTypeDefinitionResponse::Scalar(Location {
-        range,
-        uri,
-    })))
+    Ok(match locations.len() {
+        0 => None,
+        1 => Some(GotoTypeDefinitionResponse::Scalar(
+            locations.into_iter().next().expect("Length is 1"),
+        )),
+        _ => Some(GotoTypeDefinitionResponse::Array(locations)),
+    })
 }

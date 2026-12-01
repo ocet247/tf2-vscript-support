@@ -922,7 +922,7 @@ impl<'db> Analyser<'db> {
                     }
                 };
 
-                if let Some(symbol) = self.type_to_symbol(&typ) {
+                for symbol in self.type_to_symbols(&typ) {
                     self.new_reference(name.syntax().text_range(), symbol);
                 }
 
@@ -3624,7 +3624,7 @@ impl<'db> Analyser<'db> {
         let class = self.class(env, stmt);
 
         let name = stmt.name().map(|n| self.assignment_lhs(env, &n));
-        self.expr_new_symbol(
+        self.symbol_from_expr::<true, _>(
             env,
             stmt,
             name,
@@ -3632,8 +3632,6 @@ impl<'db> Analyser<'db> {
                 Type::Primitive(Primitive::Class(Some(class))),
                 stmt.syntax().text_range(),
             ),
-            false,
-            true,
         );
 
         let save_symbol = self.container;
@@ -5302,14 +5300,12 @@ impl<'db> Analyser<'db> {
     }
 
     // Also used by class statement
-    fn expr_new_symbol<T: HasDoc>(
+    fn symbol_from_expr<const IS_CLASS: bool, T: HasDoc>(
         &mut self,
         env: &mut Env,
         expr: &T,
         name: Option<AssignmentLeftHandSide>,
         value: TypeWithRange,
-        show_inlay_hint: bool,
-        is_literal: bool,
     ) {
         match name {
             Some(AssignmentLeftHandSide::CanCreate {
@@ -5332,7 +5328,9 @@ impl<'db> Analyser<'db> {
                     name: new_key.clone(),
                     name_range,
                     node: SyntaxNodePtr::new(expr.syntax()),
-                    kind: SymbolKind::Property { show_inlay_hint },
+                    kind: SymbolKind::Property {
+                        show_inlay_hint: !IS_CLASS,
+                    },
                     ty: value.0.add_any(),
                     explicit: false,
                     description: None,
@@ -5359,7 +5357,7 @@ impl<'db> Analyser<'db> {
                 if let NewSlotResult::CanAdd(container) = result {
                     self.add_container_member(container, new_key, id);
 
-                    if is_literal
+                    if !IS_CLASS
                         && let Ok(id) = typ.to_function()
                         && let Some(function) = self.get_mut(id)
                         && let Some(imp) = function.imp.as_mut()
@@ -5405,7 +5403,9 @@ impl<'db> Analyser<'db> {
                         name: name.clone(),
                         name_range,
                         node: SyntaxNodePtr::new(expr.syntax()),
-                        kind: SymbolKind::Property { show_inlay_hint },
+                        kind: SymbolKind::Property {
+                            show_inlay_hint: !IS_CLASS,
+                        },
                         ty: value.0.add_any(),
                         explicit: false,
                         description: None,
@@ -5434,8 +5434,7 @@ impl<'db> Analyser<'db> {
                     if let NewSlotResult::CanAdd(container) = result {
                         self.add_container_member(container, name, id);
 
-                        if is_literal
-                            && let Ok(id) = ty.to_function()
+                        if let Ok(id) = ty.to_function()
                             && let Some(function) = self.get_mut(id)
                             && let Some(imp) = function.imp.as_mut()
                         {
@@ -5501,7 +5500,7 @@ impl<'db> Analyser<'db> {
             },
         );
 
-        self.expr_new_symbol(env, expr, left, right, true, true);
+        self.symbol_from_expr::<false, _>(env, expr, left, right);
 
         right_kind.unwrap_or(Type::ANY)
     }
