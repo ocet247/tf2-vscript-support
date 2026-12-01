@@ -1,10 +1,7 @@
 use line_index::TextRange;
 use sq_3_parser::SyntaxNodePtr;
 
-use crate::{
-    arena::{Container, SymbolId},
-    types::Type,
-};
+use crate::{arena::SymbolId, types::Type};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum ParamsState {
@@ -26,12 +23,12 @@ impl Default for FunctionBack {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct FunctionImpl {
     pub range: TextRange,
     pub node: SyntaxNodePtr,
-    pub container: Container,
-    pub bindenv: Option<Container>,
+    pub this: Type,
+    pub bindenv: Option<Type>,
     pub flags: FunctionFlags,
 }
 

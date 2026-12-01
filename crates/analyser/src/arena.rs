@@ -66,22 +66,6 @@ arena_id!(GeneratorId => GeneratorData);
 arena_id!(StringLiteralId => StringLiteralData);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Container {
-    Table(TableId),
-    Enum(EnumId),
-    // Both classes and instances take their members
-    // from the same spot (outside of builtins). And
-    // squirrel is bad enough to allow accessing non-static
-    // members as a class and static members as an instance.
-    // Solution: we normally resolve ignoring static and
-    // non-static properties, however for completions we don't
-    // show non-static members when accessing class
-    // and vise versa (the constructor is always avoided)
-    Class(ClassId),
-    Instance(ClassId),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ImportTarget {
     Table(TableId),
     Class(ClassId),
@@ -93,55 +77,14 @@ pub enum TypeConversionError {
     NotSpecific,
 }
 
-impl From<Container> for Type {
-    fn from(value: Container) -> Self {
-        match value {
-            Container::Table(idx) => Self::Primitive(Primitive::Table(Some(idx))),
-            Container::Class(idx) => Self::Primitive(Primitive::Class(Some(idx))),
-            Container::Instance(idx) => Self::Primitive(Primitive::Instance(Some(idx))),
-            Container::Enum(idx) => Self::Enum(idx),
-        }
-    }
-}
-
-impl TryFrom<Primitive> for Container {
-    type Error = TypeConversionError;
-    fn try_from(value: Primitive) -> Result<Self, Self::Error> {
-        Ok(match value {
-            Primitive::Table(id) => {
-                let Some(id) = id else {
-                    return Err(TypeConversionError::NotSpecific);
-                };
-                Self::Table(id)
-            }
-            Primitive::Class(id) | Primitive::Instance(id) => {
-                let Some(id) = id else {
-                    return Err(TypeConversionError::NotSpecific);
-                };
-                Self::Class(id)
-            }
-            _ => return Err(TypeConversionError::WrongType),
-        })
-    }
-}
-
-impl TryFrom<&Type> for Container {
-    type Error = TypeConversionError;
-    fn try_from(value: &Type) -> Result<Self, Self::Error> {
-        value
-            .find(|prim| Self::try_from(prim).ok())
-            .ok_or(TypeConversionError::WrongType)
-    }
-}
-
-impl TryFrom<Container> for ImportTarget {
+impl TryFrom<Type> for ImportTarget {
     type Error = ();
-    fn try_from(value: Container) -> Result<Self, Self::Error> {
-        Ok(match value {
-            Container::Table(id) => Self::Table(id),
-            Container::Class(id) | Container::Instance(id) => Self::Class(id),
-            Container::Enum(_) => return Err(()),
-        })
+    fn try_from(value: Type) -> Result<Self, Self::Error> {
+        match value {
+            Type::Primitive(Primitive::Table(Some(id))) => Ok(Self::Table(id)),
+            Type::Primitive(Primitive::Class(Some(id))) => Ok(Self::Class(id)),
+            _ => Err(()),
+        }
     }
 }
 

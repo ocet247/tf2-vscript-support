@@ -1,5 +1,5 @@
 use analyser::{
-    Analysable, AnalysisHost, ArenaId, Container, SymbolKind, VScriptDatabase, parse,
+    Analysable, AnalysisHost, ArenaId, Primitive, SymbolKind, Type, VScriptDatabase, parse,
     token_name_range,
 };
 use db::file_iter;
@@ -65,11 +65,15 @@ pub fn handle_references<Db: VScriptDatabase>(
     let name = reference.name.as_ref();
     let class_name = if name == "constructor" {
         reference.ty.to_function().ok().and_then(|function_id| {
-            match host.get(function_id).imp.as_ref().map(|i| i.container) {
-                Some(Container::Class(class_id) | Container::Instance(class_id)) => {
-                    host.get(class_id).symbol.map(|s| host.get(s).name.as_ref())
-                }
-                None | Some(Container::Table(_) | Container::Enum(_)) => None,
+            match host.get(function_id).imp.as_ref().map(|i| &i.this) {
+                Some(
+                    Type::Primitive(Primitive::Class(Some(class_id)))
+                    | Type::Primitive(Primitive::Instance(Some(class_id))),
+                ) => host
+                    .get(*class_id)
+                    .symbol
+                    .map(|s| host.get(s).name.as_ref()),
+                _ => None,
             }
         })
     } else {

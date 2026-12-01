@@ -19,6 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sq_3_parser::{AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize, ast};
 
 use crate::{
+    analyser::This,
     arena::{ClassId, EnumId, ImportTarget, SourceArena, TableId},
     class::Inherits,
     db::{
@@ -31,7 +32,7 @@ use crate::{
     types::primitive_to_str_generic,
 };
 
-pub use arena::{ArenaId, Container, FunctionId, ScopeId, SymbolId};
+pub use arena::{ArenaId, FunctionId, ScopeId, SymbolId};
 pub use db::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
     VScriptDbInitConfig, analysis, parse,
@@ -288,7 +289,7 @@ pub trait Analysable {
     fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
         typ.find(|p| match p {
             Primitive::Class(Some(id)) => {
-                let Some(member) = self.find_member_id(Container::Class(id), "constructor", offset)
+                let Some(member) = self.find_member_id(This::Class(id), "constructor", offset)
                 else {
                     return Some(FunctionIdResolution::DefaultConstructor);
                 };
@@ -301,13 +302,12 @@ pub trait Analysable {
                 let table = self.get(id);
                 let delegate_idx = table.delegate?;
 
-                let member =
-                    self.find_member_id(Container::Table(delegate_idx), "_call", offset)?;
+                let member = self.find_member_id(This::Table(delegate_idx), "_call", offset)?;
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
             Primitive::Instance(Some(id)) => {
-                let member = self.find_member_id(Container::Instance(id), "_call", offset)?;
+                let member = self.find_member_id(This::Class(id), "_call", offset)?;
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
@@ -459,12 +459,12 @@ pub trait Analysable {
         Some(function.range)
     }
 
-    fn get_scope_container(&self, scope: ScopeId) -> Container {
+    fn get_scope_this(&self, scope: ScopeId) -> Type {
         self.arena()[scope].function.map_or_else(
-            || Container::Table(self.source_table()),
+            || Type::Primitive(Primitive::Table(Some(self.source_table()))),
             |idx| {
-                let imp = &self.imp(idx);
-                imp.bindenv.unwrap_or(imp.container)
+                let imp = self.imp(idx);
+                imp.bindenv.clone().unwrap_or(imp.this.clone())
             },
         )
     }
@@ -487,9 +487,9 @@ pub trait Analysable {
             items.entry(name).or_insert(id);
         }
 
-        let container = self.get_scope_container(scope);
+        let container = self.get_scope_this(scope);
 
-        for (name, id) in self.members_of_container(
+        for (name, id) in self.members_of_type(
             container,
             FindSymbol::BeforeIfInExecutionRange(offset, scope),
             hide_unnecessary,
@@ -605,34 +605,34 @@ pub trait Analysable {
         }
     }
 
-    fn members_of_container(
+    fn members_of_this(
         &self,
-        container: Container,
+        this: This,
         settings: FindSymbol,
         hide_unnecessary: bool,
     ) -> FlatSymbolTable {
-        match container {
-            Container::Table(id) => self.members_of_table(
+        match this {
+            This::Table(id) => self.members_of_table(
                 id,
                 settings,
                 ImportMembers::Target(ImportTarget::Table(id)),
                 hide_unnecessary,
             ),
-            Container::Class(id) => self.members_of_class(
+            This::Class(id) => self.members_of_class(
                 id,
                 settings,
                 ImportMembers::Target(ImportTarget::Class(id)),
                 false,
                 hide_unnecessary,
             ),
-            Container::Instance(id) => self.members_of_class(
-                id,
-                settings,
-                ImportMembers::Target(ImportTarget::Class(id)),
-                true,
-                hide_unnecessary,
-            ),
-            Container::Enum(id) => self.enum_members(id),
+            // This::Instance(id) => self.members_of_class(
+            //     id,
+            //     settings,
+            //     ImportMembers::Target(ImportTarget::Class(id)),
+            //     true,
+            //     hide_unnecessary,
+            // ),
+            This::Enum(id) => self.enum_members(id),
         }
     }
 
@@ -797,19 +797,17 @@ pub trait Analysable {
 
     /// The vector is in order of symbols being added, therefore the last symbol that passes the condition
     /// must be the symbol we're looking for
-    fn find_member_id(&self, from: Container, name: &str, offset: TextSize) -> Option<SymbolId> {
+    fn find_member_id(&self, from: This, name: &str, offset: TextSize) -> Option<SymbolId> {
         let (file, members) = match from {
-            Container::Class(id) | Container::Instance(id) => {
-                (id.file(), self.additional_class_members(id))
-            }
-            Container::Table(id) => (id.file(), self.additional_table_members(id)),
+            This::Class(id) => (id.file(), self.additional_class_members(id)),
+            This::Table(id) => (id.file(), self.additional_table_members(id)),
             // Shouldn't be used here
-            Container::Enum(_) => return None,
+            This::Enum(_) => return None,
         };
 
-        if file != self.file() {
-            return to_flat_symbol_table(members).get(name).copied();
-        }
+        // if file != self.file() {
+        //     return to_flat_symbol_table(members).get(name).copied();
+        // }
 
         let symbols = members.get(name)?;
         let mut last = None;

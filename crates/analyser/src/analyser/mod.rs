@@ -31,9 +31,8 @@ use crate::{
     ImportMembers, TypeFormatFlags,
     analyser::narrowing::remove_falsy_from_type,
     arena::{
-        ArenaAlloc, ArenaId, ArrayId, ClassId, Container, EnumId, FunctionId, GeneratorId,
-        ImportTarget, Scope, ScopeId, SourceArena, StringLiteralData, StringLiteralId, SymbolId,
-        TableId, TypeConversionError,
+        ArenaAlloc, ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, ImportTarget,
+        Scope, ScopeId, SourceArena, StringLiteralData, StringLiteralId, SymbolId, TableId,
     },
     array::ArrayData,
     class::{ClassData, Inherits},
@@ -87,6 +86,13 @@ macro_rules! dispatch_union {
     }};
 }
 
+#[derive(Debug, Clone, Copy)]
+pub enum This {
+    Table(TableId),
+    Class(ClassId),
+    Enum(EnumId),
+}
+
 #[derive(Debug, Clone)]
 enum AssignmentLeftHandSide {
     CanCreate {
@@ -125,16 +131,24 @@ const fn to_operand_and_arguments(
     (operand, arguments)
 }
 
-impl AssignmentLeftHandSide {
-    fn container(&self) -> Option<Container> {
-        let parent = match self {
-            AssignmentLeftHandSide::CanCreate { parent, .. }
-            | AssignmentLeftHandSide::NonStringName { parent, .. } => parent,
-            AssignmentLeftHandSide::Exists { parent, .. } => parent.as_ref()?,
-            AssignmentLeftHandSide::Invalid(_) => return None,
-        };
+impl From<This> for Type {
+    fn from(value: This) -> Self {
+        match value {
+            This::Table(id) => Type::Primitive(Primitive::Table(Some(id))),
+            This::Class(id) => Type::Primitive(Primitive::Class(Some(id))),
+            This::Enum(id) => Type::Enum(id),
+        }
+    }
+}
 
-        parent.find(|prim| Container::try_from(prim).ok())
+impl AssignmentLeftHandSide {
+    fn this(self) -> Option<Type> {
+        match self {
+            AssignmentLeftHandSide::CanCreate { parent, .. }
+            | AssignmentLeftHandSide::NonStringName { parent, .. } => Some(parent),
+            AssignmentLeftHandSide::Exists { parent, .. } => parent,
+            AssignmentLeftHandSide::Invalid(_) => None,
+        }
     }
 }
 
@@ -153,15 +167,6 @@ impl TryFrom<AssignmentLeftHandSide> for Type {
             AssignmentLeftHandSide::Exists { parent, .. } => parent.ok_or(()),
             AssignmentLeftHandSide::Invalid(_) => Err(()),
         }
-    }
-}
-
-impl TryFrom<AssignmentLeftHandSide> for Container {
-    type Error = TypeConversionError;
-
-    fn try_from(value: AssignmentLeftHandSide) -> Result<Self, Self::Error> {
-        let typ = Type::try_from(value).map_err(|()| TypeConversionError::WrongType)?;
-        Self::try_from(&typ)
     }
 }
 
@@ -186,17 +191,11 @@ enum CheckTypeSource {
     Yield,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 enum NewSlotResult {
-    CanAdd(Container),
+    CanAdd(Type),
     Allowed,
     NotAllowed,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum FunctionContainerError {
-    SingleName,
-    FailedToResolve,
 }
 
 #[derive(Debug, Default)]
@@ -270,10 +269,6 @@ pub struct Analyser<'db> {
 
     scope: ScopeId,
 
-    /// The container new members will be added to. Note that this is different from
-    /// container that we take symbols from. That one is stored on the scope and can
-    /// be acquired via .`execution_container()`
-    container: Container,
     special_scopes: Vec<SpecialScope>,
     /// Persists for the lifetime of the resolver - a function's trace gets checked
     /// out (removed) while its body is being resolved and checked back in when done.
@@ -383,7 +378,6 @@ impl<'db> Analyser<'db> {
         // This should also drive whether 'self' is present in the scope
         // TODO: Get source file's jsdoc and determine
         let source_table = arena.alloc(TableData::default());
-        let container = Container::Table(TableId::new(file, source_table));
         let root_table = arena.alloc(TableData::default());
         let const_table = arena.alloc(TableData::default());
         let scope = arena.alloc(Scope {
@@ -424,7 +418,6 @@ impl<'db> Analyser<'db> {
             file,
             imports,
             scope,
-            container,
             special_scopes: Vec::new(),
             arena,
             source_table,
@@ -740,73 +733,29 @@ impl<'db> Analyser<'db> {
             .expect("We shouldn't use exit_scope without enter_scope first");
     }
 
-    fn execution_container(&self) -> Container {
-        self.current_function()
-            .and_then(|idx| self.arena[idx].imp.as_ref())
-            .map_or_else(
-                || Container::Table(self.source_table()),
-                |imp| imp.bindenv.unwrap_or(imp.container),
-            )
-    }
-
-    fn add_current_container_member(&mut self, name: Box<str>, symbol: SymbolId) {
-        self.add_container_member(self.container, name, symbol);
-    }
-
-    fn add_container_member(&mut self, container: Container, name: Box<str>, symbol: SymbolId) {
-        match container {
-            Container::Table(id) => {
-                if let Some(t) = self.get_mut(id) {
-                    insert_symbol(&mut t.members, name, symbol);
-                } else {
-                    insert_symbol(
-                        self.extensions.entry(ImportTarget::Table(id)).or_default(),
-                        name,
-                        symbol,
-                    );
-                }
-            }
-            Container::Class(id) | Container::Instance(id) => {
-                if let Some(c) = self.get_mut(id) {
-                    insert_symbol(&mut c.members, name, symbol);
-                } else {
-                    insert_symbol(
-                        self.extensions.entry(ImportTarget::Class(id)).or_default(),
-                        name,
-                        symbol,
-                    );
-                }
-            }
-            Container::Enum(id) => {
-                if let Some(e) = self.get_mut(id) {
-                    insert_symbol(&mut e.members, name, symbol);
-                }
-                // Can't add a symbol to an enum
-            }
-        }
+    fn current_this(&self) -> Type {
+        self.get_scope_this(self.scope)
     }
 
     /// This is only a speculation, you can actually execute static member as an instance
     /// and the other way around. The best approximation is this though
     fn try_swap_to_instance(
         &mut self,
+        class_idx: Idx<ClassData>,
         member: &impl IsClassMember,
-        method_id: Option<FunctionId>,
+        method_idx: Option<Idx<FunctionData>>,
     ) -> bool {
-        if let Container::Class(id) = self.container
-            && member.static_keyword().is_none()
-        {
-            if let Some(imp) = method_id
-                .and_then(|id| self.get_mut(id))
-                .and_then(|data| data.imp.as_mut())
-            {
-                imp.container = Container::Instance(id);
-            }
-
-            true
-        } else {
-            false
+        if member.static_keyword().is_some() {
+            return false;
         }
+
+        if let Some(imp) = method_idx.and_then(|idx| self.arena[idx].imp.as_mut()) {
+            imp.this = Type::Primitive(Primitive::Instance(Some(ClassId::new(
+                self.file, class_idx,
+            ))));
+        }
+
+        true
     }
 
     fn no_member_error(&mut self, obj: &Type, member_name: &str, error_range: TextRange) {
@@ -851,8 +800,8 @@ impl<'db> Analyser<'db> {
         };
 
         let members = || {
-            self.members_of_container(
-                self.execution_container(),
+            self.members_of_type(
+                self.current_this(),
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
@@ -1733,7 +1682,7 @@ impl<'db> Analyser<'db> {
 
                 // possibly change error_range.start() to the real offset parameter?
                 let Some(member) =
-                    self.find_member_id(Container::Table(delegate_idx), metamethod, range.end())
+                    self.find_member_id(This::Table(delegate_idx), metamethod, range.end())
                 else {
                     if let Some(keyword) = error_keyword {
                         self.diagnostics.push(Diagnostic {
@@ -1757,8 +1706,7 @@ impl<'db> Analyser<'db> {
                     return Some(Type::ANY);
                 };
 
-                let Some(member) =
-                    self.find_member_id(Container::Instance(id), metamethod, range.start())
+                let Some(member) = self.find_member_id(This::Class(id), metamethod, range.start())
                 else {
                     if let Some(keyword) = error_keyword {
                         let repr = self.primitive_to_str(&callable, TypeFormatFlags::NO_LITERALS);
@@ -1843,17 +1791,17 @@ impl<'db> Analyser<'db> {
     ) -> NewSlotResult {
         match operand {
             Primitive::Class(id) => {
-                let Some(id) = id else {
+                if id.is_none() {
                     return NewSlotResult::Allowed;
                 };
-                NewSlotResult::CanAdd(Container::Instance(id))
+                NewSlotResult::CanAdd(Type::Primitive(operand))
             }
             Primitive::Table(id) => {
-                let Some(id) = id else {
+                if id.is_none() {
                     return NewSlotResult::Allowed;
                 };
                 self.call_metamethod_primitive(env, operand, range, "_newslot", arguments, None);
-                NewSlotResult::CanAdd(Container::Table(id))
+                NewSlotResult::CanAdd(Type::Primitive(operand))
             }
             _ => {
                 if self
@@ -1870,9 +1818,7 @@ impl<'db> Analyser<'db> {
                     return NewSlotResult::NotAllowed;
                 }
 
-                NewSlotResult::CanAdd(Container::try_from(operand).expect(
-                    "Type that did not fail `_newslot` metamethod call has to be a container",
-                ))
+                NewSlotResult::CanAdd(Type::Primitive(operand))
             }
         }
     }
@@ -2330,8 +2276,7 @@ impl<'db> Analyser<'db> {
                     return Some(Type::INSTANCE);
                 };
 
-                if let Some(id) =
-                    self.find_member_id(Container::Class(id), "constructor", range.start())
+                if let Some(id) = self.find_member_id(This::Class(id), "constructor", range.start())
                 {
                     self.symbol_to_ranges
                         .entry(id)
@@ -2405,28 +2350,25 @@ impl<'db> Analyser<'db> {
         &mut self,
         env: &mut Env,
         node: &T,
+        this: Option<Type>,
         expected: Option<FunctionId>,
-    ) -> FunctionId {
+    ) -> Idx<FunctionData> {
         let bindenv = node
             .environment()
             .and_then(|e| e.expression())
-            .map(|e| (e.syntax().text_range(), self.analyse_expr(env, &e)))
-            .and_then(|(range, typ)| {
-                if let Ok(container) = Container::try_from(&typ) {
-                    Some(container)
-                } else {
-                    if typ.is_strict() {
-                        self.diagnostics.push(Diagnostic {
-                            message: format!(
-                                "Trying to use '{}' as function's environment",
-                                self.type_to_str(&typ, TypeFormatFlags::empty())
-                            ),
-                            range,
-                            severity: DiagnosticSeverity::Warning,
-                        });
-                    }
-                    None
+            .map(|e| self.analyse_expr_with_range(env, &e))
+            .and_then(|ty| {
+                if !ty.0.intersects_flags(TypeFlags::HAS_MEMBERS_OR_ANY) {
+                    self.diagnostics.push(Diagnostic {
+                        message: format!(
+                            "Trying to use '{}' as function's environment",
+                            self.type_to_str(&ty.0, TypeFormatFlags::empty())
+                        ),
+                        range: ty.1,
+                        severity: DiagnosticSeverity::Warning,
+                    });
                 }
+                None
             });
 
         let range = match node.body() {
@@ -2439,24 +2381,22 @@ impl<'db> Analyser<'db> {
             imp: Some(FunctionImpl {
                 range,
                 node: SyntaxNodePtr::new(node.syntax()),
-                container: self.container,
+                this: this.unwrap_or_else(|| self.current_this()),
                 bindenv,
                 flags: FunctionFlags::default(),
             }),
             ..Default::default()
         });
 
-        let id = FunctionId::new(self.file, idx);
-
         self.enter_function_scope(range, idx);
 
         let raw_param_types = node.parameter_list().map_or_default(|param_list| {
-            self.collect_params(env, id.idx(), param_list.parameters(), expected)
+            self.collect_params(env, idx, param_list.parameters(), expected)
         });
 
-        self.pending_functions.push(id.idx());
+        self.pending_functions.push(idx);
         self.traces.insert(
-            id.idx(),
+            idx,
             DeferredFunctionTrace {
                 node: Box::new(node.clone()),
                 scope: self.scope,
@@ -2466,7 +2406,7 @@ impl<'db> Analyser<'db> {
 
         self.exit_scope();
 
-        id
+        idx
     }
 
     fn deferred_entry(&mut self, id: FunctionId) -> Option<DeferredFunctionEntry> {
@@ -2509,7 +2449,7 @@ impl<'db> Analyser<'db> {
                         continue;
                     };
 
-                    let doc_type = doc_type.this_to_concrete(&self.execution_container().into());
+                    let doc_type = doc_type.this_to_concrete(&self.current_this().into());
 
                     // let typ = self.update_type(
                     //     &self.get(symbol).typ.clone(),
@@ -2536,7 +2476,7 @@ impl<'db> Analyser<'db> {
                     info.flags |= SymbolFlags::STATIC;
                 }
                 Tag::Override(_) => {
-                    self.check_override_tag(name, name_range);
+                    // self.check_override_tag(name, name_range);
                 }
                 _ => {}
             }
@@ -2670,7 +2610,7 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        let doc_type = doc_type.this_to_concrete(&self.execution_container().into());
+        let doc_type = doc_type.this_to_concrete(&self.current_this().into());
 
         let new_type = if let Some(param_type) = &entry.trace.raw_param_types[idx] {
             self.check_type(
@@ -2774,7 +2714,7 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        let doc_type = doc_type.this_to_concrete(&self.execution_container().into());
+        let doc_type = doc_type.this_to_concrete(&self.current_this().into());
         let array = self.array(doc_type);
         if let Some(symbol) = self.get_mut(id) {
             symbol.ty = Type::Primitive(Primitive::Array(Some(array)));
@@ -2791,10 +2731,10 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        let doc_type = doc_type.this_to_concrete(&self.execution_container().into());
+        let doc_type = doc_type.this_to_concrete(&self.current_this().into());
 
-        if let Ok(container) = Container::try_from(&doc_type) {
-            self.imp_mut(idx).bindenv = Some(container);
+        if doc_type.intersects_flags(TypeFlags::HAS_MEMBERS) {
+            self.imp_mut(idx).bindenv = Some(doc_type);
         } else if doc_type.is_strict() {
             self.diagnostics.push(Diagnostic {
                 message: format!(
@@ -2808,8 +2748,8 @@ impl<'db> Analyser<'db> {
     }
 
     fn static_tag(&mut self, _tag: &StaticTag, idx: Idx<FunctionData>) {
-        if let Container::Instance(id) = self.imp(idx).container {
-            self.imp_mut(idx).container = Container::Class(id);
+        if let Type::Primitive(Primitive::Instance(id)) = self.imp(idx).this {
+            self.imp_mut(idx).this = Type::Primitive(Primitive::Class(id));
         }
     }
 
@@ -2846,7 +2786,7 @@ impl<'db> Analyser<'db> {
             .typ()
             .and_then(|t| self.doc_type(env, t.types(), tag.syntax().text_range().start()))
         {
-            symbol.ty = typ.this_to_concrete(&self.execution_container().into());
+            symbol.ty = typ.this_to_concrete(&self.current_this().into());
             symbol.explicit = true;
         }
 
@@ -2872,9 +2812,6 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        let imp = self.imp(idx);
-        let save_container = self.container;
-        self.container = imp.bindenv.unwrap_or(imp.container);
         let save_scope = self.scope;
         self.scope = trace.scope;
         let save_special_scopes = std::mem::take(&mut self.special_scopes);
@@ -2888,7 +2825,6 @@ impl<'db> Analyser<'db> {
         //     self.apply_narrowing(symbol, range.end(), ty);
         // }
 
-        self.container = save_container;
         self.scope = save_scope;
         self.special_scopes = save_special_scopes;
 
@@ -3080,52 +3016,53 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    fn check_override_tag(&mut self, name: &str, name_range: TextRange) {
-        let Container::Class(class_id) = self.container else {
-            self.diagnostics.push(Diagnostic {
-                message: "'@override' can only be used inside class declarations".to_owned(),
-                range: name_range,
-                severity: DiagnosticSeverity::Warning,
-            });
-            return;
-        };
+    // fn check_override_tag(&mut self, name: &str, name_range: TextRange) {
+    //     let This::Class(class_id) = self.container else {
+    //         self.diagnostics.push(Diagnostic {
+    //             message: "'@override' can only be used inside class declarations".to_owned(),
+    //             range: name_range,
+    //             severity: DiagnosticSeverity::Warning,
+    //         });
+    //         return;
+    //     };
 
-        let base_id = match self.get(class_id).inherits {
-            Inherits::Yes(base_id) => base_id,
-            Inherits::YesButUnknown => return,
-            Inherits::No => {
-                self.diagnostics.push(Diagnostic {
-                    message: "Current class does have a base class to use '@override'".to_owned(),
-                    range: name_range,
-                    severity: DiagnosticSeverity::Warning,
-                });
-                return;
-            }
-        };
+    //     let base_id = match self.get(class_id).inherits {
+    //         Inherits::Yes(base_id) => base_id,
+    //         Inherits::YesButUnknown => return,
+    //         Inherits::No => {
+    //             self.diagnostics.push(Diagnostic {
+    //                 message: "Current class does have a base class to use '@override'".to_owned(),
+    //                 range: name_range,
+    //                 severity: DiagnosticSeverity::Warning,
+    //             });
+    //             return;
+    //         }
+    //     };
 
-        let found = self
-            .find_member_id(Container::Class(base_id), name, name_range.start())
-            .is_some()
-            || self
-                .find_member_id(Container::Instance(base_id), name, name_range.start())
-                .is_some();
+    //     let found = self
+    //         .find_member_id(This::Class(base_id), name, name_range.start())
+    //         .is_some()
+    //         || self
+    //             .find_member_id(This::Instance(base_id), name, name_range.start())
+    //             .is_some();
 
-        if !found {
-            self.diagnostics.push(Diagnostic {
-                message: format!(
-                    "Member '{name}' is marked as '@override' but does not override any base class member"
-                ),
-                range: name_range,
-                severity: DiagnosticSeverity::Warning,
-            });
-        }
-    }
+    //     if !found {
+    //         self.diagnostics.push(Diagnostic {
+    //             message: format!(
+    //                 "Member '{name}' is marked as '@override' but does not override any base class member"
+    //             ),
+    //             range: name_range,
+    //             severity: DiagnosticSeverity::Warning,
+    //         });
+    //     }
+    // }
 
-    fn analyse_table_member(&mut self, env: &mut Env, member: &Member) {
+    fn analyse_table_member(&mut self, env: &mut Env, table_idx: Idx<TableData>, member: &Member) {
+        let this = Type::Primitive(Primitive::Table(Some(TableId::new(self.file, table_idx))));
         match member {
-            Member::Property(property) => self.analyse_table_property(env, property),
+            Member::Property(property) => self.analyse_table_property(env, table_idx, property),
             Member::Method(method) => {
-                let function_id = self.collect_function(env, method, None);
+                let idx = self.collect_function(env, method, Some(this), None);
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
@@ -3138,7 +3075,7 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
@@ -3161,11 +3098,11 @@ impl<'db> Analyser<'db> {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[function_id.idx()].symbol = Some(id);
-                self.add_current_container_member(name, id);
+                self.arena[idx].symbol = Some(id);
+                insert_symbol(&mut self.arena[table_idx].members, name, id);
             }
             Member::Constructor(constructor) => {
-                let function_id = self.collect_function(env, constructor, None);
+                let idx = self.collect_function(env, constructor, Some(this), None);
 
                 let Some(keyword) = constructor.constructor_keyword() else {
                     return;
@@ -3179,7 +3116,7 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
@@ -3202,18 +3139,19 @@ impl<'db> Analyser<'db> {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[function_id.idx()].symbol = Some(id);
-                self.add_current_container_member("constructor".into(), id);
+                self.arena[idx].symbol = Some(id);
+                insert_symbol(&mut self.arena[table_idx].members, "constructor".into(), id);
             }
         }
     }
 
-    fn analyse_class_member(&mut self, env: &mut Env, member: &Member) {
+    fn analyse_class_member(&mut self, env: &mut Env, class_idx: Idx<ClassData>, member: &Member) {
+        let this = Type::Primitive(Primitive::Class(Some(ClassId::new(self.file, class_idx))));
         match member {
-            Member::Property(property) => self.analyse_class_property(env, property),
+            Member::Property(property) => self.analyse_class_property(env, class_idx, property),
             Member::Method(method) => {
-                let function_id = self.collect_function(env, method, None);
-                let did_swap = self.try_swap_to_instance(method, Some(function_id));
+                let idx = self.collect_function(env, method, Some(this), None);
+                let did_swap = self.try_swap_to_instance(class_idx, method, Some(idx));
 
                 let Some((name_range, name)) = get_name(method) else {
                     return;
@@ -3226,7 +3164,7 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     explicit: false,
                     description: None,
                     flags: if did_swap {
@@ -3253,12 +3191,12 @@ impl<'db> Analyser<'db> {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[function_id.idx()].symbol = Some(id);
-                self.add_current_container_member(name, id);
+                self.arena[idx].symbol = Some(id);
+                insert_symbol(&mut self.arena[class_idx].members, name, id);
             }
             Member::Constructor(constructor) => {
-                let function_id = self.collect_function(env, constructor, None);
-                let did_swap = self.try_swap_to_instance(constructor, Some(function_id));
+                let idx = self.collect_function(env, constructor, Some(this), None);
+                let did_swap = self.try_swap_to_instance(class_idx, constructor, Some(idx));
 
                 let Some(keyword) = constructor.constructor_keyword() else {
                     return;
@@ -3271,7 +3209,7 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(function_id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     explicit: false,
                     description: None,
                     flags: if did_swap {
@@ -3298,16 +3236,25 @@ impl<'db> Analyser<'db> {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[function_id.idx()].symbol = Some(id);
-                self.add_current_container_member("constructor".into(), id);
+                self.arena[idx].symbol = Some(id);
+                insert_symbol(&mut self.arena[class_idx].members, "constructor".into(), id);
             }
         }
     }
 
-    fn analyse_table_property(&mut self, env: &mut Env, property: &Property) {
-        let init_ty = property
-            .value()
-            .map(|v| self.analyse_expr_with_range(env, &v));
+    fn analyse_table_property(
+        &mut self,
+        env: &mut Env,
+        table_idx: Idx<TableData>,
+        property: &Property,
+    ) {
+        let init_ty = property.value().map(|v| {
+            self.analyse_property_expr(
+                env,
+                &v,
+                Type::Primitive(Primitive::Table(Some(TableId::new(self.file, table_idx)))),
+            )
+        });
 
         let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
         else {
@@ -3342,17 +3289,31 @@ impl<'db> Analyser<'db> {
             (None, None) => self.symbol(env, symbol),
         };
 
-        self.add_current_container_member(name, id);
+        insert_symbol(&mut self.arena[table_idx].members, name, id);
     }
 
-    fn analyse_class_property(&mut self, env: &mut Env, property: &Property) {
-        let init_ty = property
-            .value()
-            .map(|v| self.analyse_expr_with_range(env, &v));
+    fn analyse_class_property(
+        &mut self,
+        env: &mut Env,
+        class_idx: Idx<ClassData>,
+        property: &Property,
+    ) {
+        let init_ty = property.value().map(|v| {
+            self.analyse_property_expr(
+                env,
+                &v,
+                Type::Primitive(Primitive::Class(Some(ClassId::new(self.file, class_idx)))),
+            )
+        });
 
         let did_swap = self.try_swap_to_instance(
+            class_idx,
             property,
-            init_ty.as_ref().and_then(|t| t.0.to_function().ok()),
+            // Should check for literal?
+            init_ty
+                .as_ref()
+                .and_then(|t| t.0.to_function().ok())
+                .and_then(|func| (func.file() == self.file).then_some(func.idx())),
         );
 
         let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
@@ -3392,13 +3353,14 @@ impl<'db> Analyser<'db> {
             (None, None) => self.symbol(env, symbol),
         };
 
-        self.add_current_container_member(name, id);
+        insert_symbol(&mut self.arena[class_idx].members, name, id);
     }
 
     /// returns whether the value was assigned via '=' (used to increment the internal auto assign counter)
     fn analyse_enum_property(
         &mut self,
         env: &mut Env,
+        enum_idx: Idx<EnumData>,
         property: &Property,
         default_value: i32,
     ) -> bool {
@@ -3414,7 +3376,14 @@ impl<'db> Analyser<'db> {
             },
             |expr| {
                 self.check_constant(&expr);
-                (true, self.analyse_expr_with_range(env, &expr))
+                (
+                    true,
+                    self.analyse_property_expr(
+                        env,
+                        &expr,
+                        Type::Enum(EnumId::new(self.file, enum_idx)),
+                    ),
+                )
             },
         );
 
@@ -3445,7 +3414,7 @@ impl<'db> Analyser<'db> {
             self.symbol(env, symbol)
         };
 
-        self.add_current_container_member(name, id);
+        insert_symbol(&mut self.arena[enum_idx].members, name, id);
 
         has_value
     }
@@ -3541,7 +3510,7 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_local_function(&mut self, env: &mut Env, decl: &LocalFunctionDeclaration) {
-        let function_id = self.collect_function(env, decl, None);
+        let idx = self.collect_function(env, decl, None, None);
         let Some((name_range, name)) = get_name(decl) else {
             return;
         };
@@ -3551,7 +3520,7 @@ impl<'db> Analyser<'db> {
             name_range,
             node: SyntaxNodePtr::new(decl.syntax()),
             kind: SymbolKind::Local(LocalKind::Function),
-            ty: Type::Primitive(Primitive::Function(Some(function_id))),
+            ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
 
             explicit: false,
             description: None,
@@ -3569,7 +3538,7 @@ impl<'db> Analyser<'db> {
             self.symbol(env, symbol)
         };
 
-        self.arena[function_id.idx()].symbol = Some(id);
+        self.arena[idx].symbol = Some(id);
         insert_symbol(&mut self.current_scope().locals, name, id);
     }
 
@@ -3635,35 +3604,33 @@ impl<'db> Analyser<'db> {
             );
         };
 
-        let save_symbol = self.container;
-        self.container = Container::Class(class);
         for member in stmt.members() {
-            self.analyse_class_member(env, &member);
+            self.analyse_class_member(env, class.idx(), &member);
         }
-        self.container = save_symbol;
     }
 
     fn function_statement_container(
         &mut self,
         env: &mut Env,
-        id: FunctionId,
         name: &QualifiedName,
-    ) -> Result<Container, FunctionContainerError> {
+    ) -> Option<Type> {
         let mut parts = name.parts();
-        let (range, first_name) =
-            get_name(&parts.next().ok_or(FunctionContainerError::SingleName)?)
-                .ok_or(FunctionContainerError::FailedToResolve)?;
+        let Some(first) = parts.next() else {
+            return Some(self.current_this());
+        };
+
+        let (range, first_name) = get_name(&first)?;
 
         let offset = name.syntax().text_range().end();
 
         let members = self
-            .members_of_container(
-                self.execution_container(),
+            .members_of_type(
+                self.current_this(),
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
-            .into_iter()
-            .find_map(|(name, id)| (first_name == name).then_some(id));
+            .get(&first_name)
+            .cloned();
 
         let root = || {
             self.members_of_table(
@@ -3672,8 +3639,8 @@ impl<'db> Analyser<'db> {
                 ImportMembers::Root,
                 false,
             )
-            .into_iter()
-            .find_map(|(name, id)| (first_name == name).then_some(id))
+            .get(&first_name)
+            .cloned()
         };
 
         let Some(symbol_id) = members.or_else(root) else {
@@ -3689,7 +3656,7 @@ impl<'db> Analyser<'db> {
                     severity: DiagnosticSeverity::Information,
                 });
             }
-            return Err(FunctionContainerError::FailedToResolve);
+            return None;
         };
 
         let mut typ = TypeWithRange(self.symbol_value(env, symbol_id), range);
@@ -3701,54 +3668,49 @@ impl<'db> Analyser<'db> {
                 TypeWithRange(Type::ANY, segment.syntax().text_range()),
             ];
 
-            let NewSlotResult::CanAdd(container) = self.new_slot(env, &typ, &arguments) else {
-                return Err(FunctionContainerError::FailedToResolve);
+            let NewSlotResult::CanAdd(this) = self.new_slot(env, &typ, &arguments) else {
+                return None;
             };
 
-            let (range, name) =
-                get_name(&segment).ok_or(FunctionContainerError::FailedToResolve)?;
+            let (range, name) = get_name(&segment)?;
 
             let id = self
-                .members_of_container(
-                    container,
+                .members_of_type(
+                    this,
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
-                .into_iter()
-                .find_map(|(member_name, id)| (member_name == name).then_some(id))
-                .ok_or(FunctionContainerError::FailedToResolve)?;
+                .get(&name)
+                .cloned()?;
 
             typ = TypeWithRange(self.symbol_value(env, id), range);
             self.new_reference(range, id);
         }
 
-        let range = name
-            .name()
-            .ok_or(FunctionContainerError::FailedToResolve)?
-            .identifier()
-            .ok_or(FunctionContainerError::FailedToResolve)?
-            .text_range();
+        let range = name.name()?.identifier()?.text_range();
 
         let arguments = [
             TypeWithRange(Type::STRING, typ.1),
-            TypeWithRange(Type::Primitive(Primitive::Function(Some(id))), range),
+            // Possibly figure out the shape of the function before sending it?
+            TypeWithRange(Type::FUNCTION, range),
         ];
 
         if let NewSlotResult::CanAdd(container) = self.new_slot(env, &typ, &arguments) {
-            Ok(container)
+            Some(container)
         } else {
-            Err(FunctionContainerError::FailedToResolve)
+            None
         }
     }
 
     fn analyse_function_statement(&mut self, env: &mut Env, stmt: &FunctionStatement) {
-        let function_id = self.collect_function(env, stmt, None);
-
         let Some(qualified_name) = stmt.name() else {
+            self.collect_function(env, stmt, None, None);
             return;
         };
 
-        let container = self.function_statement_container(env, function_id, &qualified_name);
+        let this = self.function_statement_container(env, &qualified_name);
+        let idx = self.collect_function(env, stmt, this.clone(), None);
+
         let Some((name_range, name)) = get_name(&qualified_name) else {
             return;
         };
@@ -3760,7 +3722,7 @@ impl<'db> Analyser<'db> {
             kind: SymbolKind::Property {
                 show_inlay_hint: false,
             },
-            ty: Type::Primitive(Primitive::Function(Some(function_id))),
+            ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
             explicit: false,
             description: None,
             flags: SymbolFlags::empty(),
@@ -3777,22 +3739,15 @@ impl<'db> Analyser<'db> {
             self.symbol(env, symbol)
         };
 
-        self.arena[function_id.idx()].symbol = Some(id);
+        self.arena[idx].symbol = Some(id);
 
-        let container = match container {
-            Ok(container) => container,
-            Err(FunctionContainerError::SingleName) => self.container,
-            Err(FunctionContainerError::FailedToResolve) => return,
-        };
-
-        self.add_container_member(container, name, id);
-        if let Some(function) = self.get_mut(function_id).and_then(|data| data.imp.as_mut()) {
-            function.container = container;
+        if let Some(ty) = this {
+            self.add_member_to_type(ty, name, id);
         }
     }
 
     fn analyse_enum(&mut self, env: &mut Env, stmt: &EnumStatement) {
-        let function_id = EnumId::new(self.file, self.arena.alloc(EnumData::default()));
+        let enum_id = EnumId::new(self.file, self.arena.alloc(EnumData::default()));
 
         if let Some((name_range, name)) = get_name(stmt) {
             let symbol = Symbol {
@@ -3800,7 +3755,7 @@ impl<'db> Analyser<'db> {
                 name_range,
                 node: SyntaxNodePtr::new(stmt.syntax()),
                 kind: SymbolKind::Constant,
-                ty: Type::Enum(function_id),
+                ty: Type::Enum(enum_id),
                 explicit: false,
                 description: None,
                 flags: SymbolFlags::CONST,
@@ -3813,19 +3768,16 @@ impl<'db> Analyser<'db> {
                 self.symbol(env, symbol)
             };
 
-            self.arena[function_id.idx()].symbol = Some(id);
+            self.arena[enum_id.idx()].symbol = Some(id);
             insert_symbol(&mut self.arena[self.const_table].members, name, id);
         }
 
-        let save_symbol = self.container;
-        self.container = Container::Enum(function_id);
         let mut value = 0;
         for property in stmt.members() {
-            if !self.analyse_enum_property(env, &property, value) {
+            if !self.analyse_enum_property(env, enum_id.idx(), &property, value) {
                 value += 1;
             }
         }
-        self.container = save_symbol;
     }
 
     fn analyse_expr_statement(&mut self, env: &mut Env, stmt: &ExpressionStatement) {
@@ -4480,7 +4432,14 @@ impl<'db> Analyser<'db> {
         TypeWithRange(self.analyse_expr(env, expr), expr.syntax().text_range())
     }
 
-    fn analyse_expr(&mut self, env: &mut Env, expr: &Expr) -> Type {
+    fn analyse_property_expr(&mut self, env: &mut Env, expr: &Expr, this: Type) -> TypeWithRange {
+        TypeWithRange(
+            self.analyse_expr_inner(env, expr, Some(this)),
+            expr.syntax().text_range(),
+        )
+    }
+
+    fn analyse_expr_inner(&mut self, env: &mut Env, expr: &Expr, this: Option<Type>) -> Type {
         let ty = match expr {
             Expr::Literal(expr) => self.literal_expression(expr),
             Expr::TableLiteral(expr) => self.analyse_table(env, expr),
@@ -4506,14 +4465,18 @@ impl<'db> Analyser<'db> {
             Expr::File(_) => Type::STRING,
             Expr::Line(_) => Type::INTEGER,
             Expr::Parenthesised(expr) => self.analyse_parenthesised(env, expr),
-            Expr::Function(expr) => self.function_expression(env, expr),
-            Expr::Lambda(expr) => self.lambda_expression(env, expr),
+            Expr::Function(expr) => self.function_expression(env, expr, this),
+            Expr::Lambda(expr) => self.lambda_expression(env, expr, this),
         };
 
         self.range_to_type
             .insert(expr.syntax().text_range(), ty.clone());
 
         ty
+    }
+
+    fn analyse_expr(&mut self, env: &mut Env, expr: &Expr) -> Type {
+        self.analyse_expr_inner(env, expr, None)
     }
 
     fn literal_expression(&mut self, expr: &LiteralExpression) -> Type {
@@ -4693,12 +4656,10 @@ impl<'db> Analyser<'db> {
 
     fn analyse_table(&mut self, env: &mut Env, expr: &TableLiteralExpression) -> Type {
         let table = TableId::new(self.file, self.arena.alloc(TableData::default()));
-        let save_symbol = self.container;
-        self.container = Container::Table(table);
+
         for member in expr.members() {
-            self.analyse_table_member(env, &member);
+            self.analyse_table_member(env, table.idx(), &member);
         }
-        self.container = save_symbol;
 
         Type::Primitive(Primitive::Table(Some(table)))
     }
@@ -4706,12 +4667,9 @@ impl<'db> Analyser<'db> {
     fn analyse_class_expression(&mut self, env: &mut Env, expr: &ClassExpression) -> Type {
         let class = self.class(env, expr);
 
-        let save_symbol = self.container;
-        self.container = Container::Class(class);
         for member in expr.members() {
-            self.analyse_class_member(env, &member);
+            self.analyse_class_member(env, class.idx(), &member);
         }
-        self.container = save_symbol;
 
         Type::Primitive(Primitive::Class(Some(class)))
     }
@@ -4770,7 +4728,7 @@ impl<'db> Analyser<'db> {
     }
 
     fn this_expression(&self, _expr: &ThisExpression) -> Type {
-        self.execution_container().into()
+        self.current_this().into()
     }
 
     fn analyse_root_access(&mut self, env: &Env, expr: &RootAccessExpression) -> Type {
@@ -4797,8 +4755,12 @@ impl<'db> Analyser<'db> {
     }
 
     fn base_expression(&mut self, expr: &BaseExpression) -> Type {
-        match self.execution_container() {
-            Container::Class(id) | Container::Instance(id) => match self.get(id).inherits {
+        match self
+            .current_this()
+            .to_class()
+            .or_else(|_| self.current_this().to_instance())
+        {
+            Ok(id) => match self.get(id).inherits {
                 Inherits::Yes(inherits) => Type::Primitive(Primitive::Class(Some(inherits))),
                 Inherits::YesButUnknown => Type::ANY,
                 Inherits::No => {
@@ -4979,8 +4941,12 @@ impl<'db> Analyser<'db> {
         };
 
         let kind = match expr {
-            Expr::Function(fexpr) => self.function_expression_with_expected(env, fexpr, Some(sig)),
-            Expr::Lambda(lexpr) => self.lambda_expression_with_expected(env, lexpr, Some(sig)),
+            Expr::Function(fexpr) => {
+                self.function_expression_with_expected(env, fexpr, None, Some(sig))
+            }
+            Expr::Lambda(lexpr) => {
+                self.lambda_expression_with_expected(env, lexpr, None, Some(sig))
+            }
             _ => return self.analyse_expr_with_range(env, expr),
         };
 
@@ -5009,7 +4975,7 @@ impl<'db> Analyser<'db> {
 
         let context = self
             .special_context(expr)
-            .unwrap_or_else(|| self.execution_container().into());
+            .unwrap_or_else(|| self.current_this().into());
 
         self.callable(env, &context, &obj, &arguments)
             .unwrap_or(Type::ANY)
@@ -5062,13 +5028,13 @@ impl<'db> Analyser<'db> {
                         .map(|&id| (id, None))
                     })
                     .or_else(|| {
-                        self.members_of_container(
-                            self.execution_container(),
+                        self.members_of_type(
+                            self.current_this(),
                             FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                             false,
                         )
                         .get(name)
-                        .map(|&id| (id, Some(self.execution_container().into())))
+                        .map(|&id| (id, Some(self.current_this().into())))
                     })
                     .or_else(|| {
                         self.members_of_table(
@@ -5098,7 +5064,7 @@ impl<'db> Analyser<'db> {
                 }
 
                 AssignmentLeftHandSide::CanCreate {
-                    parent: self.container.into(),
+                    parent: self.current_this(),
                     new_key: name_token.text().into(),
                     name_range: expr_range,
                     expr_range,
@@ -5359,8 +5325,8 @@ impl<'db> Analyser<'db> {
 
                 self.set_symbol(&ty, id);
 
-                if let NewSlotResult::CanAdd(container) = result {
-                    self.add_container_member(container, new_key, id);
+                if let NewSlotResult::CanAdd(ty) = result {
+                    self.add_member_to_type(ty, new_key, id);
                 }
             }
             AssignmentLeftHandSide::Exists {
@@ -5382,7 +5348,7 @@ impl<'db> Analyser<'db> {
                     // to solve this we check if name_range == range which distinguishes plain name
                     // expressions from other expressions
                     let parent = if name_range == expr_range {
-                        self.execution_container().into()
+                        self.current_this().into()
                     } else {
                         parent
                     };
@@ -5432,8 +5398,8 @@ impl<'db> Analyser<'db> {
 
                     self.set_symbol(&ty, id);
 
-                    if let NewSlotResult::CanAdd(container) = result {
-                        self.add_container_member(container, name, id);
+                    if let NewSlotResult::CanAdd(ty) = result {
+                        self.add_member_to_type(ty, name, id);
                     }
                 } else {
                     self.new_reference(name_range, symbol);
@@ -5463,6 +5429,22 @@ impl<'db> Analyser<'db> {
         }
     }
 
+    fn add_member_to_type(&mut self, ty: Type, name: Box<str>, symbol: SymbolId) {
+        match ty {
+            Type::Primitive(Primitive::Table(Some(id))) => {
+                if let Some(data) = self.get_mut(id) {
+                    insert_symbol(&mut data.members, name, symbol)
+                }
+            }
+            Type::Primitive(Primitive::Class(Some(id))) => {
+                if let Some(data) = self.get_mut(id) {
+                    insert_symbol(&mut data.members, name, symbol)
+                }
+            }
+            _ => {}
+        }
+    }
+
     // Binds right hand side function expression to the variable on the left
     // local a = {}
     // a.func <- function() {
@@ -5474,13 +5456,13 @@ impl<'db> Analyser<'db> {
         right_ty: &Type,
         left: &AssignmentLeftHandSide,
     ) {
-        if let Some(container) = left.container()
+        if let Some(this) = left.clone().this()
             && matches!(right, Expr::Function(_) | Expr::Lambda(_))
             && let Ok(id) = right_ty.to_function()
             && let Some(function) = self.get_mut(id)
             && let Some(imp) = function.imp.as_mut()
         {
-            imp.container = container;
+            imp.this = this;
         }
     }
 
@@ -6279,32 +6261,44 @@ impl<'db> Analyser<'db> {
         self.analyse_expr(env, &expr)
     }
 
-    fn function_expression(&mut self, env: &mut Env, expr: &FunctionExpression) -> Type {
-        self.function_expression_with_expected(env, expr, None)
+    fn function_expression(
+        &mut self,
+        env: &mut Env,
+        expr: &FunctionExpression,
+        this: Option<Type>,
+    ) -> Type {
+        self.function_expression_with_expected(env, expr, this, None)
     }
 
     fn function_expression_with_expected(
         &mut self,
         env: &mut Env,
         expr: &FunctionExpression,
+        this: Option<Type>,
         expected: Option<FunctionId>,
     ) -> Type {
-        let id = self.collect_function(env, expr, expected);
-        Type::Primitive(Primitive::Function(Some(id)))
+        let idx = self.collect_function(env, expr, this, expected);
+        Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx))))
     }
 
-    fn lambda_expression(&mut self, env: &mut Env, expr: &LambdaExpression) -> Type {
-        self.lambda_expression_with_expected(env, expr, None)
+    fn lambda_expression(
+        &mut self,
+        env: &mut Env,
+        expr: &LambdaExpression,
+        this: Option<Type>,
+    ) -> Type {
+        self.lambda_expression_with_expected(env, expr, this, None)
     }
 
     fn lambda_expression_with_expected(
         &mut self,
         env: &mut Env,
         expr: &LambdaExpression,
+        this: Option<Type>,
         expected: Option<FunctionId>,
     ) -> Type {
-        let id = self.collect_function(env, expr, expected);
-        Type::Primitive(Primitive::Function(Some(id)))
+        let idx = self.collect_function(env, expr, this, expected);
+        Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx))))
     }
 
     fn set_delegate(&mut self, context: &Type, arguments: &[TypeWithRange]) {
@@ -6327,9 +6321,9 @@ impl<'db> Analyser<'db> {
             return context.clone();
         };
 
-        let Ok(container) = Container::try_from(&first.0) else {
+        if !first.0.intersects_flags(TypeFlags::HAS_MEMBERS) {
             return context.clone();
-        };
+        }
 
         let Ok(id) = context.to_function() else {
             return context.clone();
@@ -6376,7 +6370,7 @@ impl<'db> Analyser<'db> {
             Some(expr) => {
                 let Ok(target) = ImportTarget::try_from(&expr.0).or_else(|_| {
                     if expr.0.type_flags().intersects(TypeFlags::NULL) {
-                        ImportTarget::try_from(self.execution_container())
+                        ImportTarget::try_from(self.current_this())
                     } else {
                         Err(())
                     }
@@ -6394,7 +6388,7 @@ impl<'db> Analyser<'db> {
                 target
             }
 
-            None => match ImportTarget::try_from(self.execution_container()) {
+            None => match ImportTarget::try_from(self.current_this()) {
                 Ok(i) => i,
                 Err(()) => return,
             },
