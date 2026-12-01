@@ -748,6 +748,14 @@ class class_ {
      * @nodiscard
      */
     function weakref();
+
+    /**
+     * Returns the parent class (if present)
+     * @type {function}
+     * @returns {class|null}
+     * @nodiscard
+     */
+    function getbase();
 }
 
 /** @type {class} */
