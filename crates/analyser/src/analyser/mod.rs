@@ -737,6 +737,24 @@ impl<'db> Analyser<'db> {
         self.get_scope_this(self.scope)
     }
 
+    fn add_member_to_type(&mut self, ty: Type, name: &str, symbol: SymbolId) {
+        for &prim in ty.primitives() {
+            match prim {
+                Primitive::Table(Some(id)) => {
+                    if let Some(data) = self.get_mut(id) {
+                        insert_symbol(&mut data.members, name.into(), symbol)
+                    }
+                }
+                Primitive::Class(Some(id)) => {
+                    if let Some(data) = self.get_mut(id) {
+                        insert_symbol(&mut data.members, name.into(), symbol)
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// This is only a speculation, you can actually execute static member as an instance
     /// and the other way around. The best approximation is this though
     fn try_swap_to_instance(
@@ -1804,21 +1822,14 @@ impl<'db> Analyser<'db> {
                 NewSlotResult::CanAdd(Type::Primitive(operand))
             }
             _ => {
-                if self
-                    .call_metamethod_primitive(
-                        env,
-                        operand,
+                if should_error {
+                    self.no_support(
+                        primitive_to_str_generic(&operand),
+                        "new slot operator",
                         range,
-                        "_newslot",
-                        arguments,
-                        should_error.then_some("new slot operator"),
-                    )
-                    .is_none()
-                {
-                    return NewSlotResult::NotAllowed;
+                    );
                 }
-
-                NewSlotResult::CanAdd(Type::Primitive(operand))
+                NewSlotResult::NotAllowed
             }
         }
     }
@@ -1829,42 +1840,36 @@ impl<'db> Analyser<'db> {
         operand: &TypeWithRange,
         arguments: &[TypeWithRange],
     ) -> NewSlotResult {
-        match &operand.0 {
-            Type::Never => {
-                self.no_support("never", "new slot operator", operand.1);
-                NewSlotResult::NotAllowed
-            }
-            Type::Enum(_) => {
-                self.no_support("enum", "new slot operator", operand.1);
-                NewSlotResult::NotAllowed
-            }
-            Type::Primitive(prim) => {
-                self.new_slot_primitive(env, *prim, operand.1, arguments, true)
-            }
-            Type::Union(union) => {
-                let mut allowed = false;
-                for prim in union.primitives.iter() {
-                    match self.new_slot_primitive(env, *prim, operand.1, arguments, false) {
-                        NewSlotResult::Allowed => allowed = true,
-                        NewSlotResult::CanAdd(id) => return NewSlotResult::CanAdd(id),
-                        NewSlotResult::NotAllowed => {}
+        let mut state = NewSlotResult::NotAllowed;
+        for prim in operand.0.primitives() {
+            match self.new_slot_primitive(env, *prim, operand.1, arguments, false) {
+                NewSlotResult::Allowed => match state {
+                    NewSlotResult::CanAdd(_) | NewSlotResult::Allowed => {}
+                    NewSlotResult::NotAllowed => {
+                        state = NewSlotResult::Allowed;
                     }
-                }
-
-                if allowed {
-                    return NewSlotResult::Allowed;
-                }
-
-                if union.is_strict() {
-                    self.no_support(
-                        &self.type_to_str(&operand.0, TypeFormatFlags::empty()),
-                        "new slot operator",
-                        operand.1,
-                    );
-                }
-                NewSlotResult::NotAllowed
+                },
+                NewSlotResult::CanAdd(new) => match state {
+                    NewSlotResult::CanAdd(other) => {
+                        state = NewSlotResult::CanAdd(new.merge(&other));
+                    }
+                    NewSlotResult::Allowed => {}
+                    NewSlotResult::NotAllowed => {
+                        state = NewSlotResult::CanAdd(new);
+                    }
+                },
+                NewSlotResult::NotAllowed => {}
             }
         }
+
+        if matches!(state, NewSlotResult::NotAllowed) && operand.0.is_strict() {
+            self.no_support(
+                &self.type_to_str(&operand.0, TypeFormatFlags::empty()),
+                "new slot operator",
+                operand.1,
+            );
+        }
+        state
     }
 
     fn delete_primitive(
@@ -3742,7 +3747,7 @@ impl<'db> Analyser<'db> {
         self.arena[idx].symbol = Some(id);
 
         if let Some(ty) = this {
-            self.add_member_to_type(ty, name, id);
+            self.add_member_to_type(ty, &name, id);
         }
     }
 
@@ -5326,7 +5331,7 @@ impl<'db> Analyser<'db> {
                 self.set_symbol(&ty, id);
 
                 if let NewSlotResult::CanAdd(ty) = result {
-                    self.add_member_to_type(ty, new_key, id);
+                    self.add_member_to_type(ty, &new_key, id);
                 }
             }
             AssignmentLeftHandSide::Exists {
@@ -5399,7 +5404,7 @@ impl<'db> Analyser<'db> {
                     self.set_symbol(&ty, id);
 
                     if let NewSlotResult::CanAdd(ty) = result {
-                        self.add_member_to_type(ty, name, id);
+                        self.add_member_to_type(ty, &name, id);
                     }
                 } else {
                     self.new_reference(name_range, symbol);
@@ -5426,22 +5431,6 @@ impl<'db> Analyser<'db> {
                 self.new_slot(env, &operand, &arguments);
             }
             AssignmentLeftHandSide::Invalid(_) => {}
-        }
-    }
-
-    fn add_member_to_type(&mut self, ty: Type, name: Box<str>, symbol: SymbolId) {
-        match ty {
-            Type::Primitive(Primitive::Table(Some(id))) => {
-                if let Some(data) = self.get_mut(id) {
-                    insert_symbol(&mut data.members, name, symbol)
-                }
-            }
-            Type::Primitive(Primitive::Class(Some(id))) => {
-                if let Some(data) = self.get_mut(id) {
-                    insert_symbol(&mut data.members, name, symbol)
-                }
-            }
-            _ => {}
         }
     }
 
