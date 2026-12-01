@@ -125,17 +125,17 @@ const fn to_operand_and_arguments(
     (operand, arguments)
 }
 
-fn lhs_container(lhs: Option<&AssignmentLeftHandSide>) -> Option<Container> {
-    let parent = match lhs {
-        Some(
+impl AssignmentLeftHandSide {
+    fn container(&self) -> Option<Container> {
+        let parent = match self {
             AssignmentLeftHandSide::CanCreate { parent, .. }
-            | AssignmentLeftHandSide::NonStringName { parent, .. },
-        ) => parent,
-        Some(AssignmentLeftHandSide::Exists { parent, .. }) => parent.as_ref()?,
-        Some(AssignmentLeftHandSide::Invalid(_)) | None => return None,
-    };
+            | AssignmentLeftHandSide::NonStringName { parent, .. } => parent,
+            AssignmentLeftHandSide::Exists { parent, .. } => parent.as_ref()?,
+            AssignmentLeftHandSide::Invalid(_) => return None,
+        };
 
-    parent.find(|prim| Container::try_from(prim).ok())
+        parent.find(|prim| Container::try_from(prim).ok())
+    }
 }
 
 fn get_name<T: HasName>(node: &T) -> Option<(TextRange, Box<str>)> {
@@ -607,15 +607,15 @@ impl<'db> Analyser<'db> {
         id
     }
 
-    fn set_symbol(&mut self, typ: &Type, symbol: SymbolId) {
-        if let Ok(id) = typ.to_class()
+    fn set_symbol(&mut self, ty: &Type, symbol: SymbolId) {
+        if let Ok(id) = ty.to_class()
             && let Some(class) = self.get_mut(id)
             && class.symbol.is_none()
         {
             class.symbol = Some(symbol);
         }
 
-        if let Ok(id) = typ.to_function()
+        if let Ok(id) = ty.to_function()
             && let Some(function) = self.get_mut(id)
             && function.symbol.is_none()
         {
@@ -2450,7 +2450,7 @@ impl<'db> Analyser<'db> {
 
         self.enter_function_scope(range, idx);
 
-        let raw_param_types = node.parameter_list().map_or_else(Vec::new, |param_list| {
+        let raw_param_types = node.parameter_list().map_or_default(|param_list| {
             self.collect_params(env, id.idx(), param_list.parameters(), expected)
         });
 
@@ -3623,16 +3623,17 @@ impl<'db> Analyser<'db> {
     fn analyse_class_statement(&mut self, env: &mut Env, stmt: &ClassStatement) {
         let class = self.class(env, stmt);
 
-        let name = stmt.name().map(|n| self.assignment_lhs(env, &n));
-        self.symbol_from_expr::<true, _>(
-            env,
-            stmt,
-            name,
-            TypeWithRange(
-                Type::Primitive(Primitive::Class(Some(class))),
-                stmt.syntax().text_range(),
-            ),
-        );
+        if let Some(name) = stmt.name().map(|n| self.assignment_lhs(env, &n)) {
+            self.symbol_from_expr::<true, _>(
+                env,
+                stmt,
+                name,
+                TypeWithRange(
+                    Type::Primitive(Primitive::Class(Some(class))),
+                    stmt.syntax().text_range(),
+                ),
+            );
+        };
 
         let save_symbol = self.container;
         self.container = Container::Class(class);
@@ -5304,16 +5305,16 @@ impl<'db> Analyser<'db> {
         &mut self,
         env: &mut Env,
         expr: &T,
-        name: Option<AssignmentLeftHandSide>,
+        name: AssignmentLeftHandSide,
         value: TypeWithRange,
     ) {
         match name {
-            Some(AssignmentLeftHandSide::CanCreate {
+            AssignmentLeftHandSide::CanCreate {
                 parent,
                 name_range,
                 new_key,
                 expr_range,
-            }) => {
+            } => {
                 let (operand, arguments) =
                     to_operand_and_arguments(parent, expr_range, name_range, value.clone());
 
@@ -5322,7 +5323,11 @@ impl<'db> Analyser<'db> {
                     return;
                 }
 
-                let typ = value.0.add_any();
+                let ty = if IS_CLASS {
+                    value.0.clone()
+                } else {
+                    value.0.add_any()
+                };
 
                 let symbol = Symbol {
                     name: new_key.clone(),
@@ -5331,14 +5336,14 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: !IS_CLASS,
                     },
-                    ty: value.0.add_any(),
+                    ty: ty.clone(),
                     explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
                 };
 
                 let id = if let Some(doc) = expr.doc() {
-                    let ty = TypeWithRange(symbol.ty.clone(), expr.syntax().text_range());
+                    let ty = TypeWithRange(ty.clone(), expr.syntax().text_range());
                     self.symbol_with_comment(
                         env,
                         symbol,
@@ -5352,26 +5357,18 @@ impl<'db> Analyser<'db> {
                 self.range_to_type
                     .insert(expr_range, self.symbol_value(env, id));
 
-                self.set_symbol(&typ, id);
+                self.set_symbol(&ty, id);
 
                 if let NewSlotResult::CanAdd(container) = result {
                     self.add_container_member(container, new_key, id);
-
-                    if !IS_CLASS
-                        && let Ok(id) = typ.to_function()
-                        && let Some(function) = self.get_mut(id)
-                        && let Some(imp) = function.imp.as_mut()
-                    {
-                        imp.container = container;
-                    }
                 }
             }
-            Some(AssignmentLeftHandSide::Exists {
+            AssignmentLeftHandSide::Exists {
                 parent,
                 symbol,
                 name_range,
                 expr_range,
-            }) => {
+            } => {
                 if let Some(parent) = parent {
                     // Problematic: when we have something like
                     // ::a <- 1
@@ -5399,6 +5396,12 @@ impl<'db> Analyser<'db> {
                     }
 
                     let name = self.get(symbol).name.clone();
+                    let ty = if IS_CLASS {
+                        value.0.clone()
+                    } else {
+                        value.0.add_any()
+                    };
+
                     let symbol = Symbol {
                         name: name.clone(),
                         name_range,
@@ -5406,16 +5409,14 @@ impl<'db> Analyser<'db> {
                         kind: SymbolKind::Property {
                             show_inlay_hint: !IS_CLASS,
                         },
-                        ty: value.0.add_any(),
+                        ty: ty.clone(),
                         explicit: false,
                         description: None,
                         flags: SymbolFlags::empty(),
                     };
 
-                    let ty = symbol.ty.clone();
-
                     let id = if let Some(doc) = expr.doc() {
-                        let ty = TypeWithRange(symbol.ty.clone(), expr.syntax().text_range());
+                        let ty = TypeWithRange(ty.clone(), expr.syntax().text_range());
                         self.symbol_with_comment(
                             env,
                             symbol,
@@ -5433,13 +5434,6 @@ impl<'db> Analyser<'db> {
 
                     if let NewSlotResult::CanAdd(container) = result {
                         self.add_container_member(container, name, id);
-
-                        if let Ok(id) = ty.to_function()
-                            && let Some(function) = self.get_mut(id)
-                            && let Some(imp) = function.imp.as_mut()
-                        {
-                            imp.container = container;
-                        }
                     }
                 } else {
                     self.new_reference(name_range, symbol);
@@ -5456,108 +5450,93 @@ impl<'db> Analyser<'db> {
                     });
                 }
             }
-            Some(AssignmentLeftHandSide::NonStringName {
+            AssignmentLeftHandSide::NonStringName {
                 parent,
                 name,
                 expr_range,
-            }) => {
-                let container = Container::try_from(&parent);
-                let id = value.0.to_function();
-
+            } => {
                 let arguments = [name, value];
                 let operand = TypeWithRange(parent, expr_range);
                 self.new_slot(env, &operand, &arguments);
-
-                if let Ok(container) = container
-                    && let Ok(id) = id
-                    && let Some(function) = self.get_mut(id)
-                    && let Some(imp) = function.imp.as_mut()
-                {
-                    imp.container = container;
-                }
             }
-            _ => {}
+            AssignmentLeftHandSide::Invalid(_) => {}
         }
     }
 
-    fn new_slot_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
-        let right_kind = expr.rhs().map(|r| self.analyse_expr(env, &r));
-        let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
-
-        let right = right_kind.as_ref().map_or_else(
-            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
-            |r| {
-                TypeWithRange (
-                r.clone(),
-                expr
-                    .rhs()
-                    .expect(
-                        "For right_kind to be Some, rhs has to exist in order to do collect_expr",
-                    )
-                    .syntax()
-                    .text_range(),
-            )
-            },
-        );
-
-        self.symbol_from_expr::<false, _>(env, expr, left, right);
-
-        right_kind.unwrap_or(Type::ANY)
-    }
-
-    fn assign_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
-        let right_kind = expr.rhs().map(|r| self.analyse_expr(env, &r));
-        let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
-
-        let right = right_kind.as_ref().map_or_else(
-            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
-            |r| {
-                TypeWithRange (r.clone(),
-                expr
-                    .rhs()
-                    .expect(
-                        "For right_kind to be Some, rhs has to exist in order to do collect_expr",
-                    )
-                    .syntax()
-                    .text_range(),
-            )
-            },
-        );
-
-        // Binds right hand side function expression to the variable on the left
-        // local a = {}
-        // a.func <- function() {
-        // ...
-        // }
-        if let Some(container) = lhs_container(left.as_ref())
-            // && matches!(right_kind, Some(ExpressionKind::Literal(_)))
-            && let Ok(id) = right.0.to_function()
+    // Binds right hand side function expression to the variable on the left
+    // local a = {}
+    // a.func <- function() {
+    // ...
+    // }
+    fn try_rebind_function_container(
+        &mut self,
+        right: &Expr,
+        right_ty: &Type,
+        left: &AssignmentLeftHandSide,
+    ) {
+        if let Some(container) = left.container()
+            && matches!(right, Expr::Function(_) | Expr::Lambda(_))
+            && let Ok(id) = right_ty.to_function()
             && let Some(function) = self.get_mut(id)
             && let Some(imp) = function.imp.as_mut()
         {
             imp.container = container;
         }
+    }
 
-        let ty = right_kind.unwrap_or(Type::ANY);
+    fn new_slot_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let right = expr.rhs().map_or_else(
+            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
+            |r| self.analyse_expr_with_range(env, &r),
+        );
+        let Some(left) = expr.lhs().map(|l| self.assignment_lhs(env, &l)) else {
+            return right.0;
+        };
+
+        let ret = right.0.clone();
+
+        if let Some(rhs) = expr.rhs() {
+            self.try_rebind_function_container(&rhs, &right.0, &left);
+        }
+        self.symbol_from_expr::<false, _>(env, expr, left, right);
+
+        ret
+    }
+
+    fn assign_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+        let right = expr.rhs().map_or_else(
+            || TypeWithRange(Type::ANY, expr.syntax().text_range()),
+            |r| self.analyse_expr_with_range(env, &r),
+        );
+
+        let Some(left) = expr.lhs().map(|l| self.assignment_lhs(env, &l)) else {
+            return right.0;
+        };
+
+        let ret = right.0.clone();
+
+        if let Some(rhs) = expr.rhs() {
+            self.try_rebind_function_container(&rhs, &right.0, &left);
+        }
 
         match left {
-            Some(AssignmentLeftHandSide::CanCreate {
+            AssignmentLeftHandSide::CanCreate {
                 parent,
                 expr_range,
                 name_range,
                 ..
-            }) => {
+            } => {
                 let (operand, arguments) =
                     to_operand_and_arguments(parent, expr_range, name_range, right);
 
                 self.set(env, &operand, &arguments);
             }
-            Some(AssignmentLeftHandSide::Exists {
+            AssignmentLeftHandSide::Exists {
                 parent,
                 symbol,
                 expr_range,
                 name_range,
-            }) => {
+            } => {
                 self.new_reference(name_range, symbol);
                 if self.get(symbol).flags.intersects(SymbolFlags::CONST) {
                     let name = &self.get(symbol).name;
@@ -5566,19 +5545,15 @@ impl<'db> Analyser<'db> {
                         range: expr_range,
                         ..Default::default()
                     });
-                    return ty;
+                    return ret;
                 }
 
                 if let Some(parent) = parent {
                     let (operand, arguments) =
                         to_operand_and_arguments(parent, expr_range, name_range, right.clone());
                     if self.set(env, &operand, &arguments).is_none() {
-                        return ty;
+                        return ret;
                     }
-                }
-
-                if symbol.file() != self.file {
-                    return ty;
                 }
 
                 let is_explicit = self.get(symbol).explicit;
@@ -5595,19 +5570,19 @@ impl<'db> Analyser<'db> {
                 env.narrowed.insert(symbol, flow);
                 // self.apply_narrowing(symbol, expr_range.end(), flow);
             }
-            Some(AssignmentLeftHandSide::NonStringName {
+            AssignmentLeftHandSide::NonStringName {
                 parent,
                 name,
                 expr_range,
-            }) => {
+            } => {
                 let arguments = [name, right];
                 let operand = TypeWithRange(parent, expr_range);
                 self.set(env, &operand, &arguments);
             }
 
-            _ => {}
+            AssignmentLeftHandSide::Invalid(_) => {}
         }
-        ty
+        ret
     }
 
     fn comma_operator(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
