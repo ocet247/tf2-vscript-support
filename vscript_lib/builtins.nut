@@ -544,7 +544,7 @@ class function_ {
     /**
      * Clones the target function and binds it to a specified context object.
      * @type {function}
-     * @param {table|class|instance|null} environment
+     * @param {table|class|instance} environment
      * @returns {function}
      * @nodiscard
      */
@@ -553,7 +553,7 @@ class function_ {
     /**
      * Calls the function with a non-default context object.
      * @type {function}
-     * @param {table|class|instance|null} environment
+     * @param {any} environment
      * @varargs {any}
      * @returns {any}
      */
@@ -618,7 +618,7 @@ class function_ {
     /**
      * Calls the function with a non-default context object, bypassing Squirrel error callbacks.
      * @type {function}
-     * @param {table|class|instance|null} environment
+     * @param {any} environment
      * @varargs {any}
      * @returns {any}
      */
