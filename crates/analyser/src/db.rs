@@ -253,12 +253,7 @@ impl VScriptDatabase for Database {
             .filter_map(|entry| {
                 let url = entry.key();
 
-                if url.origin() != scripts_url.origin() {
-                    return None;
-                }
-
                 let relative = url.path().strip_prefix(prefix)?;
-                let relative = relative.strip_prefix('/')?;
 
                 if !std::path::Path::new(relative)
                     .extension()

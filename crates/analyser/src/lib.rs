@@ -24,7 +24,7 @@ use crate::{
     class::Inherits,
     db::{top_const_members, top_root_members, top_source_and_root_members, top_source_members},
     function::FunctionImpl,
-    imports::IncludeScope,
+    imports::{Import, IncludeScope},
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     table::TableData,
     types::primitive_to_str_generic,
@@ -204,7 +204,7 @@ pub trait Analysable {
     fn file(&self) -> File;
     fn db(&self) -> &dyn VScriptDatabase;
     fn arena(&self) -> &SourceArena;
-    fn imports(&self) -> &[(IncludeScope, File)];
+    fn imports(&self) -> &[Import];
     fn typed_imports(&self) -> &FxHashMap<TableOrClass, Vec<File>>;
     fn scope(&self, offset: TextSize) -> ScopeId;
     fn source_table(&self) -> TableId;
@@ -356,8 +356,8 @@ pub trait Analysable {
         match settings {
             ImportMembers::Target(target) => {
                 if target == TableOrClass::Table(self.source_table()) {
-                    for &(_, f) in self.imports() {
-                        result.extend(top_source_members(db, f));
+                    for &Import { file, .. } in self.imports() {
+                        result.extend(top_source_members(db, file));
                     }
                 }
                 for &f in self.typed_imports().get(&target).into_iter().flatten() {
@@ -365,15 +365,15 @@ pub trait Analysable {
                 }
             }
             ImportMembers::Const => {
-                for &(_, f) in self.imports() {
-                    result.extend(top_const_members(db, f));
+                for &Import { file, .. } in self.imports() {
+                    result.extend(top_const_members(db, file));
                 }
             }
             ImportMembers::Root => {
-                for &(scope, f) in self.imports() {
+                for &Import { scope, file } in self.imports() {
                     result.extend(match scope {
-                        IncludeScope::Root => top_source_and_root_members(db, f),
-                        IncludeScope::Inherit => top_root_members(db, f),
+                        IncludeScope::Root => top_source_and_root_members(db, file),
+                        IncludeScope::Inherit => top_root_members(db, file),
                     });
                 }
                 for &f in self
@@ -1238,7 +1238,7 @@ impl Analysable for AnalysisHost<'_> {
         self.0
     }
 
-    fn imports(&self) -> &[(IncludeScope, File)] {
+    fn imports(&self) -> &[Import] {
         &self.analysis().imports
     }
 
@@ -1289,7 +1289,7 @@ impl Analysable for AnalysisHost<'_> {
 
 #[derive(Debug, PartialEq)]
 pub struct Analysis {
-    imports: Vec<(IncludeScope, File)>,
+    imports: Vec<Import>,
     typed_imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,

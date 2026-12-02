@@ -1,5 +1,6 @@
 use ::db::File;
-use rustc_hash::{FxHashMap, FxHashSet};
+use petgraph::{algo::tarjan_scc, graph::DiGraph};
+use rustc_hash::FxHashMap;
 use sq_3_parser::{
     AstNode, SyntaxNode, TextRange,
     ast::{self, CallExpression, Expr, ExpressionWrapper, HasName, LiteralExpressionKind},
@@ -23,6 +24,21 @@ pub enum IncludeScope {
     Inherit,
     /// `IncludeScript("a", getroottable())`.
     Root,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Import {
+    pub file: File,
+    pub scope: IncludeScope,
+}
+
+/// Same file twice: the later run overrides the earlier one, so move it to the end.
+fn push(out: &mut Vec<Import>, mut new: Import) {
+    if let Some(pos) = out.iter().position(|i| i.file == new.file) {
+        let old = out.remove(pos);
+        new.scope = compose(old.scope, new.scope);
+    }
+    out.push(new);
 }
 
 const fn compose(outer: IncludeScope, inner: IncludeScope) -> IncludeScope {
@@ -134,7 +150,30 @@ pub fn direct_includes(db: &dyn VScriptDatabase, file: File) -> Vec<Include> {
     out
 }
 
-/// target -> [(includer, index into includer's `direct_includes`)], ordered by `ws`.
+/// `file` and everything it transitively includes, dependencies first.
+fn closure(
+    db: &dyn VScriptDatabase,
+    file: File,
+    scope: IncludeScope,
+    stack: &mut Vec<File>,
+    out: &mut Vec<Import>,
+) {
+    stack.push(file);
+    for inc in direct_includes(db, file) {
+        if !stack.contains(&inc.file) {
+            closure(db, inc.file, compose(scope, inc.scope), stack, out);
+        }
+    }
+    stack.pop();
+    push(out, Import { file, scope });
+}
+
+pub fn closure_of(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
+    let mut out = Vec::new();
+    closure(db, file, IncludeScope::Inherit, &mut Vec::new(), &mut out);
+    out.into_iter().map(|i| i.file).collect()
+}
+
 #[salsa::tracked(returns(ref))]
 pub fn reverse_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<(File, usize)>> {
     let mut map: FxHashMap<File, Vec<(File, usize)>> = FxHashMap::default();
@@ -146,106 +185,101 @@ pub fn reverse_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<(File, usi
     map
 }
 
-/// `file` and everything it transitively includes, dependencies first.
-fn closure(
-    db: &dyn VScriptDatabase,
-    file: File,
-    scope: IncludeScope,
-    seen: &mut FxHashSet<File>,
-    out: &mut Vec<(IncludeScope, File)>,
-) {
-    if !seen.insert(file) {
-        return;
-    }
-    for inc in direct_includes(db, file) {
-        closure(db, inc.file, compose(scope, inc.scope), seen, out);
-    }
-    out.push((scope, file));
-}
-
-/// Files in `file`'s own include tree (including itself).
-pub fn closure_of(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
+fn context(db: &dyn VScriptDatabase, node: File, visiting: &mut Vec<File>) -> Vec<Import> {
     let mut out = Vec::new();
-    closure(
-        db,
-        file,
-        IncludeScope::Inherit,
-        &mut FxHashSet::default(),
-        &mut out,
-    );
-    out.into_iter().map(|(_, f)| f).collect()
-}
-
-/// What already ran in `node`'s scope before `node`, for every includer.
-fn prelude(
-    db: &dyn VScriptDatabase,
-    node: File,
-    visiting: &mut FxHashSet<File>,
-) -> Vec<(IncludeScope, File)> {
-    let mut out = Vec::new();
-    if !visiting.insert(node) {
+    if visiting.contains(&node) {
         return out;
     }
+    visiting.push(node);
 
     for &(parent, idx) in reverse_index(db).get(&node).into_iter().flatten() {
-        let siblings = direct_includes(db, parent);
-        let via = siblings[idx].scope;
-        // If we're included into the root, only root-scoped things are guaranteed
-        // to be in our scope; otherwise we share the parent's scope.
-        let keep = |s: IncludeScope| via == IncludeScope::Inherit || s == IncludeScope::Root;
+        let sibs = direct_includes(db, parent);
+        let via = sibs[idx].scope;
+        let keep = |i: &Import| via == IncludeScope::Inherit || i.scope == IncludeScope::Root;
 
-        out.extend(
-            prelude(db, parent, visiting)
-                .into_iter()
-                .filter(|(s, _)| keep(*s)),
-        );
-
-        for sib in &siblings[..idx] {
+        for i in context(db, parent, visiting).into_iter().filter(keep) {
+            push(&mut out, i);
+        }
+        for sib in &sibs[..idx] {
             let mut tmp = Vec::new();
-            closure(db, sib.file, sib.scope, &mut FxHashSet::default(), &mut tmp);
-            out.extend(tmp.into_iter().filter(|(s, _)| keep(*s)));
+            closure(db, sib.file, sib.scope, &mut vec![parent], &mut tmp);
+            for i in tmp.into_iter().filter(keep) {
+                push(&mut out, i);
+            }
         }
     }
 
-    visiting.remove(&node);
+    visiting.pop();
     out
 }
 
-/// Every file whose members `file` can see (excluding the std libs, which the
-/// analyser adds itself), in execution order, deduplicated.
 #[salsa::tracked(returns(ref))]
-pub fn import_list(db: &dyn VScriptDatabase, file: File) -> Vec<(IncludeScope, File)> {
-    let mut seen = FxHashSet::default();
-    seen.insert(file);
+pub fn raw_imports(db: &dyn VScriptDatabase, file: File) -> Vec<Import> {
     let mut out = Vec::new();
-
-    for (s, f) in prelude(db, file, &mut FxHashSet::default()) {
-        if seen.insert(f) {
-            out.push((s, f));
-        }
+    for i in context(db, file, &mut Vec::new()) {
+        push(&mut out, i);
     }
     for inc in direct_includes(db, file) {
-        closure(db, inc.file, inc.scope, &mut seen, &mut out);
+        if !closure_of(db, inc.file).contains(&file) {
+            closure(db, inc.file, inc.scope, &mut vec![file], &mut out);
+        }
+    }
+    out.retain(|i| i.file != file && !closure_of(db, i.file).contains(&file));
+    out
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn cycle_groups(db: &dyn VScriptDatabase) -> FxHashMap<File, usize> {
+    let files = db.workspace().files(db);
+    let mut g = DiGraph::<File, ()>::new();
+    let ix: FxHashMap<File, _> = files.iter().map(|&f| (f, g.add_node(f))).collect();
+    for &f in files {
+        for i in raw_imports(db, f) {
+            if let Some(&t) = ix.get(&i.file) {
+                g.add_edge(ix[&f], t, ());
+            }
+        }
     }
 
-    // Drop anything that itself includes `file`: that would make
-    // analysis(file) <-> analysis(f) cyclic.
-    out.retain(|&(_, f)| !closure_of(db, f).contains(&file) || f == file);
+    let mut out = FxHashMap::default();
+    for (n, comp) in tarjan_scc(&g).into_iter().enumerate() {
+        if comp.len() > 1 {
+            for node in comp {
+                out.insert(g[node], n);
+            }
+        }
+    }
     out
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn import_list(db: &dyn VScriptDatabase, file: File) -> Vec<Import> {
+    let groups = cycle_groups(db);
+    let Some(&mine) = groups.get(&file) else {
+        return raw_imports(db, file).clone();
+    };
+
+    let files = db.workspace().files(db);
+    let rank = |f: File| files.iter().position(|&x| x == f).unwrap_or(usize::MAX);
+
+    raw_imports(db, file)
+        .iter()
+        .copied()
+        .filter(|i| groups.get(&i.file) != Some(&mine) || rank(i.file) < rank(file))
+        .collect()
 }
 
 #[salsa::tracked(returns(ref))]
 pub fn dependents_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<File>> {
     let mut map: FxHashMap<File, Vec<File>> = FxHashMap::default();
     for &f in db.workspace().files(db) {
-        for &(_, dep) in import_list(db, f) {
-            map.entry(dep).or_default().push(f);
+        for i in import_list(db, f) {
+            map.entry(i.file).or_default().push(f);
         }
     }
     map
 }
 
-/// Files that see `file`'s members: re-check these when `file` changes.
 pub fn dependents(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
     dependents_index(db).get(&file).cloned().unwrap_or_default()
 }

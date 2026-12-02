@@ -11,7 +11,7 @@ mod session;
     unsafe_code
 )]
 mod vendored;
-use std::{panic::RefUnwindSafe, path::PathBuf};
+use std::panic::RefUnwindSafe;
 
 use analyser::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,

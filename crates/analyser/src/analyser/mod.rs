@@ -40,7 +40,7 @@ use crate::{
     enum_::EnumData,
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
-    imports::{IncludeScope, closure_of, import_list},
+    imports::{Import, IncludeScope, closure_of, import_list},
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
@@ -231,7 +231,7 @@ pub struct Analyser<'db> {
     db: &'db dyn VScriptDatabase,
     file: File,
 
-    imports: Vec<(IncludeScope, File)>,
+    imports: Vec<Import>,
     typed_imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,
@@ -278,7 +278,7 @@ impl Analysable for Analyser<'_> {
         &self.arena
     }
 
-    fn imports(&self) -> &[(IncludeScope, File)] {
+    fn imports(&self) -> &[Import] {
         &self.imports
     }
 
@@ -384,8 +384,13 @@ impl<'db> Analyser<'db> {
             libs.push(folded_lib);
         }
 
-        let mut imports: Vec<(IncludeScope, File)> =
-            libs.into_iter().map(|l| (IncludeScope::Root, l)).collect();
+        let mut imports: Vec<Import> = libs
+            .into_iter()
+            .map(|file| Import {
+                scope: IncludeScope::Root,
+                file,
+            })
+            .collect();
         imports.extend(import_list(db, file).iter().copied());
 
         let mut this = Self {

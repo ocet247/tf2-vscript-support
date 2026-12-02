@@ -18,6 +18,7 @@ line-index = { workspace = true }
 bitflags = { workspace = true }
 log = { workspace = true }
 dunce = { workspace = true }
+petgraph = "0.8.3"
 
 [lints]
 workspace = true

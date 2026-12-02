@@ -1,6 +1,6 @@
 use analyser::{
     Analysable, AnalysisHost, FunctionBack, FunctionIdResolution, ParamsState, Primitive, Type,
-    TypeFormatFlags, VScriptDatabase, parse, token_name_range,
+    TypeFormatFlags, VScriptDatabase, parse,
 };
 use lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
