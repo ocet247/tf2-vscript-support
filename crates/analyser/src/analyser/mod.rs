@@ -28,11 +28,11 @@ use string_literals::CLASSNAMES_TO_CLASSES;
 
 use crate::{
     Analysable, Analysis, Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionIdResolution,
-    ImportMembers, TypeFormatFlags,
+    ImportMembers, TableOrClass, TypeFormatFlags,
     analyser::narrowing::remove_falsy_from_type,
     arena::{
-        ArenaAlloc, ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, ImportTarget,
-        Scope, ScopeId, SourceArena, StringLiteralData, StringLiteralId, SymbolId, TableId,
+        ArenaAlloc, ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, Scope, ScopeId,
+        SourceArena, StringLiteralData, StringLiteralId, SymbolId, TableId,
     },
     array::ArrayData,
     class::{ClassData, Inherits},
@@ -48,7 +48,7 @@ use crate::{
     },
 };
 
-macro_rules! dispatch_union {
+macro_rules! dispatch_metamethod {
     // For methods returning Option<T>
     ($self:ident, $env: expr,  $operand:expr, $error_keyword:expr, $single_method:ident $(, $extra:expr)*) => {{
         match &$operand.0 {
@@ -260,7 +260,7 @@ pub struct Analyser<'db> {
     db: &'db dyn VScriptDatabase,
     file: File,
 
-    imports: FxHashMap<ImportTarget, Vec<File>>,
+    imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,
     source_table: Idx<TableData>,
@@ -290,7 +290,7 @@ pub struct Analyser<'db> {
     symbol_to_ranges: FxHashMap<SymbolId, FxHashSet<TextRange>>,
     diagnostics: Vec<Diagnostic>,
 
-    extensions: FxHashMap<ImportTarget, SymbolTable>,
+    extensions: FxHashMap<TableOrClass, SymbolTable>,
 }
 
 impl Analysable for Analyser<'_> {
@@ -306,7 +306,7 @@ impl Analysable for Analyser<'_> {
         &self.arena
     }
 
-    fn imports(&self) -> &FxHashMap<ImportTarget, Vec<File>> {
+    fn imports(&self) -> &FxHashMap<TableOrClass, Vec<File>> {
         &self.imports
     }
 
@@ -359,7 +359,7 @@ impl Analysable for Analyser<'_> {
         &self.diagnostics
     }
 
-    fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
+    fn extensions(&self) -> &FxHashMap<TableOrClass, SymbolTable> {
         &self.extensions
     }
 }
@@ -410,7 +410,7 @@ impl<'db> Analyser<'db> {
         }
 
         if !libs.is_empty() {
-            imports.insert(ImportTarget::Table(TableId::new(file, root_table)), libs);
+            imports.insert(TableOrClass::Table(TableId::new(file, root_table)), libs);
         }
 
         let mut this = Self {
@@ -1700,7 +1700,7 @@ impl<'db> Analyser<'db> {
 
                 // possibly change error_range.start() to the real offset parameter?
                 let Some(member) =
-                    self.find_member_id(This::Table(delegate_idx), metamethod, range.end())
+                    self.find_member_id(TableOrClass::Table(delegate_idx), metamethod, range.end())
                 else {
                     if let Some(keyword) = error_keyword {
                         self.diagnostics.push(Diagnostic {
@@ -1724,7 +1724,8 @@ impl<'db> Analyser<'db> {
                     return Some(Type::ANY);
                 };
 
-                let Some(member) = self.find_member_id(This::Class(id), metamethod, range.start())
+                let Some(member) =
+                    self.find_member_id(TableOrClass::Class(id), metamethod, range.start())
                 else {
                     if let Some(keyword) = error_keyword {
                         let repr = self.primitive_to_str(&callable, TypeFormatFlags::NO_LITERALS);
@@ -1805,7 +1806,6 @@ impl<'db> Analyser<'db> {
         operand: Primitive,
         range: TextRange,
         arguments: &[TypeWithRange],
-        should_error: bool,
     ) -> NewSlotResult {
         match operand {
             Primitive::Class(id) => {
@@ -1821,16 +1821,7 @@ impl<'db> Analyser<'db> {
                 self.call_metamethod_primitive(env, operand, range, "_newslot", arguments, None);
                 NewSlotResult::CanAdd(Type::Primitive(operand))
             }
-            _ => {
-                if should_error {
-                    self.no_support(
-                        primitive_to_str_generic(&operand),
-                        "new slot operator",
-                        range,
-                    );
-                }
-                NewSlotResult::NotAllowed
-            }
+            _ => NewSlotResult::NotAllowed,
         }
     }
 
@@ -1842,7 +1833,7 @@ impl<'db> Analyser<'db> {
     ) -> NewSlotResult {
         let mut state = NewSlotResult::NotAllowed;
         for prim in operand.0.primitives() {
-            match self.new_slot_primitive(env, *prim, operand.1, arguments, false) {
+            match self.new_slot_primitive(env, *prim, operand.1, arguments) {
                 NewSlotResult::Allowed => match state {
                     NewSlotResult::CanAdd(_) | NewSlotResult::Allowed => {}
                     NewSlotResult::NotAllowed => {
@@ -1903,7 +1894,7 @@ impl<'db> Analyser<'db> {
         operand: &TypeWithRange,
         index: &TypeWithRange,
     ) -> Option<Type> {
-        dispatch_union!(
+        dispatch_metamethod!(
             self,
             env,
             operand,
@@ -1944,7 +1935,7 @@ impl<'db> Analyser<'db> {
         operand: &TypeWithRange,
         arguments: &[TypeWithRange],
     ) -> Option<Type> {
-        dispatch_union!(self, env, operand, "equals operator", set_single, arguments)
+        dispatch_metamethod!(self, env, operand, "equals operator", set_single, arguments)
     }
 
     fn no_support(&mut self, repr: &str, keyword: &str, range: TextRange) {
@@ -2067,7 +2058,7 @@ impl<'db> Analyser<'db> {
         with: &TypeWithRange,
         operator: BinaryOperator,
     ) -> Option<Type> {
-        dispatch_union!(
+        dispatch_metamethod!(
             self,
             env,
             operand,
@@ -2281,7 +2272,8 @@ impl<'db> Analyser<'db> {
                     return Some(Type::INSTANCE);
                 };
 
-                if let Some(id) = self.find_member_id(This::Class(id), "constructor", range.start())
+                if let Some(id) =
+                    self.find_member_id(TableOrClass::Class(id), "constructor", range.start())
                 {
                     self.symbol_to_ranges
                         .entry(id)
@@ -2324,7 +2316,7 @@ impl<'db> Analyser<'db> {
         callable: &TypeWithRange,
         arguments: &[TypeWithRange],
     ) -> Option<Type> {
-        dispatch_union!(
+        dispatch_metamethod!(
             self,
             env,
             callable,
@@ -6357,29 +6349,32 @@ impl<'db> Analyser<'db> {
 
         let target = match arguments.get(1) {
             Some(expr) => {
-                let Ok(target) = ImportTarget::try_from(&expr.0).or_else(|_| {
-                    if expr.0.type_flags().intersects(TypeFlags::NULL) {
-                        ImportTarget::try_from(self.current_this())
+                let target = TableOrClass::try_from_type(&expr.0).or_else(|| {
+                    if expr.0.intersects_flags(TypeFlags::NULL) {
+                        TableOrClass::try_from_type(&self.current_this())
                     } else {
-                        Err(())
+                        None
                     }
-                }) else {
-                    self.diagnostics.push(Diagnostic {
-                        message: format!(
-                            "Type '{}' cannot receive new members",
-                            self.type_to_str(&expr.0, TypeFormatFlags::empty())
-                        ),
-                        range: expr.1,
-                        severity: DiagnosticSeverity::Warning,
-                    });
-                    return;
-                };
-                target
+                });
+                match target {
+                    Some(target) => target,
+                    None => {
+                        self.diagnostics.push(Diagnostic {
+                            message: format!(
+                                "Type '{}' cannot receive new members",
+                                self.type_to_str(&expr.0, TypeFormatFlags::empty())
+                            ),
+                            range: expr.1,
+                            severity: DiagnosticSeverity::Warning,
+                        });
+                        return;
+                    }
+                }
             }
 
-            None => match ImportTarget::try_from(self.current_this()) {
-                Ok(i) => i,
-                Err(()) => return,
+            None => match TableOrClass::try_from_type(&self.current_this()) {
+                Some(i) => i,
+                None => return,
             },
         };
 
@@ -6398,7 +6393,7 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        let Ok(target) = ImportTarget::try_from(&expr.0) else {
+        let Some(target) = TableOrClass::try_from_type(&expr.0) else {
             self.diagnostics.push(Diagnostic {
                 message: format!(
                     "Type '{}' cannot receive new members",

@@ -13,7 +13,6 @@ use crate::{
     generator::GeneratorData,
     symbol::{Symbol, SymbolTable},
     table::TableData,
-    types::{Primitive, Type},
 };
 
 pub trait ArenaId: Clone + Copy + PartialEq + Eq {
@@ -64,59 +63,6 @@ arena_id!(FunctionId => FunctionData);
 arena_id!(ArrayId => ArrayData);
 arena_id!(GeneratorId => GeneratorData);
 arena_id!(StringLiteralId => StringLiteralData);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ImportTarget {
-    Table(TableId),
-    Class(ClassId),
-}
-
-#[derive(Debug)]
-pub enum TypeConversionError {
-    WrongType,
-    NotSpecific,
-}
-
-impl TryFrom<Type> for ImportTarget {
-    type Error = ();
-    fn try_from(value: Type) -> Result<Self, Self::Error> {
-        match value {
-            Type::Primitive(Primitive::Table(Some(id))) => Ok(Self::Table(id)),
-            Type::Primitive(Primitive::Class(Some(id))) => Ok(Self::Class(id)),
-            _ => Err(()),
-        }
-    }
-}
-
-impl TryFrom<Primitive> for ImportTarget {
-    type Error = TypeConversionError;
-    fn try_from(value: Primitive) -> Result<Self, Self::Error> {
-        Ok(match value {
-            Primitive::Table(id) => {
-                let Some(id) = id else {
-                    return Err(TypeConversionError::NotSpecific);
-                };
-                Self::Table(id)
-            }
-            Primitive::Instance(id) | Primitive::Class(id) => {
-                let Some(id) = id else {
-                    return Err(TypeConversionError::NotSpecific);
-                };
-                Self::Class(id)
-            }
-            _ => return Err(TypeConversionError::WrongType),
-        })
-    }
-}
-
-impl TryFrom<&Type> for ImportTarget {
-    type Error = TypeConversionError;
-    fn try_from(value: &Type) -> Result<Self, Self::Error> {
-        value
-            .find(|prim| Self::try_from(prim).ok())
-            .ok_or(TypeConversionError::WrongType)
-    }
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct StringLiteralData {

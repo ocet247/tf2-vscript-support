@@ -259,7 +259,7 @@ impl Type {
     pub fn primitives(&self) -> &[Primitive] {
         match self {
             Self::Primitive(p) => std::slice::from_ref(p),
-            Self::Union(ts) => ts.primitives.as_ref(),
+            Self::Union(u) => u.primitives.as_ref(),
             _ => &[],
         }
     }

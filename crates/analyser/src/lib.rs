@@ -19,8 +19,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use sq_3_parser::{AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize, ast};
 
 use crate::{
-    analyser::This,
-    arena::{ClassId, EnumId, ImportTarget, SourceArena, TableId},
+    arena::{ClassId, EnumId, SourceArena, TableId},
     class::Inherits,
     db::{
         top_const_members, top_root_members, top_source_and_const_members,
@@ -93,7 +92,7 @@ builtin!(null_members, null_symbol => null);
 
 #[derive(Debug, Clone, Copy)]
 pub enum ImportMembers {
-    Target(ImportTarget),
+    Target(TableOrClass),
     Const,
     Root,
 }
@@ -104,6 +103,22 @@ pub enum FindSymbol {
     BeforeIfInExecutionRange(TextSize, ScopeId),
 }
 
+#[derive(Debug, Clone, Copy, Hash, PartialEq, Eq)]
+pub enum TableOrClass {
+    Table(TableId),
+    Class(ClassId),
+}
+
+impl TableOrClass {
+    pub fn try_from_type(ty: &Type) -> Option<Self> {
+        ty.find(|p| match p {
+            Primitive::Table(Some(id)) => Some(TableOrClass::Table(id)),
+            Primitive::Class(Some(id)) => Some(TableOrClass::Class(id)),
+            _ => None,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub enum FunctionIdResolution {
     Function(FunctionId),
@@ -112,7 +127,7 @@ pub enum FunctionIdResolution {
 
 #[derive(Debug, Clone, Copy)]
 enum GetMembersInner {
-    Target(ImportTarget),
+    Target(TableOrClass),
     RootAsSource,
     Root,
     ConstAsSource,
@@ -167,12 +182,12 @@ pub fn can_use_identifier(name: &str) -> bool {
         return false;
     }
 
-    if !first.is_ascii_alphabetic() {
+    if !first.is_ascii_alphabetic() && first != '_' {
         return false;
     }
 
     for char in chars {
-        if !char.is_alphanumeric() {
+        if !char.is_alphanumeric() && char != '_' {
             return false;
         }
     }
@@ -252,7 +267,7 @@ pub trait Analysable {
     fn file(&self) -> File;
     fn db(&self) -> &dyn VScriptDatabase;
     fn arena(&self) -> &SourceArena;
-    fn imports(&self) -> &FxHashMap<ImportTarget, Vec<File>>;
+    fn imports(&self) -> &FxHashMap<TableOrClass, Vec<File>>;
     fn scope(&self, offset: TextSize) -> ScopeId;
     fn source_table(&self) -> TableId;
     fn root_table(&self) -> TableId;
@@ -262,7 +277,7 @@ pub trait Analysable {
     fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
     fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>>;
     fn diagnostics(&self) -> &[Diagnostic];
-    fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable>;
+    fn extensions(&self) -> &FxHashMap<TableOrClass, SymbolTable>;
 
     fn get<T>(&self, id: T) -> &T::Data
     where
@@ -289,7 +304,8 @@ pub trait Analysable {
     fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
         typ.find(|p| match p {
             Primitive::Class(Some(id)) => {
-                let Some(member) = self.find_member_id(This::Class(id), "constructor", offset)
+                let Some(member) =
+                    self.find_member_id(TableOrClass::Class(id), "constructor", offset)
                 else {
                     return Some(FunctionIdResolution::DefaultConstructor);
                 };
@@ -302,12 +318,13 @@ pub trait Analysable {
                 let table = self.get(id);
                 let delegate_idx = table.delegate?;
 
-                let member = self.find_member_id(This::Table(delegate_idx), "_call", offset)?;
+                let member =
+                    self.find_member_id(TableOrClass::Table(delegate_idx), "_call", offset)?;
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
             Primitive::Instance(Some(id)) => {
-                let member = self.find_member_id(This::Class(id), "_call", offset)?;
+                let member = self.find_member_id(TableOrClass::Class(id), "_call", offset)?;
 
                 self.to_function_id(&self.get(member).ty, offset)
             }
@@ -358,7 +375,7 @@ pub trait Analysable {
         let table = self.get(id);
         let mut result = table.members.clone();
 
-        if let Some(members) = self.extensions().get(&ImportTarget::Table(id)).cloned() {
+        if let Some(members) = self.extensions().get(&TableOrClass::Table(id)).cloned() {
             for (k, v) in members {
                 result.entry(k).or_insert(v);
             }
@@ -378,7 +395,7 @@ pub trait Analysable {
         let class = self.get(id);
         let mut result = class.members.clone();
 
-        if let Some(members) = self.extensions().get(&ImportTarget::Class(id)).cloned() {
+        if let Some(members) = self.extensions().get(&TableOrClass::Class(id)).cloned() {
             for (k, v) in members {
                 result.entry(k).or_insert(v);
             }
@@ -405,12 +422,12 @@ pub trait Analysable {
             ImportMembers::Const => (
                 GetMembersInner::ConstAsSource,
                 Some(GetMembersInner::Const),
-                ImportTarget::Table(self.const_table()),
+                TableOrClass::Table(self.const_table()),
             ),
             ImportMembers::Root => (
                 GetMembersInner::RootAsSource,
                 Some(GetMembersInner::Root),
-                ImportTarget::Table(self.root_table()),
+                TableOrClass::Table(self.root_table()),
             ),
         };
 
@@ -532,7 +549,7 @@ pub trait Analysable {
                 return self.members_of_table(
                     id,
                     settings,
-                    ImportMembers::Target(ImportTarget::Table(id)),
+                    ImportMembers::Target(TableOrClass::Table(id)),
                     hide_unnecessary,
                 );
             }
@@ -544,7 +561,7 @@ pub trait Analysable {
                 return self.members_of_class(
                     id,
                     settings,
-                    ImportMembers::Target(ImportTarget::Class(id)),
+                    ImportMembers::Target(TableOrClass::Class(id)),
                     false,
                     hide_unnecessary,
                 );
@@ -557,7 +574,7 @@ pub trait Analysable {
                 return self.members_of_class(
                     id,
                     settings,
-                    ImportMembers::Target(ImportTarget::Class(id)),
+                    ImportMembers::Target(TableOrClass::Class(id)),
                     true,
                     hide_unnecessary,
                 );
@@ -605,36 +622,36 @@ pub trait Analysable {
         }
     }
 
-    fn members_of_this(
-        &self,
-        this: This,
-        settings: FindSymbol,
-        hide_unnecessary: bool,
-    ) -> FlatSymbolTable {
-        match this {
-            This::Table(id) => self.members_of_table(
-                id,
-                settings,
-                ImportMembers::Target(ImportTarget::Table(id)),
-                hide_unnecessary,
-            ),
-            This::Class(id) => self.members_of_class(
-                id,
-                settings,
-                ImportMembers::Target(ImportTarget::Class(id)),
-                false,
-                hide_unnecessary,
-            ),
-            // This::Instance(id) => self.members_of_class(
-            //     id,
-            //     settings,
-            //     ImportMembers::Target(ImportTarget::Class(id)),
-            //     true,
-            //     hide_unnecessary,
-            // ),
-            This::Enum(id) => self.enum_members(id),
-        }
-    }
+    // fn members_of_table_or_class(
+    //     &self,
+    //     from: TableOrClass,
+    //     settings: FindSymbol,
+    //     hide_unnecessary: bool,
+    // ) -> FlatSymbolTable {
+    //     match from {
+    //         TableOrClass::Table(id) => self.members_of_table(
+    //             id,
+    //             settings,
+    //             ImportMembers::Target(ImportTarget::Table(id)),
+    //             hide_unnecessary,
+    //         ),
+    //         TableOrClass::Class(id) => self.members_of_class(
+    //             id,
+    //             settings,
+    //             ImportMembers::Target(ImportTarget::Class(id)),
+    //             false,
+    //             hide_unnecessary,
+    //         ),
+    //         // This::Instance(id) => self.members_of_class(
+    //         //     id,
+    //         //     settings,
+    //         //     ImportMembers::Target(ImportTarget::Class(id)),
+    //         //     true,
+    //         //     hide_unnecessary,
+    //         // ),
+    //         // This::Enum(id) => self.enum_members(id),
+    //     }
+    // }
 
     fn filter_symbols(&self, settings: FindSymbol, symbols: SymbolTable) -> FlatSymbolTable {
         let filter = move |offset, execution_range: Option<TextRange>| {
@@ -797,17 +814,11 @@ pub trait Analysable {
 
     /// The vector is in order of symbols being added, therefore the last symbol that passes the condition
     /// must be the symbol we're looking for
-    fn find_member_id(&self, from: This, name: &str, offset: TextSize) -> Option<SymbolId> {
-        let (file, members) = match from {
-            This::Class(id) => (id.file(), self.additional_class_members(id)),
-            This::Table(id) => (id.file(), self.additional_table_members(id)),
-            // Shouldn't be used here
-            This::Enum(_) => return None,
+    fn find_member_id(&self, from: TableOrClass, name: &str, offset: TextSize) -> Option<SymbolId> {
+        let members = match from {
+            TableOrClass::Table(id) => self.additional_table_members(id),
+            TableOrClass::Class(id) => self.additional_class_members(id),
         };
-
-        // if file != self.file() {
-        //     return to_flat_symbol_table(members).get(name).copied();
-        // }
 
         let symbols = members.get(name)?;
         let mut last = None;
@@ -1307,7 +1318,7 @@ impl Analysable for AnalysisHost<'_> {
         self.0
     }
 
-    fn imports(&self) -> &FxHashMap<ImportTarget, Vec<File>> {
+    fn imports(&self) -> &FxHashMap<TableOrClass, Vec<File>> {
         &self.analysis().imports
     }
 
@@ -1347,20 +1358,20 @@ impl Analysable for AnalysisHost<'_> {
         &self.analysis().diagnostics
     }
 
-    fn extensions(&self) -> &FxHashMap<ImportTarget, SymbolTable> {
+    fn extensions(&self) -> &FxHashMap<TableOrClass, SymbolTable> {
         &self.analysis().extensions
     }
 }
 
 #[derive(Debug, PartialEq)]
 pub struct Analysis {
-    imports: FxHashMap<ImportTarget, Vec<File>>,
+    imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,
     const_table: Idx<TableData>,
     root_table: Idx<TableData>,
     source_table: Idx<TableData>,
-    extensions: FxHashMap<ImportTarget, SymbolTable>,
+    extensions: FxHashMap<TableOrClass, SymbolTable>,
 
     range_to_type: FxHashMap<TextRange, Type>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
