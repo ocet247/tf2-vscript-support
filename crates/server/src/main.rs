@@ -15,7 +15,7 @@ use std::{panic::RefUnwindSafe, path::PathBuf};
 
 use analyser::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig,
+    VScriptDbInitConfig, dependents,
 };
 use anyhow::Result;
 use lsp_server::Connection;
@@ -198,8 +198,8 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
                 file.set_text(&mut session.db).to(text);
             } else {
                 session.db.open_file(uri, text /* , version */);
+                session.db.sync_workspace();
             }
-
             Ok(())
         })
         .on_mut::<DidChangeTextDocument>(|session, params| {
@@ -247,6 +247,11 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
 
             file.set_text(&mut session.db).to(text);
             // file.set_version(&mut session.db).to(new_version);
+            // for dep in dependents(db, db.workspace(), file) {
+            //     republish_diagnostics(dep);
+            // }
+
+            dbg!(dependents(&session.db, file));
 
             Ok(())
         })

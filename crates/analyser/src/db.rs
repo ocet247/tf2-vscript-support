@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use db::{BaseDatabase, DashMap, File, Url};
+use db::{BaseDatabase, DashMap, File, Url, normalize_file_path};
 use rustc_hash::FxHashMap;
 use salsa::Setter;
 use sq_3_parser::Parse;
@@ -133,6 +133,7 @@ impl VScriptDatabase for Database {
     }
 
     fn workspace(&self) -> Workspace {
+        // dbg!(&self.workspace);
         self.workspace
             .expect("workspace is created in Database::new")
     }
@@ -157,12 +158,17 @@ impl VScriptDatabase for Database {
         &self.config
     }
 
-    fn update_config(&mut self, config: VScriptDbConfig) {
+    fn update_config(&mut self, mut config: VScriptDbConfig) {
+        config.tf2_root_path = config
+            .tf2_root_path
+            .map(|path| PathBuf::from(normalize_file_path(&path)));
+
         if config.tf2_root_path == self.config.tf2_root_path {
             self.config = config;
         } else {
             self.config = config;
             self.update_tf2_root();
+            self.sync_workspace();
         }
     }
 

@@ -12,7 +12,7 @@ pub fn normalize_file_url(url: &Url) -> String {
 #[must_use]
 pub fn normalize_file_path(path: &Path) -> String {
     let s = dunce::simplified(path).to_string_lossy();
-    if cfg!(any(windows, target_os = "macos")) {
+    if cfg!(any(windows, target_os = "macos")) || s.starts_with("/mnt/") {
         s.replace('\\', "/").to_lowercase()
     } else {
         s.to_string()

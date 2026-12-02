@@ -10,6 +10,7 @@ use crate::db::VScriptDatabase;
 /// Salsa input holding every known script. Reverse lookups need to enumerate
 /// files, and salsa has to know when that set changes.
 #[salsa::input]
+#[derive(Debug)]
 pub struct Workspace {
     #[returns(ref)]
     pub files: Vec<File>,
@@ -135,12 +136,9 @@ pub fn direct_includes(db: &dyn VScriptDatabase, file: File) -> Vec<Include> {
 
 /// target -> [(includer, index into includer's `direct_includes`)], ordered by `ws`.
 #[salsa::tracked(returns(ref))]
-pub fn reverse_index(
-    db: &dyn VScriptDatabase,
-    ws: Workspace,
-) -> FxHashMap<File, Vec<(File, usize)>> {
+pub fn reverse_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<(File, usize)>> {
     let mut map: FxHashMap<File, Vec<(File, usize)>> = FxHashMap::default();
-    for &f in ws.files(db) {
+    for &f in db.workspace().files(db) {
         for (i, inc) in direct_includes(db, f).iter().enumerate() {
             map.entry(inc.file).or_default().push((f, i));
         }
@@ -181,7 +179,6 @@ pub fn closure_of(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
 /// What already ran in `node`'s scope before `node`, for every includer.
 fn prelude(
     db: &dyn VScriptDatabase,
-    ws: Workspace,
     node: File,
     visiting: &mut FxHashSet<File>,
 ) -> Vec<(IncludeScope, File)> {
@@ -190,7 +187,7 @@ fn prelude(
         return out;
     }
 
-    for &(parent, idx) in reverse_index(db, ws).get(&node).into_iter().flatten() {
+    for &(parent, idx) in reverse_index(db).get(&node).into_iter().flatten() {
         let siblings = direct_includes(db, parent);
         let via = siblings[idx].scope;
         // If we're included into the root, only root-scoped things are guaranteed
@@ -198,7 +195,7 @@ fn prelude(
         let keep = |s: IncludeScope| via == IncludeScope::Inherit || s == IncludeScope::Root;
 
         out.extend(
-            prelude(db, ws, parent, visiting)
+            prelude(db, parent, visiting)
                 .into_iter()
                 .filter(|(s, _)| keep(*s)),
         );
@@ -217,16 +214,12 @@ fn prelude(
 /// Every file whose members `file` can see (excluding the std libs, which the
 /// analyser adds itself), in execution order, deduplicated.
 #[salsa::tracked(returns(ref))]
-pub fn import_list(
-    db: &dyn VScriptDatabase,
-    ws: Workspace,
-    file: File,
-) -> Vec<(IncludeScope, File)> {
+pub fn import_list(db: &dyn VScriptDatabase, file: File) -> Vec<(IncludeScope, File)> {
     let mut seen = FxHashSet::default();
     seen.insert(file);
     let mut out = Vec::new();
 
-    for (s, f) in prelude(db, ws, file, &mut FxHashSet::default()) {
+    for (s, f) in prelude(db, file, &mut FxHashSet::default()) {
         if seen.insert(f) {
             out.push((s, f));
         }
@@ -242,20 +235,19 @@ pub fn import_list(
 }
 
 #[salsa::tracked(returns(ref))]
-pub fn dependents_index(db: &dyn VScriptDatabase, ws: Workspace) -> FxHashMap<File, Vec<File>> {
+pub fn dependents_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<File>> {
     let mut map: FxHashMap<File, Vec<File>> = FxHashMap::default();
-    for &f in ws.files(db) {
-        for &(_, dep) in import_list(db, ws, f) {
+    for &f in db.workspace().files(db) {
+        for &(_, dep) in import_list(db, f) {
             map.entry(dep).or_default().push(f);
         }
     }
+    dbg!(&map);
     map
 }
 
 /// Files that see `file`'s members: re-check these when `file` changes.
-pub fn dependents(db: &dyn VScriptDatabase, ws: Workspace, file: File) -> Vec<File> {
-    dependents_index(db, ws)
-        .get(&file)
-        .cloned()
-        .unwrap_or_default()
+pub fn dependents(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
+    dbg!(file);
+    dependents_index(db).get(&file).cloned().unwrap_or_default()
 }

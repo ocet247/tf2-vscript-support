@@ -386,7 +386,7 @@ impl<'db> Analyser<'db> {
 
         let mut imports: Vec<(IncludeScope, File)> =
             libs.into_iter().map(|l| (IncludeScope::Root, l)).collect();
-        imports.extend(import_list(db, db.workspace(), file).iter().copied());
+        imports.extend(import_list(db, file).iter().copied());
 
         let mut this = Self {
             db,

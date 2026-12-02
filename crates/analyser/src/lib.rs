@@ -36,6 +36,7 @@ pub use db::{
     VScriptDbInitConfig, analysis, parse,
 };
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
+pub use imports::dependents;
 pub use symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable};
 pub use types::{DisplayType, HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags};
 
