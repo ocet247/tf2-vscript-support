@@ -4,7 +4,7 @@ use std::{
     time::Instant,
 };
 
-use db::{BaseDatabase, DashMap, File, Url, normalize_file_path};
+use db::{BaseDatabase, DashMap, File, Url};
 use rustc_hash::FxHashMap;
 use salsa::Setter;
 use sq_3_parser::Parse;
@@ -18,17 +18,25 @@ use crate::{
     types::{Primitive, Type},
 };
 
+#[derive(Debug, Default, Clone)]
+enum ScriptsState {
+    #[default]
+    NoRootSpecified,
+    InvalidRoot,
+    NoScriptDirectory,
+    Specified(Url),
+}
+
 #[salsa::db]
 #[derive(Default, Clone)]
 pub struct Database {
     storage: salsa::Storage<Self>,
     config: VScriptDbConfig,
-    files: Arc<DashMap<String, File>>,
+    files: Arc<DashMap<Url, File>>,
     urls: Arc<DashMap<File, Url>>,
     builtins: Option<Arc<Builtins>>,
     workspace: Option<Workspace>,
-    tf2_root_key: Option<String>,
-    scripts_key: Option<String>,
+    scripts_state: ScriptsState,
     squirrel_lib: Option<File>,
     vscript_lib: Option<File>,
     folded_lib: Option<File>,
@@ -40,7 +48,7 @@ impl std::panic::RefUnwindSafe for Database {}
 
 #[salsa::db]
 impl BaseDatabase for Database {
-    fn get_files(&self) -> &DashMap<String, File> {
+    fn get_files(&self) -> &DashMap<Url, File> {
         &self.files
     }
 
@@ -113,6 +121,25 @@ pub trait VScriptDatabase: BaseDatabase {
     fn script_literals(&self) -> Vec<String>;
 }
 
+fn path_to_url(base: &Url, path: &Path) -> Option<Url> {
+    let mut url = base.clone();
+    let mut segments = url.path_segments_mut().ok()?;
+
+    segments.pop_if_empty();
+
+    for component in path.components() {
+        let std::path::Component::Normal(part) = component else {
+            return None;
+        };
+
+        segments.push(part.to_str()?);
+    }
+
+    drop(segments);
+
+    Some(url)
+}
+
 #[allow(clippy::unwrap_used, clippy::missing_panics_doc)]
 #[salsa::db]
 impl VScriptDatabase for Database {
@@ -139,7 +166,7 @@ impl VScriptDatabase for Database {
     }
 
     fn sync_workspace(&mut self) {
-        let mut entries: Vec<(String, File)> = self
+        let mut entries: Vec<(Url, File)> = self
             .get_files()
             .iter()
             .map(|e| (e.key().clone(), *e.value()))
@@ -158,12 +185,8 @@ impl VScriptDatabase for Database {
         &self.config
     }
 
-    fn update_config(&mut self, mut config: VScriptDbConfig) {
-        config.tf2_root_path = config
-            .tf2_root_path
-            .map(|path| PathBuf::from(normalize_file_path(&path)));
-
-        if config.tf2_root_path == self.config.tf2_root_path {
+    fn update_config(&mut self, config: VScriptDbConfig) {
+        if config.tf2_root_url == self.config.tf2_root_url {
             self.config = config;
         } else {
             self.config = config;
@@ -173,93 +196,82 @@ impl VScriptDatabase for Database {
     }
 
     fn update_tf2_root(&mut self) {
-        let Some(root) = self
-            .config
-            .tf2_root_path
-            .as_ref()
-            .and_then(|r| dunce::canonicalize(r).ok())
-        else {
-            self.tf2_root_key = None;
-            self.scripts_key = None;
-            return;
-        };
-
-        let scripts = root.join("tf/scripts/vscripts");
-        if scripts.exists() {
-            self.load_all_scripts(&scripts);
-            self.scripts_key = Some(db::normalize_file_path(&scripts));
-        } else {
-            self.scripts_key = None;
-        }
-
-        self.tf2_root_key = Some(db::normalize_file_path(&root));
+        self.load_all_scripts();
     }
 
     fn get_script(&self, path_text: &str) -> Result<File, String> {
-        let scripts = self.scripts_key.as_ref().ok_or_else(|| {
-            if self.tf2_root_key.is_some() {
-                "Specified TF2 root path contains no 'tf/scripts/vscripts' directory".to_owned()
-            } else {
-                "No TF2 root specified".to_owned()
-            }
-        })?;
+        let ScriptsState::Specified(scripts_url) = &self.scripts_state else {
+            return Err("No script directory specified".into());
+        };
 
-        let path_text = path_text.replace("\\\\", "/");
-        let mut normalised = String::new();
-        let mut found = false;
-        for part in path_text.split('/') {
+        let path = path_text.replace('\\', "/");
+
+        let mut normalised = Vec::new();
+
+        for part in path.split('/') {
             match part {
+                "" => {}
                 "." => return Err("`.` segments not allowed".into()),
                 ".." => return Err("`..` segments not allowed".into()),
-                "" => {}
-                part => {
-                    if found {
-                        normalised.push('/');
-                    } else {
-                        found = true;
-                    }
-                    normalised.push_str(part);
-                }
+                part => normalised.push(part),
             }
         }
 
-        if let Some((rest, ext)) = normalised.rsplit_once('.') {
-            if rest.contains('.') {
-                return Err("Containing dots before the extension".to_owned());
-            }
+        if normalised.is_empty() {
+            return Err("Empty script path".into());
+        }
 
+        let mut path = normalised.join("/");
+
+        if let Some((_, ext)) = path.rsplit_once('.') {
             if ext != "nut" {
-                return Err("Script path must either have no or '.nut' extension".to_owned());
+                return Err("Script path must either have no or '.nut' extension".into());
             }
         } else {
-            normalised.push_str(".nut");
+            path.push_str(".nut");
         }
 
-        let abs_path = PathBuf::from(scripts).join(normalised);
-        self.open_file_from_path(&abs_path)
+        let url = scripts_url
+            .join(&path)
+            .map_err(|_| "Invalid script path".to_owned())?;
+
+        dbg!(&url);
+        dbg!(self.get_files());
+
+        self.get_files()
+            .get(&url)
+            .map(|entry| *entry.value())
+            .ok_or_else(|| format!("Script not found: {path}"))
     }
 
     fn script_literals(&self) -> Vec<String> {
-        let Some(scripts) = &self.scripts_key else {
+        let ScriptsState::Specified(scripts_url) = &self.scripts_state else {
             return Vec::new();
         };
 
-        let prefix = scripts.to_owned() + "/";
+        let prefix = scripts_url.path();
+        dbg!(prefix);
 
         self.get_files()
             .iter()
             .filter_map(|entry| {
-                let url = entry.key().as_str();
-                let rel = url.strip_prefix(&prefix)?;
+                let url = entry.key();
 
-                if !std::path::Path::new(rel)
+                if url.origin() != scripts_url.origin() {
+                    return None;
+                }
+
+                let relative = url.path().strip_prefix(prefix)?;
+                let relative = relative.strip_prefix('/')?;
+
+                if !std::path::Path::new(relative)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("nut"))
                 {
                     return None;
                 }
 
-                Some(rel.trim_end_matches(".nut").to_owned())
+                Some(relative[..relative.len() - 4].to_owned())
             })
             .collect()
     }
@@ -281,7 +293,7 @@ impl VScriptDatabase for Database {
 
 #[derive(Debug, Default, Clone)]
 pub struct VScriptDbInitConfig {
-    pub std_lib_path: Option<PathBuf>,
+    pub std_lib_url: Option<Url>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -303,7 +315,7 @@ pub enum UnreachableCode {
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Debug, Default, Clone)]
 pub struct VScriptDbConfig {
-    pub tf2_root_path: Option<PathBuf>,
+    pub tf2_root_url: Option<Url>,
     pub unused_variables: UnusedVariables,
     pub unreachable_code: UnreachableCode,
     pub type_hints: bool,
@@ -320,25 +332,19 @@ impl Database {
         this.workspace = Some(Workspace::new(&this, Vec::new()));
 
         let mut native_functions = FxHashMap::default();
-        let Some(path) = config.std_lib_path else {
+        let Some(lib_path) = config.std_lib_url else {
             log::error!("Missing stdLibPath initialization option");
             return this;
         };
 
-        let Some(path) = dunce::canonicalize(&path).ok() else {
-            log::error!(
-                "Standard library directory '{}' couldn't be resolved",
-                path.display()
-            );
-            return this;
-        };
+        dbg!(&lib_path);
 
-        match this.init_builtins(&path.join("builtins.nut")) {
+        match this.init_builtins(&lib_path, "builtins.nut") {
             Some(builtins) => this.fill_builtins_native_functions(builtins, &mut native_functions),
             None => log::error!("Missing 'builtins.nut' in the standard library directory"),
         }
 
-        match this.init_stdlib_file(&path.join("squirrel.nut")) {
+        match this.init_lib_file(&lib_path, "squirrel.nut") {
             Some(lib) => {
                 this.squirrel_lib = Some(lib);
                 this.fill_squirrel_native_functions(lib, &mut native_functions);
@@ -346,7 +352,7 @@ impl Database {
             None => log::error!("Missing 'squirrel.nut' in the standard library directory"),
         }
 
-        match this.init_stdlib_file(&path.join("vscript.nut")) {
+        match this.init_lib_file(&lib_path, "vscript.nut") {
             Some(lib) => {
                 this.vscript_lib = Some(lib);
                 this.fill_vscript_native_functions(lib, &mut native_functions);
@@ -356,7 +362,7 @@ impl Database {
 
         this.native_functions = Arc::new(native_functions);
 
-        match this.init_stdlib_file(&path.join("folded.nut")) {
+        match this.init_lib_file(&lib_path, "folded.nut") {
             Some(file) => this.folded_lib = Some(file),
             None => log::error!("Missing 'folded.nut' in the standard library directory"),
         }
@@ -364,23 +370,60 @@ impl Database {
         this
     }
 
-    fn load_all_scripts(&self, scripts_dir: &PathBuf) {
-        for entry in walkdir::WalkDir::new(scripts_dir)
+    fn load_all_scripts(&mut self) {
+        let Some(root_url) = self.config.tf2_root_url.as_ref() else {
+            self.scripts_state = ScriptsState::NoRootSpecified;
+            return;
+        };
+
+        let Ok(scripts_url) = root_url.join("tf/scripts/vscripts/") else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
+        let Ok(scripts_dir) = scripts_url.to_file_path() else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
+        if !scripts_dir.exists() {
+            self.scripts_state = ScriptsState::NoScriptDirectory;
+            return;
+        }
+
+        for entry in walkdir::WalkDir::new(&scripts_dir)
             .into_iter()
-            .filter_map(std::result::Result::ok)
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
             .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("nut"))
         {
-            let path = entry.into_path();
-            let Ok(path) = dunce::canonicalize(&path) else {
+            let path = entry.path();
+
+            let Ok(relative_path) = path.strip_prefix(&scripts_dir) else {
                 continue;
             };
 
-            let _ = self.open_file_from_path(&path);
+            let Some(url) = path_to_url(&scripts_url, relative_path) else {
+                continue;
+            };
+
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+
+            self.open_file(url, text);
         }
+
+        self.scripts_state = ScriptsState::Specified(scripts_url);
     }
 
-    fn init_builtins(&mut self, path: &Path) -> Option<File> {
-        let builtins = self.open_file_from_path(path).ok()?;
+    fn init_builtins(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
+        let relative_path = PathBuf::from(relative_path_str);
+        let url = path_to_url(lib_url, &relative_path)?;
+        let path = url.to_file_path().ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let builtins = self.open_file(url, text);
+
         builtins
             .set_text(self)
             .with_durability(salsa::Durability::HIGH);
@@ -461,8 +504,12 @@ impl Database {
         }
     }
 
-    fn init_stdlib_file(&mut self, path: &Path) -> Option<File> {
-        let lib = self.open_file_from_path(path).ok()?;
+    fn init_lib_file(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
+        let relative_path = PathBuf::from(relative_path_str);
+        let url = path_to_url(lib_url, &relative_path)?;
+        let path = url.to_file_path().ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let lib = self.open_file(url, text);
         lib.set_text(self).with_durability(salsa::Durability::HIGH);
         Some(lib)
     }

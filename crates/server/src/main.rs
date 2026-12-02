@@ -18,6 +18,7 @@ use analyser::{
     VScriptDbInitConfig, dependents,
 };
 use anyhow::Result;
+use db::Url;
 use lsp_server::Connection;
 use lsp_types::{
     CompletionOptions, DiagnosticOptions, DiagnosticServerCapabilities, DocumentLinkOptions,
@@ -191,13 +192,13 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
 ) -> &mut NotificationHandlers<Db> {
     registry
         .on_mut::<DidOpenTextDocument>(|session, params| {
-            let uri = &params.text_document.uri;
+            let uri = params.text_document.uri;
             let text = params.text_document.text;
             // let version = params.text_document.version;
-            if let Some(file) = session.db.get_file(uri) {
+            if let Some(file) = session.db.get_file(&uri) {
                 file.set_text(&mut session.db).to(text);
             } else {
-                session.db.open_file(uri, text /* , version */);
+                session.db.open_file(uri, text);
                 session.db.sync_workspace();
             }
             Ok(())
@@ -265,7 +266,7 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
         })
         .on_mut::<DidChangeWatchedFiles>(|session, params| {
             for change in params.changes {
-                let uri = &change.uri;
+                let uri = change.uri;
                 match change.typ {
                     FileChangeType::CHANGED | FileChangeType::CREATED => {
                         let Ok(path) = uri.to_file_path() else {
@@ -275,14 +276,14 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
                             continue;
                         };
 
-                        if let Some(file) = session.db.get_file(uri) {
+                        if let Some(file) = session.db.get_file(&uri) {
                             file.set_text(&mut session.db).to(text);
                         } else {
-                            session.db.open_file(uri, text /* , 1 */);
+                            session.db.open_file(uri, text);
                         }
                     }
                     FileChangeType::DELETED => {
-                        let file = session.db.delete_file(uri);
+                        let file = session.db.delete_file(&uri);
                         if let Some(file) = file {
                             file.set_text(&mut session.db).to(String::new());
                         }
@@ -312,19 +313,19 @@ fn extract_init_config(params: &InitializeParams) -> VScriptDbInitConfig {
     let options = params.initialization_options.as_ref();
 
     VScriptDbInitConfig {
-        std_lib_path: options
-            .and_then(|o| o.get("stdLibPath"))
+        std_lib_url: options
+            .and_then(|o| o.get("stdLibUrl"))
             .and_then(|v| v.as_str())
-            .map(PathBuf::from),
+            .and_then(|s| Url::parse(s).ok()),
     }
 }
 
 fn extract_config(options: Option<&Value>) -> VScriptDbConfig {
     VScriptDbConfig {
-        tf2_root_path: options
-            .and_then(|o| o.get("tf2RootPath"))
+        tf2_root_url: options
+            .and_then(|o| o.get("tf2RootUrl"))
             .and_then(|v| v.as_str())
-            .map(PathBuf::from),
+            .and_then(|s| Url::parse(s).ok()),
         unused_variables: match options
             .and_then(|o| o.get("unusedVariables"))
             .and_then(|v| v.as_str())

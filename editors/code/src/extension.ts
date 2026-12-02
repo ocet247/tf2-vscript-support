@@ -22,6 +22,14 @@ function getLocalServerPath(): string {
     return path.join("server", isWindows ? "tf2-vscript-ls.exe" : "tf2-vscript-ls");
 }
 
+function toDirectoryUrl(str: string): string {
+    if (!str.endsWith('/')) {
+        str = str + '/';
+    }
+    return vscode.Uri.file(str).toString();
+}
+
+
 async function selectTF2Root() {
     const result = await vscode.window.showOpenDialog({
         canSelectFiles: false,
@@ -69,6 +77,7 @@ export function activate(context: vscode.ExtensionContext) {
             }
         });
     }
+    const tf2RootUrl = toDirectoryUrl(tf2RootPath);
 
     const unusedVariables = config.get<string>('unusedVariables') ?? 'hint';
     const unreachableCode = config.get<string>('unreachableCode') ?? 'warn';
@@ -82,6 +91,8 @@ export function activate(context: vscode.ExtensionContext) {
         path.join(context.extensionPath, "..", "..", "vscript_lib") :
         path.join(context.extensionPath, "vscript_lib");
 
+    const stdLibUrl = toDirectoryUrl(stdLibPath);
+
     const serverOptions: ServerOptions = { run, debug: run };
 
     const clientOptions: LanguageClientOptions = {
@@ -90,8 +101,8 @@ export function activate(context: vscode.ExtensionContext) {
             fileEvents: workspace.createFileSystemWatcher('**/*.nut')
         },
         initializationOptions: {
-            stdLibPath,
-            tf2RootPath,
+            stdLibUrl,
+            tf2RootUrl,
             unusedVariables,
             unreachableCode,
             inlayHints: {
@@ -136,6 +147,7 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     if (inDebug()) {
+        client.traceOutputChannel.appendLine(tf2RootUrl);
         client.traceOutputChannel.show(true);
     }
 }
