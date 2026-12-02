@@ -242,12 +242,10 @@ pub fn dependents_index(db: &dyn VScriptDatabase) -> FxHashMap<File, Vec<File>> 
             map.entry(dep).or_default().push(f);
         }
     }
-    dbg!(&map);
     map
 }
 
 /// Files that see `file`'s members: re-check these when `file` changes.
 pub fn dependents(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
-    dbg!(file);
     dependents_index(db).get(&file).cloned().unwrap_or_default()
 }

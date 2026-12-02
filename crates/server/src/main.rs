@@ -252,8 +252,6 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
             //     republish_diagnostics(dep);
             // }
 
-            dbg!(dependents(&session.db, file));
-
             Ok(())
         })
         .on_mut::<DidChangeConfiguration>(|session, params| {

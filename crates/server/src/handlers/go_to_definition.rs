@@ -12,7 +12,6 @@ pub fn handle_go_to_definition<Db: VScriptDatabase>(
     params: GotoDefinitionParams,
 ) -> anyhow::Result<Option<GotoDefinitionResponse>> {
     let uri = params.text_document_position_params.text_document.uri;
-    dbg!(&uri);
     let file = db
         .get_file(&uri)
         .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
@@ -65,8 +64,6 @@ pub fn handle_go_to_definition<Db: VScriptDatabase>(
     let range = positions::range(line_idx, symbol.name_range).ok_or_else(|| {
         anyhow::format_err!("Couldn't convert text range to lsp range for definition file")
     })?;
-
-    dbg!(&uri);
 
     Ok(Some(GotoDefinitionResponse::Scalar(Location {
         range,

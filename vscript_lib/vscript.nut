@@ -8664,3 +8664,9 @@ ScriptDebugTraces <- {}
 ScriptDebugTraceAllOn <- false
 /** @type {array} */
 ScriptDebugWatches <- []
+
+/** @type {CBaseEntity} */
+activator <- null
+
+/** @type {CBaseEntity} */
+caller <- null

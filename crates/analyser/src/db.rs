@@ -235,9 +235,6 @@ impl VScriptDatabase for Database {
             .join(&path)
             .map_err(|_| "Invalid script path".to_owned())?;
 
-        dbg!(&url);
-        dbg!(self.get_files());
-
         self.get_files()
             .get(&url)
             .map(|entry| *entry.value())
@@ -250,7 +247,6 @@ impl VScriptDatabase for Database {
         };
 
         let prefix = scripts_url.path();
-        dbg!(prefix);
 
         self.get_files()
             .iter()
@@ -336,8 +332,6 @@ impl Database {
             log::error!("Missing stdLibPath initialization option");
             return this;
         };
-
-        dbg!(&lib_path);
 
         match this.init_builtins(&lib_path, "builtins.nut") {
             Some(builtins) => this.fill_builtins_native_functions(builtins, &mut native_functions),
