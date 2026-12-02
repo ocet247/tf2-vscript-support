@@ -128,6 +128,7 @@ impl Parser {
     pub fn parse(tokens: Vec<Token>) -> (Vec<Event>, Vec<SyntaxError>) {
         let mut parser = Self {
             tokens,
+            has_preceding_new_line: true,
             ..Default::default()
         };
         parser.parse_source_file();
@@ -343,7 +344,6 @@ impl Parser {
     }
 
     fn skip_trivia(&mut self) {
-        self.has_preceding_new_line = false;
         loop {
             match self.token() {
                 SyntaxKind::Whitespace | SyntaxKind::Unknown => {}
@@ -386,6 +386,7 @@ impl Parser {
         self.lookahead_index += 1;
         self.reset_comments();
         self.consume_to_lookahead();
+        self.has_preceding_new_line = false;
         self.skip_trivia();
     }
 

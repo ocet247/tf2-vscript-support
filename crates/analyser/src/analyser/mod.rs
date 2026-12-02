@@ -41,6 +41,7 @@ use crate::{
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
     imports::{Import, IncludeScope, closure_of, import_list},
+    parse,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
@@ -5267,7 +5268,11 @@ impl<'db> Analyser<'db> {
                     return;
                 }
 
-                let ty = if IS_CLASS { value.0 } else { value.0.add_any() };
+                let ty = if IS_CLASS {
+                    value.0.clone()
+                } else {
+                    value.0.add_any()
+                };
 
                 let symbol = Symbol {
                     name: new_key.clone(),
@@ -5283,12 +5288,11 @@ impl<'db> Analyser<'db> {
                 };
 
                 let id = if let Some(doc) = expr.doc() {
-                    let ty = TypeWithRange(ty.clone(), expr.syntax().text_range());
                     self.symbol_with_comment(
                         env,
                         symbol,
                         &doc,
-                        Some((ty, CheckTypeSource::Variable)),
+                        Some((value, CheckTypeSource::Variable)),
                     )
                 } else {
                     self.symbol(env, symbol)
@@ -5336,7 +5340,11 @@ impl<'db> Analyser<'db> {
                     }
 
                     let name = self.get(symbol).name.clone();
-                    let ty = if IS_CLASS { value.0 } else { value.0.add_any() };
+                    let ty = if IS_CLASS {
+                        value.0.clone()
+                    } else {
+                        value.0.add_any()
+                    };
 
                     let symbol = Symbol {
                         name: name.clone(),
@@ -5352,12 +5360,11 @@ impl<'db> Analyser<'db> {
                     };
 
                     let id = if let Some(doc) = expr.doc() {
-                        let ty = TypeWithRange(ty.clone(), expr.syntax().text_range());
                         self.symbol_with_comment(
                             env,
                             symbol,
                             &doc,
-                            Some((ty, CheckTypeSource::Variable)),
+                            Some((value, CheckTypeSource::Variable)),
                         )
                     } else {
                         self.symbol(env, symbol)
