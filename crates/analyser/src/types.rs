@@ -481,7 +481,7 @@ fn type_from_primitives(primitives: impl IntoIterator<Item = Primitive>) -> Type
     for prim in primitives {
         insert_primitive(&mut merged, prim);
     }
-    merged.sort_unstable_by_key(|p| p.order());
+    merged.sort_unstable_by_key(Primitive::order);
     match merged.as_slice() {
         // [] => Type::Never,
         [] => Type::ANY,

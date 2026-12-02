@@ -13,6 +13,7 @@ use crate::{
     Analysable, Analysis, AnalysisHost,
     analyser::Analyser,
     arena::{ArenaId, FunctionId, SymbolId},
+    imports::Workspace,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     types::{Primitive, Type},
 };
@@ -25,6 +26,7 @@ pub struct Database {
     files: Arc<DashMap<String, File>>,
     urls: Arc<DashMap<File, Url>>,
     builtins: Option<Arc<Builtins>>,
+    workspace: Option<Workspace>,
     tf2_root_key: Option<String>,
     scripts_key: Option<String>,
     squirrel_lib: Option<File>,
@@ -95,6 +97,9 @@ pub trait VScriptDatabase: BaseDatabase {
     fn vscript_lib(&self) -> Option<File>;
     fn folded_lib(&self) -> Option<File>;
 
+    fn workspace(&self) -> Workspace;
+    fn sync_workspace(&mut self);
+
     fn check_native(&self, id: FunctionId) -> Option<NativeFunction>;
     fn instance_from_vscript_lib(&self, text: &str) -> Option<Type>;
 
@@ -125,6 +130,23 @@ impl VScriptDatabase for Database {
 
     fn folded_lib(&self) -> Option<File> {
         self.folded_lib
+    }
+
+    fn workspace(&self) -> Workspace {
+        self.workspace
+            .expect("workspace is created in Database::new")
+    }
+
+    fn sync_workspace(&mut self) {
+        let mut entries: Vec<(String, File)> = self
+            .get_files()
+            .iter()
+            .map(|e| (e.key().clone(), *e.value()))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0)); // deterministic: DashMap order isn't
+        let files = entries.into_iter().map(|(_, f)| f).collect();
+        let ws = self.workspace();
+        ws.set_files(self).to(files);
     }
 
     fn check_native(&self, id: FunctionId) -> Option<NativeFunction> {
@@ -289,6 +311,7 @@ impl Database {
     #[must_use]
     pub fn new(config: VScriptDbInitConfig) -> Self {
         let mut this = Self::default();
+        this.workspace = Some(Workspace::new(&this, Vec::new()));
 
         let mut native_functions = FxHashMap::default();
         let Some(path) = config.std_lib_path else {
@@ -570,7 +593,7 @@ pub fn parse(db: &dyn BaseDatabase, file: File) -> Parse {
     let now = Instant::now();
     log::info!("Started parsing");
     let result = Parse::new(file.text(db));
-    eprintln!("{:#?}", result.syntax());
+    // eprintln!("{:#?}", result.syntax());
     log::info!("Parsing took {:?}", now.elapsed());
     result
 }

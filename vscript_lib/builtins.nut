@@ -248,7 +248,7 @@ class array {
      * Applies a function to all of the array's items and replaces the original value of each
      * element with the return value of the function.
      * @type {function}
-     * @param {(@(value: any) -> any) | (@(value: any, index: integer) -> any) | (@(value: any, index: integer, self: array) -> any)} func
+     * @param {@(value: any, index?: integer, self?: array) -> any} func
      * @returns {this}
      */
     function apply(func);

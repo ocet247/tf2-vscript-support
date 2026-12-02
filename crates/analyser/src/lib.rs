@@ -6,6 +6,7 @@ mod db;
 mod enum_;
 mod function;
 mod generator;
+mod imports;
 mod symbol;
 mod table;
 mod types;
@@ -21,11 +22,9 @@ use sq_3_parser::{AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize, ast};
 use crate::{
     arena::{ClassId, EnumId, SourceArena, TableId},
     class::Inherits,
-    db::{
-        top_const_members, top_root_members, top_source_and_const_members,
-        top_source_and_root_members, top_source_members,
-    },
+    db::{top_const_members, top_root_members, top_source_and_root_members, top_source_members},
     function::FunctionImpl,
+    imports::IncludeScope,
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     table::TableData,
     types::primitive_to_str_generic,
@@ -110,10 +109,11 @@ pub enum TableOrClass {
 }
 
 impl TableOrClass {
+    #[must_use]
     pub fn try_from_type(ty: &Type) -> Option<Self> {
         ty.find(|p| match p {
-            Primitive::Table(Some(id)) => Some(TableOrClass::Table(id)),
-            Primitive::Class(Some(id)) => Some(TableOrClass::Class(id)),
+            Primitive::Table(Some(id)) => Some(Self::Table(id)),
+            Primitive::Class(Some(id)) => Some(Self::Class(id)),
             _ => None,
         })
     }
@@ -123,15 +123,6 @@ impl TableOrClass {
 pub enum FunctionIdResolution {
     Function(FunctionId),
     DefaultConstructor,
-}
-
-#[derive(Debug, Clone, Copy)]
-enum GetMembersInner {
-    Target(TableOrClass),
-    RootAsSource,
-    Root,
-    ConstAsSource,
-    Const,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -204,61 +195,6 @@ fn quote_if_cant_use_identifier(old: &str) -> String {
     }
 }
 
-fn import_members_inner(
-    db: &dyn VScriptDatabase,
-    import: File,
-    already_included: &mut FxHashSet<File>,
-    settings: GetMembersInner,
-) -> FlatSymbolTable {
-    let mut result = match settings {
-        GetMembersInner::Target(_) => top_source_members(db, import),
-        GetMembersInner::ConstAsSource => top_source_and_const_members(db, import),
-        GetMembersInner::Const => top_const_members(db, import),
-        GetMembersInner::RootAsSource => top_source_and_root_members(db, import),
-        GetMembersInner::Root => top_root_members(db, import),
-    };
-
-    let imports = &analysis(db, import).imports;
-
-    if let GetMembersInner::Target(target) = settings {
-        let Some(imports) = imports.get(&target) else {
-            return result;
-        };
-
-        for import in imports {
-            if already_included.contains(import) {
-                continue;
-            }
-
-            already_included.insert(*import);
-            result.extend(import_members_inner(
-                db,
-                *import,
-                already_included,
-                settings,
-            ));
-        }
-        return result;
-    }
-
-    for imports in imports.values() {
-        for import in imports {
-            if !already_included.insert(*import) {
-                continue;
-            }
-
-            result.extend(import_members_inner(
-                db,
-                *import,
-                already_included,
-                settings,
-            ));
-        }
-    }
-
-    result
-}
-
 /// Shared `Collector` and `SourceFile` behaviour
 ///
 /// Which might (or might not) use the same functions. Note that
@@ -267,7 +203,8 @@ pub trait Analysable {
     fn file(&self) -> File;
     fn db(&self) -> &dyn VScriptDatabase;
     fn arena(&self) -> &SourceArena;
-    fn imports(&self) -> &FxHashMap<TableOrClass, Vec<File>>;
+    fn imports(&self) -> &[(IncludeScope, File)];
+    fn typed_imports(&self) -> &FxHashMap<TableOrClass, Vec<File>>;
     fn scope(&self, offset: TextSize) -> ScopeId;
     fn source_table(&self) -> TableId;
     fn root_table(&self) -> TableId;
@@ -412,61 +349,42 @@ pub trait Analysable {
     }
 
     fn import_members(&self, settings: ImportMembers) -> FlatSymbolTable {
-        let mut already_included = FxHashSet::default();
-        already_included.insert(self.file());
+        let db = self.db();
         let mut result = FlatSymbolTable::default();
-        // If we ask for root/conse symbols but root/conse table also has imports on it to not iterate
-        // over the same file twice we include symbols from both source_table and root_table
-        let (first_settings, second_settings, container) = match settings {
-            ImportMembers::Target(target) => (GetMembersInner::Target(target), None, target),
-            ImportMembers::Const => (
-                GetMembersInner::ConstAsSource,
-                Some(GetMembersInner::Const),
-                TableOrClass::Table(self.const_table()),
-            ),
-            ImportMembers::Root => (
-                GetMembersInner::RootAsSource,
-                Some(GetMembersInner::Root),
-                TableOrClass::Table(self.root_table()),
-            ),
-        };
 
-        let imports = self.imports();
-
-        if let Some(imports) = imports.get(&container) {
-            for import in imports {
-                if !already_included.insert(*import) {
-                    continue;
+        match settings {
+            ImportMembers::Target(target) => {
+                if target == TableOrClass::Table(self.source_table()) {
+                    for &(_, f) in self.imports() {
+                        result.extend(top_source_members(db, f));
+                    }
                 }
-
-                result.extend(import_members_inner(
-                    self.db(),
-                    *import,
-                    &mut already_included,
-                    first_settings,
-                ));
+                for &f in self.typed_imports().get(&target).into_iter().flatten() {
+                    result.extend(top_source_members(db, f));
+                }
+            }
+            ImportMembers::Const => {
+                for &(_, f) in self.imports() {
+                    result.extend(top_const_members(db, f));
+                }
+            }
+            ImportMembers::Root => {
+                for &(scope, f) in self.imports() {
+                    result.extend(match scope {
+                        IncludeScope::Root => top_source_and_root_members(db, f),
+                        IncludeScope::Inherit => top_root_members(db, f),
+                    });
+                }
+                for &f in self
+                    .typed_imports()
+                    .get(&TableOrClass::Table(self.root_table()))
+                    .into_iter()
+                    .flatten()
+                {
+                    result.extend(top_source_and_root_members(db, f));
+                }
             }
         }
-
-        let Some(second_settings) = second_settings else {
-            return result;
-        };
-
-        for import_list in imports.values() {
-            for import in import_list {
-                if !already_included.insert(*import) {
-                    continue;
-                }
-
-                result.extend(import_members_inner(
-                    self.db(),
-                    *import,
-                    &mut already_included,
-                    second_settings,
-                ));
-            }
-        }
-
         result
     }
 
@@ -481,7 +399,7 @@ pub trait Analysable {
             || Type::Primitive(Primitive::Table(Some(self.source_table()))),
             |idx| {
                 let imp = self.imp(idx);
-                imp.bindenv.clone().unwrap_or(imp.this.clone())
+                imp.bindenv.clone().unwrap_or_else(|| imp.this.clone())
             },
         )
     }
@@ -774,7 +692,6 @@ pub trait Analysable {
         };
 
         let imports = self.import_members(imports);
-
         if hide_unnecessary {
             for (k, v) in imports {
                 if self.get(v).flags.intersects(SymbolFlags::HIDE) {
@@ -815,10 +732,14 @@ pub trait Analysable {
     /// The vector is in order of symbols being added, therefore the last symbol that passes the condition
     /// must be the symbol we're looking for
     fn find_member_id(&self, from: TableOrClass, name: &str, offset: TextSize) -> Option<SymbolId> {
-        let members = match from {
-            TableOrClass::Table(id) => self.additional_table_members(id),
-            TableOrClass::Class(id) => self.additional_class_members(id),
+        let (file, members) = match from {
+            TableOrClass::Table(id) => (id.file(), self.additional_table_members(id)),
+            TableOrClass::Class(id) => (id.file(), self.additional_class_members(id)),
         };
+
+        if file != self.file() {
+            return to_flat_symbol_table(members).get(name).copied();
+        }
 
         let symbols = members.get(name)?;
         let mut last = None;
@@ -908,11 +829,9 @@ pub trait Analysable {
             }
 
             Primitive::Instance(Some(id)) if expand.contains(TypeFormatFlags::INSTANCE_NAME) => {
-                if let Some(symbol) = self.get(*id).symbol {
-                    self.get(symbol).name.clone()
-                } else {
-                    "instance".into()
-                }
+                self.get(*id)
+                    .symbol
+                    .map_or_else(|| "instance".into(), |symbol| self.get(symbol).name.clone())
             }
 
             Primitive::Array(Some(id)) if expand.contains(TypeFormatFlags::ARRAY_ELEMENT_TYPE) => {
@@ -1318,8 +1237,12 @@ impl Analysable for AnalysisHost<'_> {
         self.0
     }
 
-    fn imports(&self) -> &FxHashMap<TableOrClass, Vec<File>> {
+    fn imports(&self) -> &[(IncludeScope, File)] {
         &self.analysis().imports
+    }
+
+    fn typed_imports(&self) -> &FxHashMap<TableOrClass, Vec<File>> {
+        &self.analysis().typed_imports
     }
 
     fn scope(&self, offset: TextSize) -> ScopeId {
@@ -1365,7 +1288,8 @@ impl Analysable for AnalysisHost<'_> {
 
 #[derive(Debug, PartialEq)]
 pub struct Analysis {
-    imports: FxHashMap<TableOrClass, Vec<File>>,
+    imports: Vec<(IncludeScope, File)>,
+    typed_imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,
     const_table: Idx<TableData>,
