@@ -11,7 +11,7 @@ pub enum ParamsState {
     VarArgs(usize, SymbolId),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionBack {
     Return(Type),
     Yield(Type),
@@ -23,7 +23,7 @@ impl Default for FunctionBack {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FunctionImpl {
     pub range: TextRange,
     pub node: SyntaxNodePtr,
@@ -32,7 +32,7 @@ pub struct FunctionImpl {
     pub flags: FunctionFlags,
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct FunctionData {
     pub params: Vec<SymbolId>,
     pub params_state: ParamsState,

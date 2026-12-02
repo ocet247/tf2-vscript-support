@@ -1,6 +1,6 @@
 use crate::types::Type;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct GeneratorData {
     pub ret: Type,
 }

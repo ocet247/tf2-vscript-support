@@ -87,7 +87,7 @@ pub trait ArenaAlloc<T> {
 
 macro_rules! impl_source_arena {
     ($($field:ident: $data:ty),* $(,)?) => {
-        #[derive(Debug, Default, PartialEq)]
+        #[derive(Debug, Default, PartialEq, Eq)]
         pub struct SourceArena {
             $($field: Arena<$data>,)*
         }

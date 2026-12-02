@@ -1,6 +1,6 @@
 use crate::types::Type;
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct ArrayData {
     pub kind: Type,
 }

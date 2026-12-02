@@ -41,12 +41,12 @@ use crate::{
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
     imports::{Import, IncludeScope, closure_of, import_list},
-    parse,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
     types::{
-        HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags, Union, primitive_to_str_generic,
+        FloatValue, HasTypeFlags, IntValue, Primitive, ToPrimitiveError, Type, TypeFlags, Union,
+        primitive_to_str_generic,
     },
 };
 
@@ -1148,9 +1148,14 @@ impl<'db> Analyser<'db> {
             | (Primitive::Function(None), Primitive::Function(_))
             | (Primitive::Generator(None), Primitive::Generator(Some(_)))
             | (Primitive::Thread(None), Primitive::Thread(Some(_)))
-            | (Primitive::Integer(None), Primitive::Integer(Some(_)))
-            | (Primitive::Float(None), Primitive::Float(Some(_)))
             | (Primitive::Bool(None), Primitive::Bool(Some(_))) => Some(other),
+
+            (Primitive::Integer(a), Primitive::Integer(b)) if !a.is_known() && b.is_known() => {
+                Some(other)
+            }
+            (Primitive::Float(a), Primitive::Float(b)) if !a.is_known() && b.is_known() => {
+                Some(other)
+            }
             //
             (Primitive::Function(Some(expected_id)), Primitive::Function(Some(actual_id))) => {
                 self.pending_signature_checks
@@ -1987,7 +1992,7 @@ impl<'db> Analyser<'db> {
 
         if operand_flags.intersects(TypeFlags::INTEGER) && with_flags.intersects(TypeFlags::INTEGER)
         {
-            let ret = Type::Primitive(Primitive::Integer(None));
+            let ret = Type::Primitive(Primitive::Integer(IntValue::UNKNOWN));
             if operand_flags == TypeFlags::INTEGER {
                 return Some(ret);
             }
@@ -1995,7 +2000,7 @@ impl<'db> Analyser<'db> {
         }
 
         if operand_flags.intersects(TypeFlags::NUMBER) && with_flags.intersects(TypeFlags::NUMBER) {
-            let ret = Type::Primitive(Primitive::Float(None));
+            let ret = Type::Primitive(Primitive::Float(FloatValue::UNKNOWN));
             if TypeFlags::NUMBER.contains(operand_flags) {
                 return Some(ret);
             }
@@ -3342,14 +3347,14 @@ impl<'db> Analyser<'db> {
         env: &mut Env,
         enum_idx: Idx<EnumData>,
         property: &Property,
-        default_value: i32,
+        default_value: i64,
     ) -> bool {
         let (has_value, expr_ty) = property.value().map_or_else(
             || {
                 (
                     false,
                     TypeWithRange(
-                        Type::Primitive(Primitive::Integer(Some(default_value))),
+                        Type::Primitive(Primitive::Integer(IntValue::new(default_value))),
                         property.syntax().text_range(),
                     ),
                 )
@@ -4459,6 +4464,42 @@ impl<'db> Analyser<'db> {
         self.analyse_expr_inner(env, expr, None)
     }
 
+    fn integer_literal(
+        &mut self,
+        expr: &LiteralExpression,
+        kind_name: &str,   // "Integer" / "Octal" / "Hex"
+        signed_text: &str, // as written, with '-' if present
+        parse_text: &str,  // digits only, with '-' if present
+        radix: u32,
+    ) -> Type {
+        if let Ok(value) = i64::from_str_radix(parse_text, radix) {
+            if i32::try_from(value).is_err() {
+                #[allow(clippy::cast_possible_truncation)]
+                let wrapped = value as i32;
+                self.diagnostics.push(Diagnostic {
+                    message: format!(
+                        "{kind_name} literal '{signed_text}' overflows a 32-bit integer \
+                        and will become {wrapped} (as a 64-bit integer it is {value})"
+                    ),
+                    range: expr.syntax().text_range(),
+                    severity: DiagnosticSeverity::Warning,
+                });
+            }
+            Type::Primitive(Primitive::Integer(IntValue::new(value)))
+        } else {
+            // Doesn't even fit in i64
+            self.diagnostics.push(Diagnostic {
+                message: format!(
+                    "{kind_name} literal '{signed_text}' is out of range for a 64-bit integer"
+                ),
+                range: expr.syntax().text_range(),
+                severity: DiagnosticSeverity::Warning,
+            });
+
+            Type::Primitive(Primitive::Integer(IntValue::UNKNOWN))
+        }
+    }
+
     fn literal_expression(&mut self, expr: &LiteralExpression) -> Type {
         let Some((kind, token)) = expr.token() else {
             return Type::ANY;
@@ -4474,7 +4515,7 @@ impl<'db> Analyser<'db> {
                     self.diagnostics.push(Diagnostic {
                         message: "Leading '0' can be removed".to_owned(),
                         range: TextRange::new(start, start + TextSize::new(1)),
-                        severity: DiagnosticSeverity::Warning,
+                        severity: DiagnosticSeverity::Information,
                     });
                 }
 
@@ -4483,23 +4524,7 @@ impl<'db> Analyser<'db> {
                 } else {
                     text.to_owned()
                 };
-
-                // Default values are provided to signify that the user has tried
-                // to write a literal but the literal was malformed
-                // This is to not error out
-                let value = signed_text.parse::<i32>().unwrap_or_else(|_| {
-                    self.diagnostics.push(Diagnostic {
-                        message: format!(
-                            "Integer literal '{signed_text}' is out of range for a 32-bit integer"
-                        ),
-                        range: expr.syntax().text_range(),
-                        severity: DiagnosticSeverity::Warning,
-                    });
-
-                    if is_negative { i32::MIN } else { i32::MAX }
-                });
-
-                Type::Primitive(Primitive::Integer(Some(value)))
+                self.integer_literal(expr, "Integer", &signed_text, &signed_text, 10)
             }
             LiteralExpressionKind::OctalInteger => {
                 let text = token.text();
@@ -4509,20 +4534,7 @@ impl<'db> Analyser<'db> {
                     (text.to_owned(), text[1..].to_owned())
                 };
 
-                // 0321321
-                let value = i32::from_str_radix(&parse_text, 8).unwrap_or_else(|_| {
-                    self.diagnostics.push(Diagnostic {
-                        message: format!(
-                            "Octal literal '{signed_text}' is out of range for a 32-bit integer"
-                        ),
-                        range: expr.syntax().text_range(),
-                        severity: DiagnosticSeverity::Warning,
-                    });
-
-                    if is_negative { i32::MIN } else { i32::MAX }
-                });
-
-                Type::Primitive(Primitive::Integer(Some(value)))
+                self.integer_literal(expr, "Octal", &signed_text, &parse_text, 8)
             }
             LiteralExpressionKind::HexInteger => {
                 let text = token.text();
@@ -4532,20 +4544,7 @@ impl<'db> Analyser<'db> {
                     (text.to_owned(), text[2..].to_owned())
                 };
 
-                //0x12312312
-                let value = i32::from_str_radix(&parse_text, 16).unwrap_or_else(|_| {
-                    self.diagnostics.push(Diagnostic {
-                        message: format!(
-                            "Hex literal '{signed_text}' is out of range for a 32-bit integer"
-                        ),
-                        range: expr.syntax().text_range(),
-                        severity: DiagnosticSeverity::Warning,
-                    });
-
-                    if is_negative { i32::MIN } else { i32::MAX }
-                });
-
-                Type::Primitive(Primitive::Integer(Some(value)))
+                self.integer_literal(expr, "Hex", &signed_text, &parse_text, 16)
             }
             LiteralExpressionKind::Character => {
                 let text = token.text();
@@ -4564,27 +4563,24 @@ impl<'db> Analyser<'db> {
                             let hex = &inner[2..];
                             #[allow(clippy::cast_possible_wrap)]
                             let wrapped =
-                                u8::from_str_radix(hex, 16).ok().map(|b| i32::from(b as i8));
+                                u8::from_str_radix(hex, 16).ok().map(|b| i64::from(b as i8));
                             wrapped.unwrap_or(0)
                         }
                         Some('u' | 'U') => {
                             let hex = &inner[2..];
-                            u32::from_str_radix(hex, 16)
-                                .ok()
-                                .and_then(|n| i32::try_from(n).ok())
-                                .unwrap_or(0)
+                            u32::from_str_radix(hex, 16).ok().map_or(0, i64::from)
                         }
-                        Some('t') => i32::from(b'\t'),
+                        Some('t') => i64::from(b'\t'),
                         Some('a') => 0x07,
                         Some('b') => 0x08,
-                        Some('n') => i32::from(b'\n'),
-                        Some('r') => i32::from(b'\r'),
+                        Some('n') => i64::from(b'\n'),
+                        Some('r') => i64::from(b'\r'),
                         Some('v') => 0x0b,
                         Some('f') => 0x0c,
                         Some('0') | None => 0,
-                        Some('\\') => i32::from(b'\\'),
-                        Some('"') => i32::from(b'"'),
-                        Some('\'') => i32::from(b'\''),
+                        Some('\\') => i64::from(b'\\'),
+                        Some('"') => i64::from(b'"'),
+                        Some('\'') => i64::from(b'\''),
                         Some(other) => {
                             self.diagnostics.push(Diagnostic {
                                 message: format!("Unknown escape sequence '\\{other}'"),
@@ -4596,10 +4592,10 @@ impl<'db> Analyser<'db> {
                     }
                 } else {
                     let ch = inner.chars().next();
-                    ch.and_then(|c| u8::try_from(c).ok()).map_or(0, i32::from)
+                    ch.and_then(|c| u8::try_from(c).ok()).map_or(0, i64::from)
                 };
 
-                Type::Primitive(Primitive::Integer(Some(value)))
+                Type::Primitive(Primitive::Integer(IntValue::new(value)))
             }
             LiteralExpressionKind::Float => {
                 let text = token.text();
@@ -4608,9 +4604,21 @@ impl<'db> Analyser<'db> {
                 } else {
                     text.to_owned()
                 };
-                let value = signed_text.parse::<f32>().unwrap_or(0.0);
 
-                Type::Primitive(Primitive::Float(Some(value)))
+                let value = signed_text.parse::<f64>().unwrap_or(0.0);
+
+                #[allow(clippy::cast_possible_truncation)]
+                if value.is_finite() && (value as f32).is_infinite() {
+                    self.diagnostics.push(Diagnostic {
+                        message: format!(
+                            "Float literal '{signed_text}' overflows a 32-bit float and will become infinity"
+                        ),
+                        range: expr.syntax().text_range(),
+                        severity: DiagnosticSeverity::Warning,
+                    });
+                }
+
+                Type::Primitive(Primitive::Float(FloatValue::new(value)))
             }
             LiteralExpressionKind::String => {
                 let string = self.string(&(StringNameKind::Normal, token));
@@ -5968,11 +5976,11 @@ impl<'db> Analyser<'db> {
         let operand = self.analyse_expr_with_range(env, &operand_expr);
 
         match &operand.0 {
-            Type::Primitive(Primitive::Integer(Some(value))) => {
-                Type::Primitive(Primitive::Integer(Some(-value)))
+            Type::Primitive(Primitive::Integer(value)) if let Some(v) = value.get() => {
+                Type::Primitive(Primitive::Integer(IntValue::new(-v)))
             }
-            Type::Primitive(Primitive::Float(Some(value))) => {
-                Type::Primitive(Primitive::Float(Some(-value)))
+            Type::Primitive(Primitive::Float(value)) if let Some(v) = value.get() => {
+                Type::Primitive(Primitive::Float(FloatValue::new(-v)))
             }
             typ => {
                 if typ.type_flags().intersects(TypeFlags::NUMBER) {
@@ -6023,7 +6031,7 @@ impl<'db> Analyser<'db> {
             env,
             Some(operand),
             TypeWithRange(
-                Type::Primitive(Primitive::Integer(Some(1))),
+                Type::Primitive(Primitive::Integer(IntValue::ONE)),
                 expr.syntax().text_range(),
             ),
             BinaryOperator::AddAssign,
@@ -6041,7 +6049,7 @@ impl<'db> Analyser<'db> {
             env,
             Some(operand),
             TypeWithRange(
-                Type::Primitive(Primitive::Integer(Some(1))),
+                Type::Primitive(Primitive::Integer(IntValue::ONE)),
                 expr.syntax().text_range(),
             ),
             BinaryOperator::SubtractAssign,
@@ -6073,7 +6081,7 @@ impl<'db> Analyser<'db> {
             env,
             Some(lhs),
             TypeWithRange(
-                Type::Primitive(Primitive::Integer(Some(1))),
+                Type::Primitive(Primitive::Integer(IntValue::ONE)),
                 expr.syntax().text_range(),
             ),
             BinaryOperator::AddAssign,
@@ -6096,7 +6104,7 @@ impl<'db> Analyser<'db> {
             env,
             Some(lhs),
             TypeWithRange(
-                Type::Primitive(Primitive::Integer(Some(1))),
+                Type::Primitive(Primitive::Integer(IntValue::ONE)),
                 expr.syntax().text_range(),
             ),
             BinaryOperator::SubtractAssign,

@@ -7,7 +7,7 @@ use crate::{
     Analysable,
     analyser::{Analyser, Env, TypeWithRange},
     symbol::StringKind,
-    types::{HasTypeFlags, Primitive, Type, Union},
+    types::{FloatValue, HasTypeFlags, IntValue, Primitive, Type, Union},
 };
 
 impl Analyser<'_> {
@@ -275,8 +275,8 @@ fn map_type(typ: &Type, f: impl Fn(&Primitive) -> Option<Primitive>) -> Type {
 fn primitive_for_typeof(text: &str) -> Option<Primitive> {
     Some(match text {
         "null" => Primitive::Null,
-        "integer" => Primitive::Integer(None),
-        "float" => Primitive::Float(None),
+        "integer" => Primitive::Integer(IntValue::UNKNOWN),
+        "float" => Primitive::Float(FloatValue::UNKNOWN),
         "bool" => Primitive::Bool(None),
         "string" => Primitive::String {
             literal: None,
@@ -334,23 +334,30 @@ fn remove_typeof_from_type(typ: &Type, text: &str) -> Type {
     map_type(typ, |p| (!primitive_matches_typeof(p, text)).then_some(*p))
 }
 
-fn to_truthy_primitive(prim: &Primitive) -> Option<Primitive> {
+const fn to_truthy_primitive(prim: &Primitive) -> Option<Primitive> {
     match prim {
         Primitive::Null
         | Primitive::Bool(Some(false))
-        | Primitive::Integer(Some(0))
-        | Primitive::Float(Some(0.0)) => None,
+        | Primitive::Integer(IntValue::ZERO)
+        | Primitive::Float(FloatValue::ZERO | FloatValue::NEGATIVE_ZERO) => None,
         Primitive::Bool(None | Some(true)) => Some(Primitive::Bool(Some(true))),
         other => Some(*other),
     }
 }
 
-fn to_falsy_primitive(prim: &Primitive) -> Option<Primitive> {
+const fn to_falsy_primitive(prim: &Primitive) -> Option<Primitive> {
     match prim {
         Primitive::Null => Some(Primitive::Null),
         Primitive::Bool(None | Some(false)) => Some(Primitive::Bool(Some(false))),
-        Primitive::Integer(None | Some(0)) => Some(Primitive::Integer(Some(0))),
-        Primitive::Float(None | Some(0.0)) => Some(Primitive::Float(Some(0.0))),
+        Primitive::Integer(IntValue::UNKNOWN | IntValue::ZERO) => {
+            Some(Primitive::Integer(IntValue::ZERO))
+        }
+        Primitive::Float(FloatValue::UNKNOWN | FloatValue::ZERO) => {
+            Some(Primitive::Float(FloatValue::ZERO))
+        }
+        Primitive::Float(FloatValue::NEGATIVE_ZERO) => {
+            Some(Primitive::Float(FloatValue::NEGATIVE_ZERO))
+        }
         // Primitive::Bool(Some(true)) | Primitive::Integer(Some(_)) => None,
         _ => None,
     }

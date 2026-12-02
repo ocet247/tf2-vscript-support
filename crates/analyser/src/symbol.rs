@@ -4,7 +4,7 @@ use string_literals::StringLiteralValues;
 
 use crate::{arena::SymbolId, types::Type};
 
-#[derive(Debug, PartialEq, Clone)]
+#[derive(Debug, PartialEq, Eq, Clone)]
 pub struct Symbol {
     pub name: Box<str>,
     pub name_range: TextRange,

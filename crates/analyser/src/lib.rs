@@ -38,7 +38,9 @@ pub use db::{
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
 pub use imports::dependents;
 pub use symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable};
-pub use types::{DisplayType, HasTypeFlags, Primitive, ToPrimitiveError, Type, TypeFlags};
+pub use types::{
+    DisplayType, FloatValue, HasTypeFlags, IntValue, Primitive, ToPrimitiveError, Type, TypeFlags,
+};
 
 const MARKDOWN_MEMBER_LIMIT: usize = 5;
 
@@ -810,11 +812,17 @@ pub trait Analysable {
 
     fn primitive_to_str(&self, primitive: &Primitive, expand: TypeFormatFlags) -> Box<str> {
         match primitive {
-            Primitive::Integer(Some(v)) if expand.contains(TypeFormatFlags::INTEGER_LITERAL) => {
+            Primitive::Integer(val)
+                if let Some(v) = val.get()
+                    && expand.contains(TypeFormatFlags::INTEGER_LITERAL) =>
+            {
                 v.to_string().into()
             }
 
-            Primitive::Float(Some(v)) if expand.contains(TypeFormatFlags::FLOAT_LITERAL) => {
+            Primitive::Float(val)
+                if let Some(v) = val.get()
+                    && expand.contains(TypeFormatFlags::FLOAT_LITERAL) =>
+            {
                 format!("{v:?}").into()
             }
 
@@ -1287,7 +1295,7 @@ impl Analysable for AnalysisHost<'_> {
     }
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Analysis {
     imports: Vec<Import>,
     typed_imports: FxHashMap<TableOrClass, Vec<File>>,

@@ -1,6 +1,7 @@
 use analyser::{
-    Analysable, AnalysisHost, ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
-    Primitive, SymbolId, SymbolKind, Type, TypeFlags, TypeFormatFlags, VScriptDatabase, parse,
+    Analysable, AnalysisHost, ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, IntValue,
+    LocalKind, Primitive, SymbolId, SymbolKind, Type, TypeFlags, TypeFormatFlags, VScriptDatabase,
+    parse,
 };
 use line_index::{LineIndex, TextRange};
 use lsp_types::{
@@ -169,7 +170,11 @@ fn type_hints(
                     return None;
                 }
 
-                let Type::Primitive(Primitive::Integer(Some(value))) = symbol.ty else {
+                let Type::Primitive(Primitive::Integer(val)) = symbol.ty else {
+                    return None;
+                };
+
+                let Some(value) = val.get() else {
                     return None;
                 };
 

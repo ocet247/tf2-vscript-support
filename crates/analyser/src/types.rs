@@ -31,7 +31,7 @@ macro_rules! primitive_accessor {
     };
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Type {
     Primitive(Primitive),
     Union(Union),
@@ -60,6 +60,80 @@ bitflags::bitflags! {
     }
 }
 
+// Option<i64> is 16 bytes which increases Primitive by 50%
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntValue(i64);
+
+impl IntValue {
+    pub const UNKNOWN: Self = Self(i64::MIN); // sentinel = "no known value"
+    pub const ZERO: Self = Self(0);
+    pub const ONE: Self = Self(1);
+
+    #[must_use]
+    pub const fn new(v: i64) -> Self {
+        Self({
+            const MIN_PLUS_1: i64 = i64::MIN + 1;
+            if MIN_PLUS_1 < v { v } else { MIN_PLUS_1 }
+        })
+    }
+
+    #[must_use]
+    pub fn is_known(self) -> bool {
+        self != Self::UNKNOWN
+    }
+
+    #[must_use]
+    pub fn get(self) -> Option<i64> {
+        self.is_known().then_some(self.0)
+    }
+
+    #[must_use]
+    pub fn fits_i32(self) -> bool {
+        self.get().is_some_and(|v| i32::try_from(v).is_ok())
+    }
+
+    #[must_use]
+    pub fn as_i32(self) -> Option<i32> {
+        #[allow(clippy::cast_possible_truncation)]
+        self.get().map(|v| v as i32)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FloatValue(u64); // raw f64 bits
+
+impl FloatValue {
+    pub const UNKNOWN: Self = Self(0x7FF8_DEAD_BEEF_0001);
+    pub const ZERO: Self = Self(0.0_f64.to_bits());
+    pub const NEGATIVE_ZERO: Self = Self((-0.0_f64).to_bits());
+
+    #[must_use]
+    pub const fn new(v: f64) -> Self {
+        // A literal can't be NaN, but canonicalize in case folding produces one
+        if v.is_nan() {
+            Self::UNKNOWN
+        } else {
+            Self(v.to_bits())
+        }
+    }
+
+    #[must_use]
+    pub fn is_known(self) -> bool {
+        self != Self::UNKNOWN
+    }
+
+    #[must_use]
+    pub fn get(self) -> Option<f64> {
+        self.is_known().then(|| f64::from_bits(self.0))
+    }
+
+    #[must_use]
+    pub fn as_f32(self) -> Option<f32> {
+        #[allow(clippy::cast_possible_truncation)]
+        self.get().map(|v| v as f32)
+    }
+}
+
 /// Single type
 ///
 /// options here basically mean: we know it would be this type
@@ -69,12 +143,12 @@ bitflags::bitflags! {
 /// It's better to use None here rather than to turn everything
 /// into Any since we at least can get partial completions
 /// and operations
-#[derive(Debug, Default, Clone, Copy, PartialEq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum Primitive {
     #[default]
     Any,
-    Integer(Option<i32>),
-    Float(Option<f32>),
+    Integer(IntValue),
+    Float(FloatValue),
     String {
         kind: StringKind,
         literal: Option<StringLiteralId>,
@@ -93,7 +167,7 @@ pub enum Primitive {
     // Signature(Option<SignatureId>),
 }
 
-#[derive(Debug, Default, Clone, PartialEq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Union {
     pub primitives: Arc<[Primitive]>,
 }
@@ -391,8 +465,8 @@ impl Type {
     );
 
     pub const ANY: Self = Self::Primitive(Primitive::Any);
-    pub const INTEGER: Self = Self::Primitive(Primitive::Integer(None));
-    pub const FLOAT: Self = Self::Primitive(Primitive::Float(None));
+    pub const INTEGER: Self = Self::Primitive(Primitive::Integer(IntValue::UNKNOWN));
+    pub const FLOAT: Self = Self::Primitive(Primitive::Float(FloatValue::UNKNOWN));
     pub const STRING: Self = Self::Primitive(Primitive::String {
         kind: StringKind::Arbitrary,
         literal: None,
@@ -498,8 +572,8 @@ fn merge_primitives(left: Primitive, right: Primitive) -> Option<Primitive> {
     }
 
     Some(match (left, right) {
-        (Primitive::Integer(_), Primitive::Integer(_)) => Primitive::Integer(None),
-        (Primitive::Float(_), Primitive::Float(_)) => Primitive::Float(None),
+        (Primitive::Integer(_), Primitive::Integer(_)) => Primitive::Integer(IntValue::UNKNOWN),
+        (Primitive::Float(_), Primitive::Float(_)) => Primitive::Float(FloatValue::UNKNOWN),
         (Primitive::Bool(_), Primitive::Bool(_)) => Primitive::Bool(None),
         (Primitive::String { .. }, Primitive::String { .. }) => Primitive::String {
             kind: StringKind::Arbitrary,
