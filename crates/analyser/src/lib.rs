@@ -887,7 +887,7 @@ pub trait Analysable {
                 self.function_markdown(FunctionMarkdown::OnlyTypes, id)
             }
             _ => self
-                .type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                .type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
                 .into_string(),
         }
     }

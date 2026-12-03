@@ -178,6 +178,41 @@ struct SymbolDocInfo {
     range: TextRange,
 }
 
+enum SpecialScope {
+    Loop(LoopScope),
+    Switch(SwitchScope),
+    Try(TryScope),
+}
+
+#[derive(Debug, Default)]
+struct LoopScope {
+    breaks: Vec<Env>,
+    continues: Vec<Env>,
+}
+
+#[derive(Debug, Default)]
+struct SwitchScope {
+    breaks: Vec<Env>,
+}
+
+#[derive(Debug)]
+struct TryScope {
+    exceptions: Vec<Type>,
+    throws: Vec<Env>,
+}
+
+impl Default for TryScope {
+    fn default() -> Self {
+        Self {
+            // By default invalid operations will produce a string exception
+            // it's not worth verifying whether invalid operations did happen
+            // as they can be contained in pretty much every try statement
+            exceptions: vec![Type::STRING],
+            throws: Vec::new(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 struct Env {
     narrowed: FxHashMap<SymbolId, Type>,
@@ -196,29 +231,6 @@ impl Env {
         Self {
             narrowed: FxHashMap::default(),
             reachable: false,
-        }
-    }
-}
-
-enum SpecialScope {
-    Switch {
-        breaks: Vec<Env>,
-    },
-    Loop {
-        breaks: Vec<Env>,
-        continues: Vec<Env>,
-    },
-}
-
-impl SpecialScope {
-    const fn new(is_loop: bool) -> Self {
-        if is_loop {
-            Self::Loop {
-                breaks: Vec::new(),
-                continues: Vec::new(),
-            }
-        } else {
-            Self::Switch { breaks: Vec::new() }
         }
     }
 }
@@ -243,6 +255,7 @@ pub struct Analyser<'db> {
     scope: ScopeId,
 
     special_scopes: Vec<SpecialScope>,
+
     /// Persists for the lifetime of the resolver - a function's trace gets checked
     /// out (removed) while its body is being resolved and checked back in when done.
     /// Never deleted, so a function can be re-resolved as many times as a call site
@@ -714,6 +727,42 @@ impl<'db> Analyser<'db> {
         self.scope = self.arena[self.scope]
             .parent
             .expect("We shouldn't use exit_scope without enter_scope first");
+    }
+
+    fn enter_loop_scope(&mut self) {
+        self.special_scopes
+            .push(SpecialScope::Loop(LoopScope::default()));
+    }
+
+    fn enter_switch_scope(&mut self) {
+        self.special_scopes
+            .push(SpecialScope::Switch(SwitchScope::default()));
+    }
+
+    fn enter_try_scope(&mut self) {
+        self.special_scopes
+            .push(SpecialScope::Try(TryScope::default()));
+    }
+
+    fn exit_loop_scope(&mut self) -> LoopScope {
+        let Some(SpecialScope::Loop(loop_scope)) = self.special_scopes.pop() else {
+            panic!("Did not pop a loop scope out")
+        };
+        loop_scope
+    }
+
+    fn exit_switch_scope(&mut self) -> SwitchScope {
+        let Some(SpecialScope::Switch(switch_scope)) = self.special_scopes.pop() else {
+            panic!("Did not pop a switch scope out")
+        };
+        switch_scope
+    }
+
+    fn exit_try_scope(&mut self) -> TryScope {
+        let Some(SpecialScope::Try(try_scope)) = self.special_scopes.pop() else {
+            panic!("Did not pop a try scope out")
+        };
+        try_scope
     }
 
     fn current_this(&self) -> Type {
@@ -1326,6 +1375,46 @@ impl<'db> Analyser<'db> {
                 current.merge(&new.0)
             }
         }
+    }
+
+    fn add_new_throw<const PROPAGATE: bool>(&mut self, env: &Env, throw: TypeWithRange) {
+        let scope = self
+            .special_scopes
+            .iter_mut()
+            .rev()
+            .find_map(|scope| match scope {
+                SpecialScope::Try(scope) => Some(scope),
+                _ => None,
+            });
+
+        if let Some(scope) = scope {
+            scope.exceptions.push(throw.0);
+            scope.throws.push(env.clone());
+            // Do not add exceptions to the function if it's inside `try` block
+            return;
+        }
+
+        if !PROPAGATE {
+            return;
+        }
+
+        let Some(function) = self.current_function() else {
+            return;
+        };
+
+        let Some(throws) = self.arena[function].throws.clone() else {
+            self.arena[function].throws = Some(throw.0);
+            return;
+        };
+
+        let is_explicit = self
+            .imp(function)
+            .flags
+            .intersects(FunctionFlags::THROW_EXPLICIT);
+
+        let new = self.update_type(&throws, is_explicit, throw, CheckTypeSource::Throw);
+
+        self.arena[function].throws = Some(new);
     }
 
     fn function_arity(&self, id: FunctionId) -> (usize, usize, bool) {
@@ -2240,6 +2329,10 @@ impl<'db> Analyser<'db> {
 
                 if let Some(data) = data {
                     self.resolve_deferred_function_entry(data);
+                }
+
+                if let Some(throws) = self.get(id).throws.clone() {
+                    self.add_new_throw::<false>(env, TypeWithRange(throws, range));
                 }
 
                 if let Some(native) = self.db.check_native(id)
@@ -3918,16 +4011,12 @@ impl<'db> Analyser<'db> {
                 this.narrow(&mut body_env, c, true);
             }
 
-            let (breaks, continues) = if let Some(b) = &body {
-                this.special_scopes.push(SpecialScope::new(true));
+            let LoopScope { breaks, continues } = if let Some(b) = &body {
+                this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
-                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
-                else {
-                    panic!("Just pushed at the top");
-                };
-                (breaks, continues)
+                this.exit_loop_scope()
             } else {
-                (Vec::new(), Vec::new())
+                LoopScope::default()
             };
 
             let mut back = body_env;
@@ -3969,18 +4058,12 @@ impl<'db> Analyser<'db> {
 
         self.run_loop(env, range, |this, head| {
             let mut body_env = head.clone();
-            let (breaks, continues) = if let Some(b) = &body {
-                this.special_scopes.push(SpecialScope::new(true));
-
+            let LoopScope { breaks, continues } = if let Some(b) = &body {
+                this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
-
-                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
-                else {
-                    panic!("Just pushed at the top");
-                };
-                (breaks, continues)
+                this.exit_loop_scope()
             } else {
-                (Vec::new(), Vec::new())
+                LoopScope::default()
             };
 
             for c in continues {
@@ -4087,12 +4170,9 @@ impl<'db> Analyser<'db> {
         if let Some(body) = body {
             self.run_loop(env, range, |this, head| {
                 let mut body_env = head.clone();
-                this.special_scopes.push(SpecialScope::new(true));
+                this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, &body);
-                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
-                else {
-                    panic!("Just pushed at the top");
-                };
+                let LoopScope { breaks, continues } = this.exit_loop_scope();
 
                 let mut back = body_env;
                 for c in continues {
@@ -4144,16 +4224,12 @@ impl<'db> Analyser<'db> {
                 this.narrow(&mut body_env, c, true);
             }
 
-            let (breaks, continues) = if let Some(b) = &body {
-                this.special_scopes.push(SpecialScope::new(true));
+            let LoopScope { breaks, continues } = if let Some(b) = &body {
+                this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
-                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
-                else {
-                    panic!("Just pushed at the top");
-                };
-                (breaks, continues)
+                this.exit_loop_scope()
             } else {
-                (Vec::new(), Vec::new())
+                LoopScope::default()
             };
 
             let mut back = body_env;
@@ -4191,8 +4267,8 @@ impl<'db> Analyser<'db> {
             self.analyse_expr(env, d);
         }
         let entry = env.clone();
-        self.special_scopes.push(SpecialScope::new(false));
         self.enter_scope(s.syntax().text_range());
+        self.enter_switch_scope();
         let mut fall = Env::unreachable();
         let mut has_default = false;
 
@@ -4221,10 +4297,7 @@ impl<'db> Analyser<'db> {
             fall = e;
         }
 
-        self.exit_scope();
-        let Some(SpecialScope::Switch { breaks }) = self.special_scopes.pop() else {
-            panic!("Just pushed at the top");
-        };
+        let SwitchScope { breaks } = self.exit_switch_scope();
 
         let mut exit = fall;
         for b in breaks {
@@ -4238,48 +4311,58 @@ impl<'db> Analyser<'db> {
 
     fn analyse_try(&mut self, env: &mut Env, s: &TryStatement) {
         let pre = env.clone();
+        self.enter_try_scope();
         if let Some(b) = s.body() {
             self.analyse_stmt(env, &b);
         }
+        let TryScope { throws, exceptions } = self.exit_try_scope();
 
         let Some(cc) = s.catch_clause() else {
             return;
         };
 
-        let mut catch_env = self.join(pre, env.clone());
-        self.enter_scope(cc.body().map_or_else(
-            || TextRange::empty(cc.syntax().text_range().end()),
-            |body| body.syntax().text_range(),
-        ));
+        let body = cc.body();
+        if let Some(body) = &body {
+            self.enter_scope(body.syntax().text_range());
+        }
 
         if let Some(binding) = cc.binding()
             && let Some((name_range, name)) = get_name(&binding)
         {
+            let ty = Type::aggregate(&exceptions);
             let symbol = Symbol {
                 name: name.clone(),
                 name_range,
                 node: SyntaxNodePtr::new(binding.syntax()),
                 kind: SymbolKind::Local(LocalKind::Exception),
-                ty: Type::STRING.add_any(),
+                ty: ty.clone(),
                 explicit: false,
                 description: None,
                 flags: SymbolFlags::empty(),
             };
 
             let id = if let Some(doc) = binding.doc() {
-                let ty = TypeWithRange(symbol.ty.clone(), binding.syntax().text_range());
+                let ty = TypeWithRange(ty, binding.syntax().text_range());
                 self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
             } else {
                 self.symbol(env, symbol)
             };
 
-            insert_symbol(&mut self.current_scope().locals, name, id);
+            if body.is_some() {
+                insert_symbol(&mut self.current_scope().locals, name, id);
+            }
         }
-        if let Some(st) = cc.body() {
-            self.analyse_stmt(&mut catch_env, &st);
+
+        for t in throws {
+            *env = self.join(env.clone(), t);
         }
-        self.exit_scope();
-        *env = self.join(env.clone(), catch_env);
+
+        if let Some(body) = body {
+            let mut catch_env = self.join(pre, env.clone());
+            self.analyse_stmt(&mut catch_env, &body);
+            self.exit_scope();
+            *env = self.join(env.clone(), catch_env);
+        }
     }
 
     fn analyse_return(&mut self, env: &mut Env, stmt: &ReturnStatement) {
@@ -4396,8 +4479,8 @@ impl<'db> Analyser<'db> {
             .iter_mut()
             .rev() // innermost first
             .find_map(|scope| match scope {
-                SpecialScope::Loop { continues, .. } => Some(continues),
-                SpecialScope::Switch { .. } => None,
+                SpecialScope::Loop(LoopScope { continues, .. }) => Some(continues),
+                _ => None,
             });
 
         match target {
@@ -4413,10 +4496,18 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_break(&mut self, env: &mut Env, stmt: &BreakStatement) {
-        match self.special_scopes.last_mut() {
-            Some(SpecialScope::Loop { breaks, .. } | SpecialScope::Switch { breaks }) => {
-                breaks.push(env.clone());
-            }
+        let target = self
+            .special_scopes
+            .iter_mut()
+            .rev() // innermost first
+            .find_map(|scope| match scope {
+                SpecialScope::Loop(LoopScope { breaks, .. }) => Some(breaks),
+                SpecialScope::Switch(SwitchScope { breaks, .. }) => Some(breaks),
+                SpecialScope::Try(_) => None,
+            });
+
+        match target {
+            Some(breaks) => breaks.push(env.clone()),
             None => self.diagnostics.push(Diagnostic {
                 message: "'break' has to be in a loop or 'switch' block".to_owned(),
                 range: stmt.syntax().text_range(),
@@ -4433,29 +4524,9 @@ impl<'db> Analyser<'db> {
             .value()
             .map_or(Type::ANY, |v| self.analyse_expr(env, &v));
 
+        self.add_new_throw::<true>(env, TypeWithRange(value, stmt.syntax().text_range()));
+
         env.reachable = false;
-        let Some(function) = self.current_function() else {
-            return;
-        };
-
-        let Some(throws) = self.arena[function].throws.clone() else {
-            self.arena[function].throws = Some(value);
-            return;
-        };
-
-        let is_explicit = self
-            .imp(function)
-            .flags
-            .intersects(FunctionFlags::THROW_EXPLICIT);
-
-        let new = self.update_type(
-            &throws,
-            is_explicit,
-            TypeWithRange(value, stmt.syntax().text_range()),
-            CheckTypeSource::Throw,
-        );
-
-        self.arena[function].throws = Some(new);
     }
 
     fn analyse_expr_with_range(&mut self, env: &mut Env, expr: &Expr) -> TypeWithRange {
