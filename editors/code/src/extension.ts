@@ -22,10 +22,15 @@ function getLocalServerPath(): string {
     return path.join("server", isWindows ? "tf2-vscript-ls.exe" : "tf2-vscript-ls");
 }
 
-function toDirectoryUrl(str: string): string {
+function toDirectoryUrl(str: string): string | null {
+    if (str == '') {
+        return null;
+    }
+
     if (!str.endsWith('/')) {
         str = str + '/';
     }
+
     return vscode.Uri.file(str).toString();
 }
 
@@ -147,7 +152,6 @@ export function activate(context: vscode.ExtensionContext) {
     );
 
     if (inDebug()) {
-        client.traceOutputChannel.appendLine(tf2RootUrl);
         client.traceOutputChannel.show(true);
     }
 }
