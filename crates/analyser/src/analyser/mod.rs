@@ -3871,13 +3871,19 @@ impl<'db> Analyser<'db> {
                 .is_none_or(|(kind, _)| kind == LiteralExpressionKind::True))
     }
 
-    fn run_loop<F>(&mut self, env: &mut Env, mut pass: F)
+    fn run_loop<F>(&mut self, env: &mut Env, range: Option<TextRange>, mut pass: F)
     where
         F: FnMut(&mut Analyser, &Env) -> LoopOutcome,
     {
         let entry = env.clone();
         let mut head = entry.clone();
-        let range = self.arena[self.scope].range;
+
+        let Some(range) = range else {
+            let out = pass(self, env);
+            *env = out.exit;
+            return;
+        };
+
         for _ in 0..2 {
             let out = pass(self, &head);
             self.purge_range_bookkeeping(range);
@@ -3895,7 +3901,13 @@ impl<'db> Analyser<'db> {
         let cond = s.condition();
         let body = s.body();
         let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
-        self.run_loop(env, |this, head| {
+        let range = body.as_ref().map(|b| b.syntax().text_range());
+
+        if let Some(range) = range {
+            self.enter_scope(range);
+        }
+
+        self.run_loop(env, range, |this, head| {
             let mut e = head.clone();
             if let Some(c) = &cond {
                 this.analyse_expr(&mut e, c);
@@ -3905,14 +3917,19 @@ impl<'db> Analyser<'db> {
             if let Some(c) = &cond {
                 this.narrow(&mut body_env, c, true);
             }
-            this.special_scopes.push(SpecialScope::new(true));
-            if let Some(b) = &body {
-                this.analyse_stmt(&mut body_env, b);
-            }
 
-            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
-                panic!("Just pushed at the top");
+            let (breaks, continues) = if let Some(b) = &body {
+                this.special_scopes.push(SpecialScope::new(true));
+                this.analyse_stmt(&mut body_env, b);
+                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
+                else {
+                    panic!("Just pushed at the top");
+                };
+                (breaks, continues)
+            } else {
+                (Vec::new(), Vec::new())
             };
+
             let mut back = body_env;
             for c in continues {
                 back = this.join(back, c);
@@ -3934,37 +3951,52 @@ impl<'db> Analyser<'db> {
                 exit,
             }
         });
+
+        if body.is_some() {
+            self.exit_scope();
+        }
     }
 
     fn analyse_do_while(&mut self, env: &mut Env, s: &DoWhileStatement) {
         let cond = s.condition();
         let body = s.body();
         let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
-        self.run_loop(env, |this, head| {
+        let range = body.as_ref().map(|b| b.syntax().text_range());
+
+        if let Some(range) = range {
+            self.enter_scope(range);
+        }
+
+        self.run_loop(env, range, |this, head| {
             let mut body_env = head.clone();
-            this.special_scopes.push(SpecialScope::new(true));
-            if let Some(b) = &body {
+            let (breaks, continues) = if let Some(b) = &body {
+                this.special_scopes.push(SpecialScope::new(true));
+
                 this.analyse_stmt(&mut body_env, b);
-            }
-            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
-                panic!("Just pushed at the top");
+
+                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
+                else {
+                    panic!("Just pushed at the top");
+                };
+                (breaks, continues)
+            } else {
+                (Vec::new(), Vec::new())
             };
 
-            let mut cond_env = body_env;
             for c in continues {
-                cond_env = this.join(cond_env, c);
+                body_env = this.join(body_env, c);
             }
             if let Some(c) = &cond {
-                this.analyse_expr(&mut cond_env, c);
+                this.analyse_expr(&mut body_env, c);
             }
-            let mut back = cond_env.clone();
+            let mut back = body_env.clone();
             if let Some(c) = &cond {
                 this.narrow(&mut back, c, true);
             }
             let mut exit = if const_true {
                 Env::unreachable()
             } else {
-                let mut x = cond_env;
+                let mut x = body_env;
                 if let Some(c) = &cond {
                     this.narrow(&mut x, c, false);
                 }
@@ -3978,17 +4010,18 @@ impl<'db> Analyser<'db> {
                 exit,
             }
         });
+
+        if body.is_some() {
+            self.exit_scope();
+        }
     }
 
     fn analyse_foreach(&mut self, env: &mut Env, stmt: &ForEachStatement) {
-        let stmt_range = stmt.syntax().text_range();
-        let loop_end = stmt_range.end();
         let body = stmt.body();
+        let range = body.as_ref().map(|b| b.syntax().text_range());
 
-        if let Some(body) = &body {
-            self.enter_scope(body.syntax().text_range());
-        } else {
-            self.enter_scope(TextRange::empty(loop_end));
+        if let Some(range) = range {
+            self.enter_scope(range);
         }
 
         let (key_type, value_type) = stmt
@@ -4020,7 +4053,9 @@ impl<'db> Analyser<'db> {
                 self.symbol(env, symbol)
             };
 
-            insert_symbol(&mut self.current_scope().locals, name, id);
+            if body.is_some() {
+                insert_symbol(&mut self.current_scope().locals, name, id);
+            }
         }
 
         if let Some(value) = stmt.value()
@@ -4044,38 +4079,42 @@ impl<'db> Analyser<'db> {
                 self.symbol(env, symbol)
             };
 
-            insert_symbol(&mut self.current_scope().locals, name, id);
+            if body.is_some() {
+                insert_symbol(&mut self.current_scope().locals, name, id);
+            }
         }
 
-        self.run_loop(env, |this, head| {
-            let mut body_env = head.clone();
-            this.special_scopes.push(SpecialScope::new(true));
-            if let Some(b) = &body {
-                this.analyse_stmt(&mut body_env, b);
-            }
-            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
-                panic!("Just pushed at the top");
-            };
+        if let Some(body) = body {
+            self.run_loop(env, range, |this, head| {
+                let mut body_env = head.clone();
+                this.special_scopes.push(SpecialScope::new(true));
+                this.analyse_stmt(&mut body_env, &body);
+                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
+                else {
+                    panic!("Just pushed at the top");
+                };
 
-            let mut back = body_env;
-            for c in continues {
-                back = this.join(back, c);
-            }
-            let mut exit = head.clone();
-            for b in breaks {
-                exit = this.join(exit, b);
-            }
-            LoopOutcome {
-                back_edge: back,
-                exit,
-            }
-        });
+                let mut back = body_env;
+                for c in continues {
+                    back = this.join(back, c);
+                }
+                let mut exit = head.clone();
+                for b in breaks {
+                    exit = this.join(exit, b);
+                }
+                LoopOutcome {
+                    back_edge: back,
+                    exit,
+                }
+            });
 
-        self.exit_scope();
+            self.exit_scope();
+        }
     }
 
     fn analyse_for(&mut self, env: &mut Env, s: &ForStatement) {
-        self.enter_scope(s.syntax().text_range());
+        let range = s.syntax().text_range();
+        self.enter_scope(range);
         if let Some(init) = s.initialiser() {
             match init.kind() {
                 Some(ForInitialiserKind::LocalVariableDeclaration(d)) => {
@@ -4095,7 +4134,7 @@ impl<'db> Analyser<'db> {
         let body = s.body();
         let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
 
-        self.run_loop(env, |this, head| {
+        self.run_loop(env, Some(range), |this, head| {
             let mut e = head.clone();
             if let Some(c) = &cond {
                 this.analyse_expr(&mut e, c);
@@ -4104,13 +4143,19 @@ impl<'db> Analyser<'db> {
             if let Some(c) = &cond {
                 this.narrow(&mut body_env, c, true);
             }
-            this.special_scopes.push(SpecialScope::new(true));
-            if let Some(b) = &body {
+
+            let (breaks, continues) = if let Some(b) = &body {
+                this.special_scopes.push(SpecialScope::new(true));
                 this.analyse_stmt(&mut body_env, b);
-            }
-            let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop() else {
-                panic!("Just pushed at the top");
+                let Some(SpecialScope::Loop { breaks, continues }) = this.special_scopes.pop()
+                else {
+                    panic!("Just pushed at the top");
+                };
+                (breaks, continues)
+            } else {
+                (Vec::new(), Vec::new())
             };
+
             let mut back = body_env;
             for c in continues {
                 back = this.join(back, c);
