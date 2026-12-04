@@ -1,5 +1,15 @@
 # Changelog
 
+## [3.6.0]
+- Improve rename
+- Add table/class suggestion keyvalues
+- Improve import system
+- Allow for 64 bit ints and floats
+- Fix the disk reads producing uri's that differ in formatting from what client uses (Hopefully the last time)
+- Fix loops not creating scopes
+- Order the types in the union
+- Other small fixes
+
 ## [3.5.0]
 - Fix errors after request retrying
 - Improve type narrowing

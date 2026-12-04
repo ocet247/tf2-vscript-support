@@ -16,8 +16,11 @@
 - Go to definition
 - Go to type definition
 - Find references
-- Rename
+- Rename (not all cases are handled yet)
 - Inlay hints
+  - Types
+  - Parameter names
+  - Function return types
 - Signature help
 - Document symbols
 - Document links for imports
@@ -35,16 +38,18 @@
 ## Additional
 - String literal name resolution
 - Type inference for both variables and functions
-- Documentation comments with simple types
+- Type flowing for the appropriate statements
+- Documentation comments
 - Import resolution from `IncludeScript`
 - Standard library symbols included from both Squirrel and TF2 VScript API
+- Metamethod and VScript hooks suggestions
 
 ## Possible future development (in order)
-- Handle events (like `OnScriptHook_OnTakeDamage` by using a preset signature for certain keys)
-- Complex type system (mostly for tables)
+- Being able to describe keys in the table
 - Formatting
 - Completions and validation for assets like models / sounds
 - Improving reuse with salsa for individual files (meaning more speed)
+(unsure if this is possible with how dynamic squirrel is)
 
 
 ## Sidenode
@@ -54,7 +59,7 @@ Please report at https://github.com/ocet247/tf2-vscript-support/issues.
 Even though the language server implements type inference, the type might not always be predictable.
 This may lead to incorrect hover, completions and overall state of the variable. By specifying the type
 with a doc comment you make the server's job a lot easier, in addition to knowing the exact type you
-would also get diagnostics for doing incorrect operations on the variable
+would also get diagnostics for doing incorrect operations on the variable.
 
 
 # Credits
