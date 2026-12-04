@@ -137,6 +137,10 @@ pub trait IsFunction: AstNode<Language = SquirrelLanguage> + HasDoc {
     fn function_token(&self) -> Option<SyntaxToken> {
         support::token(self.syntax(), SyntaxKind::FunctionKeyword)
     }
+
+    fn only_has_name(&self) -> bool {
+        self.parameter_list().is_none() && self.environment().is_none() && self.body().is_none()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -887,8 +891,23 @@ impl Property {
     }
 
     #[must_use]
+    pub fn equals_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.0, SyntaxKind::Equals)
+    }
+
+    #[must_use]
+    pub fn colon_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.0, SyntaxKind::Colon)
+    }
+
+    #[must_use]
     pub fn value(&self) -> Option<Expr> {
         support::child(&self.0)
+    }
+
+    #[must_use]
+    pub fn only_has_name(&self) -> bool {
+        self.equals_token().is_none() && self.colon_token().is_none() && self.value().is_none()
     }
 }
 

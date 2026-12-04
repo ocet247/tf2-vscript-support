@@ -645,3 +645,168 @@ class blob {
      */
     function writestring(str);
 }
+
+
+// Table metamethods
+
+/**
+ * Invoked when a script tries to add a new slot in a table.
+ * If the slot already exists in the target table the method will not be invoked.
+ * @suggestion {table}
+ * @type {function}
+ * @param {any} key
+ * @param {any} value
+ */
+function _newslot(key, value);
+
+/**
+ * Invoked when a script deletes a slot from a table.
+ * If the method is invoked squirrel will not try to delete the slot himself.
+ * @suggestion {table}
+ * @type {function}
+ * @param {any} key
+ */
+function _delslot(key);
+
+// Class metamethods
+
+/**
+ * Invoked when a class object inherits from the class implementing _inherited.
+ * The `this` contains the new class. Return value is ignored.
+ * @suggestion {class}
+ * @type {function}
+ * @param {table|null} attributes
+ */
+function _inherited(attributes);
+
+/**
+ * Invoked for each member declared in a class body (at declaration time).
+ * If the function is implemented, members will not be added to the class.
+ * @suggestion {class}
+ * @type {function}
+ * @param {any} index
+ * @param {any} value
+ * @param {table|null} attributes
+ * @param {bool} is_static
+ */
+function _newmember(index, value, attributes, is_static);
+
+/**
+ * Invoked during foreach iteration.
+ * @suggestion {class}
+ * @type {function}
+ * @param {any|null} prev_index
+ * @return {any}
+ */
+function _nexti(prev_index);
+
+// Shared metamethods
+
+/**
+ * Invoked when the index idx is not present in the object or in its delegate chain.
+ * `_set` must `throw null` to notify that a key wasn't found but the there were not
+ * runtime errors (clean failure). This allows the program to differentiate between
+ * a runtime error and an `index not found`.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} key
+ * @param {any} value
+ */
+function _set(key, value);
+
+/**
+ * Invoked when the index is not present in the object or its delegate chain.
+ * Must throw null to indicate a clean index-not-found failure.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} key
+ */
+function _get(key);
+
+/**
+ * Invoked by the + operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _add(other);
+
+/**
+ * Invoked by the - operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _sub(other);
+
+/**
+ * Invoked by the * operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _mul(other);
+
+/**
+ * Invoked by the / operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _div(other);
+
+/**
+ * Invoked by the % operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _modulo(other);
+
+/**
+ * Invoked by the unary minus operator.
+ * @suggestion {table|class}
+ * @type {function}
+ */
+function _unm();
+
+/**
+ * Invoked by the typeof operator.
+ * @suggestion {table|class}
+ * @type {function}
+ * @return {string}
+ */
+function _typeof();
+
+/**
+ * Invoked by comparison operators.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ * @return {integer}
+ */
+function _cmp(other);
+
+/**
+ * Invoked when the object is called as a function.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {any} other
+ */
+function _call(other);
+
+/**
+ * Invoked when the object is cloned.
+ * @suggestion {table|class}
+ * @type {function}
+ * @param {table} original
+ */
+function _cloned(original);
+
+/**
+ * Invoked when the object is converted to a string.
+ * @suggestion {table|class}
+ * @type {function}
+ * @return {string}
+ */
+function _tostring();

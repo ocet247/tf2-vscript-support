@@ -36,7 +36,7 @@ use crate::{
     },
     array::ArrayData,
     class::{ClassData, Inherits},
-    db::{NativeFunction, UnusedVariables, VScriptDatabase, table_suggestions},
+    db::{NativeFunction, UnusedVariables, VScriptDatabase, class_suggestions, table_suggestions},
     enum_::EnumData,
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
@@ -161,6 +161,7 @@ enum CheckTypeSource {
     Return,
     Throw,
     Yield,
+    Suggestion,
 }
 
 #[derive(Debug, Clone)]
@@ -369,8 +370,6 @@ impl<'db> Analyser<'db> {
             range: node.syntax().text_range(),
             ..Default::default()
         });
-
-        dbg!(table_suggestions(db, file));
 
         let mut this = Self {
             db,
@@ -740,11 +739,35 @@ impl<'db> Analyser<'db> {
         for &prim in ty.primitives() {
             match prim {
                 Primitive::Table(Some(id)) => {
+                    if let Some(suggestion) =
+                        table_suggestions(self.db, self.file).get(name).copied()
+                        && symbol.file() == self.file
+                    {
+                        let suggestion_symbol = self.get(suggestion);
+                        let description = suggestion_symbol.description.clone();
+                        let flags = suggestion_symbol.flags;
+
+                        self.arena[symbol.idx()].description = description;
+                        self.arena[symbol.idx()].flags |= flags;
+                    }
+
                     if let Some(data) = self.get_mut(id) {
                         insert_symbol(&mut data.members, name.into(), symbol);
                     }
                 }
                 Primitive::Class(Some(id)) => {
+                    if let Some(suggestion) =
+                        class_suggestions(self.db, self.file).get(name).copied()
+                        && symbol.file() == self.file
+                    {
+                        let suggestion_symbol = self.get(suggestion);
+                        let description = suggestion_symbol.description.clone();
+                        let flags = suggestion_symbol.flags;
+
+                        self.arena[symbol.idx()].description = description;
+                        self.arena[symbol.idx()].flags |= flags;
+                    }
+
                     if let Some(data) = self.get_mut(id) {
                         insert_symbol(&mut data.members, name.into(), symbol);
                     }
@@ -818,7 +841,7 @@ impl<'db> Analyser<'db> {
 
         let members = || {
             self.members_of_type(
-                self.current_this(),
+                &self.current_this(),
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
@@ -1170,7 +1193,6 @@ impl<'db> Analyser<'db> {
             (Primitive::Float(a), Primitive::Float(b)) if !a.is_known() && b.is_known() => {
                 Some(other)
             }
-            //
             (Primitive::Function(Some(expected_id)), Primitive::Function(Some(actual_id))) => {
                 self.pending_signature_checks
                     .push((expected_id, actual_id, error_range));
@@ -1225,6 +1247,11 @@ impl<'db> Analyser<'db> {
                 "Trying to yield a value of type '{}' in a function with declared yield type of '{}'",
                 this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
+            ),
+            CheckTypeSource::Suggestion => format!(
+                "This member is expected to be '{}', but got '{}'",
+                this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
             ),
         };
 
@@ -1589,13 +1616,14 @@ impl<'db> Analyser<'db> {
                         node: SyntaxNodePtr::new(var.syntax()),
                         kind: SymbolKind::Local(LocalKind::Parameter),
                         ty: Type::ANY,
-                        description: None,
+                        description: expected
+                            .and_then(|id| self.get(id).params.get(count).copied())
+                            .and_then(|sym| self.get(sym).description.clone()),
                         flags: SymbolFlags::empty(),
                     };
 
-                    let init = var.initialiser().and_then(|i| i.expression());
                     let id;
-                    if let Some(init) = init {
+                    if let Some(init) = var.initialiser().and_then(|i| i.expression()) {
                         match params_state {
                             ParamsState::NoDefault => {
                                 params_state = ParamsState::Default(count);
@@ -2447,6 +2475,14 @@ impl<'db> Analyser<'db> {
 
         self.exit_scope();
 
+        if let Some(expected) = expected {
+            self.pending_signature_checks.push((
+                expected,
+                FunctionId::new(self.file, idx),
+                node.syntax().text_range(),
+            ));
+        }
+
         idx
     }
 
@@ -3130,11 +3166,22 @@ impl<'db> Analyser<'db> {
         match member {
             Member::Property(property) => self.analyse_table_property(env, table_idx, property),
             Member::Method(method) => {
-                let idx = self.collect_function(env, method, Some(this), None);
+                let name = get_name(method);
 
-                let Some((name_range, name)) = get_name(method) else {
+                let suggestion = name
+                    .as_ref()
+                    .and_then(|(_, name)| table_suggestions(self.db, self.file).get(name).copied());
+
+                let expected_function =
+                    suggestion.and_then(|id| self.get(id).ty.to_function().ok());
+
+                let idx = self.collect_function(env, method, Some(this), expected_function);
+
+                let Some((name_range, name)) = name else {
                     return;
                 };
+
+                let id = FunctionId::new(self.file, idx);
 
                 let symbol = Symbol {
                     name: name.clone(),
@@ -3143,8 +3190,9 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    description: None,
+                    ty: Type::Primitive(Primitive::Function(Some(id))),
+                    // Will be overriden by the doc comment if present
+                    description: suggestion.and_then(|s| self.get(s).description.clone()),
                     flags: SymbolFlags::empty(),
                 };
 
@@ -3216,12 +3264,23 @@ impl<'db> Analyser<'db> {
         match member {
             Member::Property(property) => self.analyse_class_property(env, class_idx, property),
             Member::Method(method) => {
-                let idx = self.collect_function(env, method, Some(this), None);
+                let name = get_name(method);
+
+                let suggestion = name
+                    .as_ref()
+                    .and_then(|(_, name)| class_suggestions(self.db, self.file).get(name).copied());
+
+                let expected_function =
+                    suggestion.and_then(|id| self.get(id).ty.to_function().ok());
+
+                let idx = self.collect_function(env, method, Some(this), expected_function);
                 let did_swap = self.try_swap_to_instance(class_idx, method, Some(idx));
 
-                let Some((name_range, name)) = get_name(method) else {
+                let Some((name_range, name)) = name else {
                     return;
                 };
+
+                let id = FunctionId::new(self.file, idx);
 
                 let symbol = Symbol {
                     name: name.clone(),
@@ -3230,8 +3289,9 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    description: None,
+                    ty: Type::Primitive(Primitive::Function(Some(id))),
+                    // will be overriden by the doc comment if present
+                    description: suggestion.and_then(|s| self.get(s).description.clone()),
                     flags: if did_swap {
                         SymbolFlags::default()
                     } else {
@@ -3312,16 +3372,22 @@ impl<'db> Analyser<'db> {
         table_idx: Idx<TableData>,
         property: &Property,
     ) {
+        let name = property.name().and_then(|n| self.get_member_name(env, n));
+
+        let suggestion = name
+            .as_ref()
+            .and_then(|(_, name)| table_suggestions(self.db, self.file).get(name).copied());
+
         let init_ty = property.value().map(|v| {
             self.analyse_property_expr(
                 env,
                 &v,
                 Type::Primitive(Primitive::Table(Some(TableId::new(self.file, table_idx)))),
+                suggestion,
             )
         });
 
-        let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
-        else {
+        let Some((name_range, name)) = name else {
             return;
         };
 
@@ -3333,7 +3399,8 @@ impl<'db> Analyser<'db> {
                 show_inlay_hint: true,
             },
             ty: Type::ANY,
-            description: None,
+            // Will be overriden by the doc comment if present
+            description: suggestion.and_then(|s| self.get(s).description.clone()),
             flags: SymbolFlags::empty(),
         };
 
@@ -3361,11 +3428,18 @@ impl<'db> Analyser<'db> {
         class_idx: Idx<ClassData>,
         property: &Property,
     ) {
+        let name = property.name().and_then(|n| self.get_member_name(env, n));
+
+        let suggestion = name
+            .as_ref()
+            .and_then(|(_, name)| class_suggestions(self.db, self.file).get(name).copied());
+
         let init_ty = property.value().map(|v| {
             self.analyse_property_expr(
                 env,
                 &v,
                 Type::Primitive(Primitive::Class(Some(ClassId::new(self.file, class_idx)))),
+                suggestion,
             )
         });
 
@@ -3379,8 +3453,7 @@ impl<'db> Analyser<'db> {
                 .and_then(|func| (func.file() == self.file).then_some(func.idx())),
         );
 
-        let Some((name_range, name)) = property.name().and_then(|n| self.get_member_name(env, n))
-        else {
+        let Some((name_range, name)) = name else {
             return;
         };
 
@@ -3392,7 +3465,8 @@ impl<'db> Analyser<'db> {
                 show_inlay_hint: true,
             },
             ty: Type::ANY,
-            description: None,
+            // Will be overriden by the doc comment if present
+            description: suggestion.and_then(|s| self.get(s).description.clone()),
             flags: if did_swap {
                 SymbolFlags::empty()
             } else {
@@ -3444,6 +3518,7 @@ impl<'db> Analyser<'db> {
                         env,
                         &expr,
                         Type::Enum(EnumId::new(self.file, enum_idx)),
+                        None,
                     ),
                 )
             },
@@ -3681,7 +3756,7 @@ impl<'db> Analyser<'db> {
 
         let members = self
             .members_of_type(
-                self.current_this(),
+                &self.current_this(),
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
@@ -3732,7 +3807,7 @@ impl<'db> Analyser<'db> {
 
             let id = self
                 .members_of_type(
-                    this,
+                    &this,
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
@@ -3763,11 +3838,17 @@ impl<'db> Analyser<'db> {
             self.collect_function(env, stmt, None, None);
             return;
         };
+        let name = get_name(&qualified_name);
+
+        let suggestion = name
+            .as_ref()
+            .and_then(|(_, name)| table_suggestions(self.db, self.file).get(name).copied());
+        let expected_function = suggestion.and_then(|id| self.get(id).ty.to_function().ok());
 
         let this = self.function_statement_container(env, &qualified_name);
-        let idx = self.collect_function(env, stmt, this.clone(), None);
+        let idx = self.collect_function(env, stmt, this.clone(), expected_function);
 
-        let Some((name_range, name)) = get_name(&qualified_name) else {
+        let Some((name_range, name)) = name else {
             return;
         };
 
@@ -4265,6 +4346,7 @@ impl<'db> Analyser<'db> {
             fall = e;
         }
 
+        self.exit_scope();
         let SwitchScope { breaks } = self.exit_switch_scope();
 
         let mut exit = fall;
@@ -4500,14 +4582,28 @@ impl<'db> Analyser<'db> {
         TypeWithRange(self.analyse_expr(env, expr), expr.syntax().text_range())
     }
 
-    fn analyse_property_expr(&mut self, env: &mut Env, expr: &Expr, this: Type) -> TypeWithRange {
+    fn analyse_property_expr(
+        &mut self,
+        env: &mut Env,
+        expr: &Expr,
+        this: Type,
+        suggestion: Option<SymbolId>,
+    ) -> TypeWithRange {
         TypeWithRange(
-            self.analyse_expr_inner(env, expr, Some(this)),
+            self.analyse_expr_inner(env, expr, Some(this), suggestion),
             expr.syntax().text_range(),
         )
     }
 
-    fn analyse_expr_inner(&mut self, env: &mut Env, expr: &Expr, this: Option<Type>) -> Type {
+    fn analyse_expr_inner(
+        &mut self,
+        env: &mut Env,
+        expr: &Expr,
+        this: Option<Type>,
+        suggestion: Option<SymbolId>,
+    ) -> Type {
+        let function_suggestion = || suggestion.and_then(|s| self.get(s).ty.to_function().ok());
+
         let ty = match expr {
             Expr::Literal(expr) => self.literal_expression(expr),
             Expr::TableLiteral(expr) => self.analyse_table(env, expr),
@@ -4533,18 +4629,32 @@ impl<'db> Analyser<'db> {
             Expr::File(_) => Type::STRING,
             Expr::Line(_) => Type::INTEGER,
             Expr::Parenthesised(expr) => self.analyse_parenthesised(env, expr),
-            Expr::Function(expr) => self.function_expression(env, expr, this),
-            Expr::Lambda(expr) => self.lambda_expression(env, expr, this),
+            Expr::Function(expr) => {
+                self.function_expression_with_expected(env, expr, this, function_suggestion())
+            }
+            Expr::Lambda(expr) => {
+                self.lambda_expression_with_expected(env, expr, this, function_suggestion())
+            }
         };
 
-        self.range_to_type
-            .insert(expr.syntax().text_range(), ty.clone());
+        let range = expr.syntax().text_range();
+
+        if let Some(suggestion) = suggestion {
+            self.check_type(
+                &self.get(suggestion).ty.clone(),
+                &ty,
+                CheckTypeSource::Variable,
+                range,
+            );
+        }
+
+        self.range_to_type.insert(range, ty.clone());
 
         ty
     }
 
     fn analyse_expr(&mut self, env: &mut Env, expr: &Expr) -> Type {
-        self.analyse_expr_inner(env, expr, None)
+        self.analyse_expr_inner(env, expr, None, None)
     }
 
     fn integer_literal(
@@ -4867,7 +4977,7 @@ impl<'db> Analyser<'db> {
 
         let Some(&id) = self
             .members_of_type(
-                ot.clone(),
+                &ot,
                 FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                 false,
             )
@@ -4905,7 +5015,7 @@ impl<'db> Analyser<'db> {
 
                 let Some(&id) = self
                     .members_of_type(
-                        ot.clone(),
+                        &ot,
                         FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                         false,
                     )
@@ -5099,7 +5209,7 @@ impl<'db> Analyser<'db> {
                     })
                     .or_else(|| {
                         self.members_of_type(
-                            self.current_this(),
+                            &self.current_this(),
                             FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                             false,
                         )
@@ -5154,7 +5264,7 @@ impl<'db> Analyser<'db> {
                 let offset = expr_range.end();
 
                 self.members_of_type(
-                    ty.clone(),
+                    &ty,
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
@@ -5211,7 +5321,7 @@ impl<'db> Analyser<'db> {
                 let offset = expr_range.end();
 
                 self.members_of_type(
-                    obj.clone(),
+                    &obj,
                     FindSymbol::BeforeIfInExecutionRange(offset, self.scope),
                     false,
                 )
@@ -6326,15 +6436,6 @@ impl<'db> Analyser<'db> {
         self.analyse_expr(env, &expr)
     }
 
-    fn function_expression(
-        &mut self,
-        env: &mut Env,
-        expr: &FunctionExpression,
-        this: Option<Type>,
-    ) -> Type {
-        self.function_expression_with_expected(env, expr, this, None)
-    }
-
     fn function_expression_with_expected(
         &mut self,
         env: &mut Env,
@@ -6344,15 +6445,6 @@ impl<'db> Analyser<'db> {
     ) -> Type {
         let idx = self.collect_function(env, expr, this, expected);
         Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx))))
-    }
-
-    fn lambda_expression(
-        &mut self,
-        env: &mut Env,
-        expr: &LambdaExpression,
-        this: Option<Type>,
-    ) -> Type {
-        self.lambda_expression_with_expected(env, expr, this, None)
     }
 
     fn lambda_expression_with_expected(

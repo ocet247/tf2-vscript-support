@@ -33,7 +33,7 @@ use crate::{
 pub use arena::{ArenaId, FunctionId, ScopeId, SymbolId};
 pub use db::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig, analysis, parse,
+    VScriptDbInitConfig, analysis, class_suggestions, parse, table_suggestions,
 };
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
 pub use imports::dependents;
@@ -428,7 +428,7 @@ pub trait Analysable {
         let container = self.get_scope_this(scope);
 
         for (name, id) in self.members_of_type(
-            container,
+            &container,
             FindSymbol::BeforeIfInExecutionRange(offset, scope),
             hide_unnecessary,
         ) {
@@ -527,14 +527,14 @@ pub trait Analysable {
 
     fn members_of_type(
         &self,
-        typ: Type,
+        ty: &Type,
         settings: FindSymbol,
         hide_unnecessary: bool,
     ) -> FlatSymbolTable {
-        match typ {
+        match ty {
             Type::Never => FlatSymbolTable::default(),
-            Type::Enum(id) => self.enum_members(id),
-            Type::Primitive(prim) => self.members_of_primitive(prim, settings, hide_unnecessary),
+            Type::Enum(id) => self.enum_members(*id),
+            Type::Primitive(prim) => self.members_of_primitive(*prim, settings, hide_unnecessary),
             Type::Union(union) => union
                 .primitives
                 .iter()
@@ -1180,6 +1180,27 @@ pub trait Analysable {
 
         let ty = self.type_at(parent.text_range()).unwrap_or(declared);
         Some((id, ty))
+    }
+
+    fn materialise_function_params(&self, id: FunctionId) -> String {
+        let function = self.get(id);
+
+        function
+            .params
+            .iter()
+            .map(|&param| self.get(param).name.to_string())
+            .chain(
+                matches!(function.params_state, ParamsState::VarArgs(_, _))
+                    .then(|| "...".to_owned()),
+            )
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
+    fn materialise_function_as_expression(&self, id: FunctionId) -> String {
+        let params = self.materialise_function_params(id);
+
+        format!("function({params}) {{\n}}")
     }
 }
 

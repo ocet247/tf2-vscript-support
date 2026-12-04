@@ -235,6 +235,12 @@ impl Parser {
             "Trying to finish marker that was finished or dropped"
         );
 
+        if marker.0 == self.events.len() - 1 && kind != SyntaxKind::SourceFile {
+            // eprintln!("Empty node: {kind:?}");
+            self.events.pop();
+            return;
+        }
+
         self.events[marker.0] = Event::Start { kind };
         self.events.push(Event::Finish);
     }
@@ -587,7 +593,7 @@ impl Parser {
 
     // function func[this](a, b, c = 2) { stmts }
     //              ___________________
-    fn parse_function_signature(&mut self) {
+    fn parse_function_signature(&mut self, recovery: TokenSet) -> bool {
         let has_env = if self.at(SyntaxKind::OpenBracket) {
             let m = self.start();
 
@@ -602,44 +608,50 @@ impl Parser {
 
         let m = self.start();
         if has_env {
-            self.expect(SyntaxKind::OpenParenthesis);
+            self.expect(SyntaxKind::OpenParenthesis)
         } else {
-            self.expect_with_message(SyntaxKind::OpenParenthesis, "'(' or '['");
+            self.expect_with_message(SyntaxKind::OpenParenthesis, "'(' or '['")
+        };
+
+        if self.try_bump(SyntaxKind::CloseParenthesis) {
+            self.finish(m, SyntaxKind::ParameterList);
+            return true;
         }
 
-        if !self.try_bump(SyntaxKind::CloseParenthesis) {
-            loop {
-                if self.at(SyntaxKind::DotDotDot) {
-                    let m = self.start();
-                    self.bump();
-                    self.finish(m, SyntaxKind::VariedArgs);
-                } else {
-                    self.parse_variable_declaration(
-                        VariableDeclaration::Parameter,
-                        "parameter name or '...'",
-                    );
-                }
+        if self.at_set(recovery) {
+            self.finish(m, SyntaxKind::ParameterList);
+            return false;
+        }
 
-                if self.at(SyntaxKind::Eof) || self.at(SyntaxKind::CloseParenthesis) {
+        loop {
+            if self.at(SyntaxKind::DotDotDot) {
+                let m = self.start();
+                self.bump();
+                self.finish(m, SyntaxKind::VariedArgs);
+            } else {
+                self.parse_variable_declaration(
+                    VariableDeclaration::Parameter,
+                    "parameter name or '...'",
+                );
+            }
+
+            if self.at(SyntaxKind::Eof) || self.at(SyntaxKind::CloseParenthesis) {
+                break;
+            }
+
+            if !self.try_bump(SyntaxKind::Comma) {
+                if self.at_set(TokenSet::STATEMENT_WITH_SEMICOLON)
+                    || self.at(SyntaxKind::CloseBrace)
+                {
                     break;
                 }
 
-                if !self.try_bump(SyntaxKind::Comma) {
-                    if self.at_set(TokenSet::STATEMENT_WITH_SEMICOLON)
-                        || self.at(SyntaxKind::CloseBrace)
-                    {
-                        break;
-                    }
-
-                    self.error_with_recovery(
-                        "',' between parameters",
-                        TokenSet::PARAMETER_RECOVERY,
-                    );
-                }
+                self.error_with_recovery("',' between parameters", TokenSet::PARAMETER_RECOVERY);
             }
-            self.expect(SyntaxKind::CloseParenthesis);
         }
+        self.expect(SyntaxKind::CloseParenthesis);
         self.finish(m, SyntaxKind::ParameterList);
+        true
     }
 
     // abc(1, 2, 3) {a = 2}
@@ -822,8 +834,9 @@ impl Parser {
                     self.error_at_token("Expected '(' or '[', 'constructor' cannot be used as a plain property name here".to_owned());
                     self.parse_property_init(m, object_kind, None);
                 } else {
-                    self.parse_function_signature();
-                    self.parse_statement(ParseStatement::MethodBody);
+                    if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                        self.parse_statement(ParseStatement::MethodBody);
+                    }
                     self.finish(m, SyntaxKind::Constructor);
                 }
             }
@@ -839,8 +852,9 @@ impl Parser {
                 self.bump();
 
                 self.parse_name("method's name", TokenSet::EVERYTHING);
-                self.parse_function_signature();
-                self.parse_statement(ParseStatement::MethodBody);
+                if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                    self.parse_statement(ParseStatement::MethodBody);
+                }
                 self.finish(m, SyntaxKind::Method);
             }
             _ => self.parse_simple_name_property(m, object_kind, has_prefix_construct),
@@ -913,8 +927,10 @@ impl Parser {
                 } else {
                     self.error_at_token("Method needs to be prepended with a name".to_owned());
                 }
-                self.parse_function_signature();
-                self.parse_statement(ParseStatement::MethodBody);
+
+                if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                    self.parse_statement(ParseStatement::MethodBody);
+                }
                 self.finish(m, SyntaxKind::Method);
                 return;
             }
@@ -1385,8 +1401,9 @@ impl Parser {
             self.error_and_advance("Function expression must have no name".to_owned());
         }
 
-        self.parse_function_signature();
-        self.parse_statement(ParseStatement::MethodBody);
+        if self.parse_function_signature(TokenSet::FUNCTION_EXPRESSION_RECOVERY) {
+            self.parse_statement(ParseStatement::MethodBody);
+        }
 
         self.finish(m, SyntaxKind::FunctionExpression);
         m
@@ -1397,8 +1414,9 @@ impl Parser {
         let m = self.start();
         self.expect_or_panic(SyntaxKind::At);
 
-        self.parse_function_signature();
-        self.parse_expression(TokenSet::STATEMENT);
+        if self.parse_function_signature(TokenSet::FUNCTION_EXPRESSION_RECOVERY) {
+            self.parse_expression(TokenSet::STATEMENT);
+        }
 
         self.finish(m, SyntaxKind::LambdaExpression);
         m
@@ -1887,8 +1905,9 @@ impl Parser {
                 );
             }
 
-            if name.is_some() || !self.has_preceding_new_line {
-                self.parse_function_signature();
+            if (name.is_some() || !self.has_preceding_new_line)
+                && self.parse_function_signature(TokenSet::FUNCTION_RECOVERY)
+            {
                 self.parse_statement(ParseStatement::FunctionBody);
             }
 
@@ -2005,8 +2024,9 @@ impl Parser {
         self.expect_or_panic(SyntaxKind::FunctionKeyword);
 
         let name = self.parse_qualified_name();
-        if self.is_marker_valid(name) || !self.has_preceding_new_line {
-            self.parse_function_signature();
+        if (self.is_marker_valid(name) || !self.has_preceding_new_line)
+            && self.parse_function_signature(TokenSet::FUNCTION_RECOVERY)
+        {
             self.parse_statement(ParseStatement::FunctionBody);
         }
 

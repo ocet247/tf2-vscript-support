@@ -166,6 +166,12 @@ impl TokenSet {
         SyntaxKind::StaticKeyword,
     ]);
 
+    pub const MEMBER_FIRST_NO_IDENTIFIER: Self =
+        Self::MEMBER_FIRST.difference(Self::new(&[SyntaxKind::Identifier]));
+
+    pub const FUNCTION_EXPRESSION_RECOVERY: Self =
+        Self::MEMBER_FIRST_NO_IDENTIFIER.union(Self::FUNCTION_RECOVERY);
+
     pub const NON_MEMBER_FIRST_EXPRESSIONS: Self = Self::EXPRESSIONS.difference(Self::MEMBER_FIRST);
 
     pub const MEMBER_RECOVERY: Self =
@@ -211,6 +217,9 @@ impl TokenSet {
         SyntaxKind::ClassKeyword,
     ]));
 
+    pub const FUNCTION_RECOVERY: Self =
+        Self::STATEMENT.difference(Self::new(&[SyntaxKind::OpenBrace]));
+
     pub const STATEMENT_OR_CLOSE_PARENTHESIS: Self =
         Self::NON_EXPRESSION_STATEMENT.union(Self::new(&[SyntaxKind::CloseParenthesis]));
 
@@ -231,6 +240,7 @@ impl TokenSet {
 
     pub const STATEMENT_OR_EXPRESSION: Self =
         Self::EXPRESSIONS.union(Self::STATEMENT_WITH_SEMICOLON);
+
     pub const COMMON_STATEMENT_OR_EXPRESSION: Self =
         Self::COMMON_EXPRESSION_STATEMENTS.union(Self::STATEMENT_WITH_SEMICOLON);
 

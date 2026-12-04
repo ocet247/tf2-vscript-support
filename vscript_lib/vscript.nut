@@ -8670,3 +8670,4310 @@ activator <- null
 
 /** @type {CBaseEntity} */
 caller <- null
+
+
+// Suggestions
+
+/**
+ * Entity function that is called after the script executes,
+ * but before the entity is initialized.
+ * Can be used to call precache functions for models and sounds on map load.
+ *
+ * **Tip:** This can also be used to modify keyvalues on the entity, and
+ * it will use the new values when initializing.
+ * @suggestion {table}
+ * @type {function}
+ */
+function Precache();
+
+/**
+ * Global function called after an entity with an script assigned spawns
+ * (i.e. vscripts keyvalue is not blank).
+ * Unlike `OnPostSpawn`, this is called immediately and therefore on map respawn,
+ * some entities may not exist during this point.
+ * @type {function}
+ * @param {table} scope
+ */
+function ConnectOutputs(scope);
+
+/**
+ * Entity function called after the entity is spawned and initialized,
+ * at the end of the frame. When map entities are respawned, this effectively
+ * runs after all scripts, players etc have been loaded. This could be used
+ * to have an entity register itself with a master script, or adjusting
+ * the entity parameters in a programmatic way.
+ * @type {function}
+ */
+function OnPostSpawn();
+
+/**
+ * Called each time an entity takes damage. The script can modify the table
+ * entries not prefixed with const, and these will be sent back to the game code.
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * const_entity: CBaseEntity
+ * inflictor: CBaseEntity|null
+ * weapon: CBaseEntity|null
+ * attacker: CBaseEntity|null
+ * damage: float
+ * max_damage: float
+ * damage_bonus: float
+ * damage_bonus_provider: CBaseEntity|null
+ * const_base_damage: float
+ * damage_force: Vector
+ * damage_for_force_calc: float
+ * damage_position: Vector
+ * reported_position: Vector
+ * damage_type: integer
+ * damage_custom: integer
+ * damage_stats: integer
+ * force_friendly_fire: bool
+ * ammo_type: integer
+ * player_penetration_count: integer
+ * damaged_other_players: integer
+ * crit_type: integer
+ * early_out: bool
+ * ```
+ */
+function OnScriptHook_OnTakeDamage(params);
+
+// OnGameEvent
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * achievement: integer
+ * ```
+ */
+function OnGameEvent_achievement_earned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * achievement_name: string
+ * cur_val: integer
+ * max_val: integer
+ * ```
+ */
+function OnGameEvent_achievement_event(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * achievement_id: integer
+ * cur_val: integer
+ * max_val: integer
+ * ```
+ */
+function OnGameEvent_achievement_increment(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * ammo_index: integer
+ * amount: integer
+ * total: integer
+ * ```
+ */
+function OnGameEvent_ammo_pickup(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * streak: integer
+ * ```
+ */
+function OnGameEvent_arena_match_maxstreak(params);
+
+/**
+ * Called when round is active, players can move.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_arena_round_start(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * panel_style: integer
+ * winning_team: integer
+ * winreason: integer
+ * cappers: string
+ * flagcaplimit: integer
+ * blue_score: integer
+ * red_score: integer
+ * blue_score_prev: integer
+ * red_score_prev: integer
+ * round_complete: integer
+ * player_1: integer
+ * player_1_damage: integer
+ * player_1_healing: integer
+ * player_1_lifetime: integer
+ * player_1_kills: integer
+ * player_2: integer
+ * player_2_damage: integer
+ * player_2_healing: integer
+ * player_2_lifetime: integer
+ * player_2_kills: integer
+ * player_3: integer
+ * player_3_damage: integer
+ * player_3_healing: integer
+ * player_3_lifetime: integer
+ * player_3_kills: integer
+ * player_4: integer
+ * player_4_damage: integer
+ * player_4_healing: integer
+ * player_4_lifetime: integer
+ * player_4_kills: integer
+ * player_5: integer
+ * player_5_damage: integer
+ * player_5_healing: integer
+ * player_5_lifetime: integer
+ * player_5_kills: integer
+ * player_6: integer
+ * player_6_damage: integer
+ * player_6_healing: integer
+ * player_6_lifetime: integer
+ * player_6_kills: integer
+ * ```
+ */
+function OnGameEvent_arena_win_panel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attachedEntity: integer
+ * shooter: integer
+ * boneIndexAttached: integer
+ * bonePositionX: float
+ * bonePositionY: float
+ * bonePositionZ: float
+ * boneAnglesX: float
+ * boneAnglesY: float
+ * boneAnglesZ: float
+ * projectileType: integer
+ * isCrit: bool
+ * ```
+ */
+function OnGameEvent_arrow_impact(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * numadvanced: integer
+ * numbronze: integer
+ * numsilver: integer
+ * numgold: integer
+ * ```
+ */
+function OnGameEvent_bonus_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * userid: integer
+ * material: integer
+ * ```
+ */
+function OnGameEvent_break_breakable(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_break_prop(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * building: integer
+ * healer: integer
+ * amount: integer
+ * ```
+ */
+function OnGameEvent_building_healed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_christmas_gift_grab(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * panel: integer
+ * line: integer
+ * x: float
+ * y: float
+ * ```
+ */
+function OnGameEvent_cl_drawline(params);
+
+/**
+ * Client tries to connect to server.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * address: string
+ * ip: integer
+ * port: integer
+ * source: string
+ * ```
+ */
+function OnGameEvent_client_beginconnect(params);
+
+/**
+ * Client has completed the challenge / handshake process and is in SIGNONSTATE_CONNECTED.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * address: string
+ * ip: integer
+ * port: integer
+ * ```
+ */
+function OnGameEvent_client_connected(params);
+
+/**
+ * Client side disconnect message.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * message: string
+ * ```
+ */
+function OnGameEvent_client_disconnect(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * address: string
+ * ip: integer
+ * port: integer
+ * ```
+ */
+function OnGameEvent_client_fullconnect(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * kills_rank: integer
+ * score_rank: integer
+ * damage_rank: integer
+ * healing_rank: integer
+ * support_rank: integer
+ * ```
+ */
+function OnGameEvent_competitive_stats_update(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_competitive_victory(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_conga_kill(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * area: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_endtouch(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * int_data: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_fake_capture(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * int_data: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_fake_capture_mult(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_pulse_element(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * area: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_starttouch(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_updatecapping(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_updateimages(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_updatelayout(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_controlpoint_updateowner(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_cross_spectral_bridge(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * healer: integer
+ * target: integer
+ * amount: integer
+ * ```
+ */
+function OnGameEvent_crossbow_heal(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * capping_team: integer
+ * capping_team_score: integer
+ * ```
+ */
+function OnGameEvent_ctf_flag_captured(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * mitigator: integer
+ * damaged: integer
+ * amount: integer
+ * itemdefindex: integer
+ * ```
+ */
+function OnGameEvent_damage_mitigated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * preventor: integer
+ * victim: integer
+ * amount: integer
+ * condition: integer
+ * ```
+ */
+function OnGameEvent_damage_prevented(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_damage_resisted(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * spy: integer
+ * attacker: integer
+ * ```
+ */
+function OnGameEvent_deadringer_cheat_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_demoman_det_stickies(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * buff_type: integer
+ * buff_owner: integer
+ * ```
+ */
+function OnGameEvent_deploy_buff_banner(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * ```
+ */
+function OnGameEvent_doomsday_rocket_open(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * killer: integer
+ * score_type: integer
+ * initiator: integer
+ * target: integer
+ * initiator_score: integer
+ * target_score: integer
+ * ```
+ */
+function OnGameEvent_duel_status(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * vehicle: integer
+ * ```
+ */
+function OnGameEvent_enter_vehicle(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex_killed: integer
+ * entindex_attacker: integer
+ * entindex_inflictor: integer
+ * damagebits: integer
+ * ```
+ */
+function OnGameEvent_entity_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * killer: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_environmental_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_escape_hell(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_escaped_loot_island(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * time_remaining: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_escape_imminent(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_escaped(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * player_entindex: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_killer(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * player_entindex: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_stunned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_eyeball_boss_summoned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * assister: integer
+ * weapon_logclassname: string
+ * stun_flags: integer
+ * death_flags: integer
+ * silent_kill: bool
+ * assister_fallback: string
+ * ```
+ */
+function OnGameEvent_fish_notice(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * assister: integer
+ * weapon_logclassname: string
+ * stun_flags: integer
+ * death_flags: integer
+ * silent_kill: bool
+ * assister_fallback: string
+ * ```
+ */
+function OnGameEvent_fish_notice__arm(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_flag_carried_in_detection_zone(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_flare_ignite_npc(params);
+
+/**
+ * A game ended.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * winner: integer
+ * ```
+ */
+function OnGameEvent_game_end(params);
+
+/**
+ * Sent when a new game is started.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_game_init(params);
+
+/**
+ * A message send by game logic to everyone.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * target: integer
+ * text: string
+ * ```
+ */
+function OnGameEvent_game_message(params);
+
+/**
+ * A new game starts.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * roundslimit: integer
+ * timelimit: integer
+ * fraglimit: integer
+ * objective: string
+ * ```
+ */
+function OnGameEvent_game_start(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gameui_activate(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gameui_hide(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * igniter: integer
+ * douser: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_gas_doused_player_ignited(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * boss: integer
+ * killer: integer
+ * ```
+ */
+function OnGameEvent_halloween_boss_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * collector: integer
+ * ```
+ */
+function OnGameEvent_halloween_duck_collected(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_halloween_pumpkin_grab(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_halloween_skeleton_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * intended_target: integer
+ * collecting_player: integer
+ * soul_count: integer
+ * ```
+ */
+function OnGameEvent_halloween_soul_collected(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_helicopter_grenade_punt_miss(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_host_quit(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_intro_finish(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_intro_nextcamera(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * quality: integer
+ * method: integer
+ * itemdef: integer
+ * isstrange: integer
+ * isunusual: integer
+ * wear: float
+ * ```
+ */
+function OnGameEvent_item_found(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * item: string
+ * ```
+ */
+function OnGameEvent_item_pickup(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_item_schema_initialized(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * killer: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_kill_in_hell(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_kill_refills_meter(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * killer: integer
+ * victim: integer
+ * assister: integer
+ * ```
+ */
+function OnGameEvent_killed_capping_player(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * vehicle: integer
+ * ```
+ */
+function OnGameEvent_leave_vehicle(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * attacker: integer
+ * healing: integer
+ * charged: bool
+ * ```
+ */
+function OnGameEvent_medic_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * medic: integer
+ * ```
+ */
+function OnGameEvent_medic_defended(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * damage: float
+ * ```
+ */
+function OnGameEvent_medigun_shield_blocked_damage(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * time_remaining: integer
+ * ```
+ */
+function OnGameEvent_merasmus_escape_warning(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_merasmus_escaped(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_merasmus_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_merasmus_prop_found(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_merasmus_stunned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_merasmus_summoned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * type: integer
+ * ```
+ */
+function OnGameEvent_minigame_win(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * game: integer
+ * ```
+ */
+function OnGameEvent_minigame_won(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_mvm_adv_wave_complete_no_gates(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_adv_wave_killed_stun_radio(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * wave_index: integer
+ * max_waves: integer
+ * advanced: integer
+ * ```
+ */
+function OnGameEvent_mvm_begin_wave(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_bomb_alarm_triggered(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_mvm_bomb_carrier_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_bomb_deploy_reset_by_player(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_bomb_reset_by_player(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_creditbonus_all(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_creditbonus_all_advanced(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_creditbonus_wave(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_kill_robot_delivering_bomb(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_mannhattan_pit(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_medic_powerup_shared(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * mission: string
+ * ```
+ */
+function OnGameEvent_mvm_mission_complete(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * class: integer
+ * count: integer
+ * ```
+ */
+function OnGameEvent_mvm_mission_update(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * currency: integer
+ * ```
+ */
+function OnGameEvent_mvm_pickup_currency(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_quick_sentry_upgrade(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_reset_stats(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_mvm_scout_marked_for_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * det_x: float
+ * det_y: float
+ * det_z: float
+ * ```
+ */
+function OnGameEvent_mvm_sentrybuster_detonate(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * sentry_buster: integer
+ * ```
+ */
+function OnGameEvent_mvm_sentrybuster_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * currency: integer
+ * ```
+ */
+function OnGameEvent_mvm_sniper_headshot_currency(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_tank_destroyed_by_players(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * advanced: bool
+ * ```
+ */
+function OnGameEvent_mvm_wave_complete(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_mvm_wave_failed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * area: integer
+ * blocked: bool
+ * ```
+ */
+function OnGameEvent_nav_blocked(params);
+
+/**
+ * Fired when an Engineer building (obj_sentrygun, obj_dispenser, obj_teleporter), base_boss, MvM tank
+ * (tank_boss) or Halloween enemy (headless_hatman, eyeball_boss, merasmus, tf_zombie) is damaged.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * health: integer
+ * attacker_player: integer
+ * weaponid: integer
+ * damageamount: integer
+ * crit: bool
+ * boss: integer
+ * ```
+ */
+function OnGameEvent_npc_hurt(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * count: integer
+ * ```
+ */
+function OnGameEvent_num_cappers_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ownerid: integer
+ * weaponid: integer
+ * object_entindex: integer
+ * ```
+ */
+function OnGameEvent_object_deflected(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * attacker: integer
+ * assister: integer
+ * weapon: string
+ * weaponid: integer
+ * objecttype: integer
+ * index: integer
+ * was_building: bool
+ * team: integer
+ * ```
+ */
+function OnGameEvent_object_destroyed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * objecttype: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_object_detonated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * objecttype: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_object_removed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_overtime_nag(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * owner: integer
+ * blocker: integer
+ * ```
+ */
+function OnGameEvent_pass_ball_blocked(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * victim: integer
+ * attacker: integer
+ * ```
+ */
+function OnGameEvent_pass_ball_stolen(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * owner: integer
+ * attacker: integer
+ * ```
+ */
+function OnGameEvent_pass_free(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * owner: integer
+ * team: integer
+ * ```
+ */
+function OnGameEvent_pass_get(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * passer: integer
+ * catcher: integer
+ * dist: float
+ * duration: float
+ * ```
+ */
+function OnGameEvent_pass_pass_caught(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * scorer: integer
+ * assister: integer
+ * points: integer
+ * ```
+ */
+function OnGameEvent_pass_score(params);
+
+/**
+ * Tip: `index`: To retrieve the entity index and therefore the script handle:
+ * EntIndexToHScript(params.index & (Constants.Server.MAX_EDICTS - 1))
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_path_track_passed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * pusher: integer
+ * distance: integer
+ * ```
+ */
+function OnGameEvent_payload_pushed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_physgun_pickup(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * game_over: bool
+ * ```
+ */
+function OnGameEvent_player_abandoned_match(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_activate(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_askedforball(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * buff_owner: integer
+ * buff_type: integer
+ * ```
+ */
+function OnGameEvent_player_buff(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * object: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_player_builtobject(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * cost: integer
+ * ```
+ */
+function OnGameEvent_player_buyback(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * object: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_player_carryobject(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * class: integer
+ * ```
+ */
+function OnGameEvent_player_changeclass(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * oldname: string
+ * newname: string
+ * ```
+ */
+function OnGameEvent_player_changename(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * targetid: integer
+ * ```
+ */
+function OnGameEvent_player_chargedeployed(params);
+
+/**
+ * A public player chat.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * teamonly: bool
+ * userid: integer
+ * text: string
+ * ```
+ */
+function OnGameEvent_player_chat(params);
+
+/**
+ * A player changed his class.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * class: string
+ * ```
+ */
+function OnGameEvent_player_class(params);
+
+/**
+ * A new client has connected. This does NOT fire between level changes as the player is already
+ * connected. Use player_spawn instead if you need to catch every player entity that is created.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * name: string
+ * index: integer
+ * userid: integer
+ * networkid: string
+ * address: string
+ * bot: integer
+ * ```
+ */
+function OnGameEvent_player_connect(params);
+
+/**
+ * A new client connected.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * name: string
+ * index: integer
+ * userid: integer
+ * networkid: string
+ * bot: integer
+ * ```
+ */
+function OnGameEvent_player_connect_client(params);
+
+/**
+ * Fired when a player dies. This shows up in the kill feed.
+ * Warning: This also fires when a Spy feigns death using the Dead Ringer. Make sure to check for this
+ * case using if (params.death_flags & 32)!
+ * Warning: `attacker`: If you are retrieving a handle from this, i.e. with GetPlayerFromUserID, ALWAYS
+ * check if it's not null first! If the player died from the environment or NPCs, the attacker handle
+ * will be null.
+ * Note: `dominated`, `assister_dominated`, `revenge`, `assister_revenge`, `first_blood`, `feign_death`
+ * are unused, check `death_flags` instead.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * assister: integer
+ * weapon_logclassname: string
+ * stun_flags: integer
+ * death_flags: integer
+ * silent_kill: bool
+ * playerpenetratecount: integer
+ * assister_fallback: string
+ * kill_streak_total: integer
+ * kill_streak_wep: integer
+ * kill_streak_assist: integer
+ * kill_streak_victim: integer
+ * ducks_streaked: integer
+ * duck_streak_total: integer
+ * duck_streak_assist: integer
+ * duck_streak_victim: integer
+ * rocket_jump: bool
+ * weapon_def_index: integer
+ * crit_type: integer
+ * dominated: integer
+ * assister_dominated: integer
+ * revenge: integer
+ * assister_revenge: integer
+ * first_blood: bool
+ * feign_death: bool
+ * ```
+ */
+function OnGameEvent_player_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_destroyed_pipebomb(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_player_directhit_stun(params);
+
+/**
+ * A client has disconnected. The player handle and script scope still exists when this event fires, as
+ * it persists for a frame after disconnect.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * reason: string
+ * name: string
+ * networkid: string
+ * bot: integer
+ * ```
+ */
+function OnGameEvent_player_disconnect(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * dominator: integer
+ * dominated: integer
+ * dominations: integer
+ * ```
+ */
+function OnGameEvent_player_domination(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * object: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_player_dropobject(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * points: integer
+ * ```
+ */
+function OnGameEvent_player_escort_score(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * patient: integer
+ * healer: integer
+ * amount: integer
+ * ```
+ */
+function OnGameEvent_player_healed(params);
+
+/**
+ * Local player heals someone who called for medic.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_healedmediccall(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * amount: integer
+ * entindex: integer
+ * weapon_def_index: integer
+ * ```
+ */
+function OnGameEvent_player_healonhit(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_player_highfive_cancel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_player_highfive_start(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * initiator_entindex: integer
+ * partner_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_highfive_success(params);
+
+/**
+ * Warning: `bonuseffect`: A value of 4 is no damage effect. 0 is crits!
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * health: integer
+ * attacker: integer
+ * damageamount: integer
+ * custom: integer
+ * showdisguisedcrit: bool
+ * crit: bool
+ * minicrit: bool
+ * allseecrit: bool
+ * weaponid: integer
+ * bonuseffect: integer
+ * ```
+ */
+function OnGameEvent_player_hurt(params);
+
+/**
+ * A player changed his name.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * name: string
+ * index: integer
+ * userid: integer
+ * networkid: string
+ * bot: bool
+ * ```
+ */
+function OnGameEvent_player_info(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_player_initial_spawn(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * medic_userid: integer
+ * ```
+ */
+function OnGameEvent_player_invulned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker: integer
+ * victim: integer
+ * zone_id: integer
+ * ```
+ */
+function OnGameEvent_player_killed_achievement_zone(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_player_regenerate(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * pusher: integer
+ * pushed: integer
+ * ```
+ */
+function OnGameEvent_player_rocketpack_pushed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ownerid: integer
+ * object: integer
+ * sapperid: integer
+ * ```
+ */
+function OnGameEvent_player_sapped_object(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * text: string
+ * ```
+ */
+function OnGameEvent_player_say(params);
+
+/**
+ * Players scores changed.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * kills: integer
+ * deaths: integer
+ * score: integer
+ * ```
+ */
+function OnGameEvent_player_score(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * delta: integer
+ * ```
+ */
+function OnGameEvent_player_score_changed(params);
+
+/**
+ * Note: Not implemented.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * weapon: integer
+ * mode: integer
+ * ```
+ */
+function OnGameEvent_player_shoot(params);
+
+/**
+ * This event will be sent once when the player entity is created, i.e. they joined the server or they
+ * are loading in after a map change. In this case, team is equal to 0 (unassigned). Each time
+ * afterwards, the event will only be fired when the player spawns alive on red or blue team. This is
+ * also fired once when SourceTV is loaded in.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * team: integer
+ * class: integer
+ * ```
+ */
+function OnGameEvent_player_spawn(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * owner: integer
+ * target: integer
+ * ```
+ */
+function OnGameEvent_player_stealsandvich(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * stunner: integer
+ * victim: integer
+ * victim_capping: bool
+ * big_stun: bool
+ * ```
+ */
+function OnGameEvent_player_stunned(params);
+
+/**
+ * Fired when player joins a team.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * team: integer
+ * oldteam: integer
+ * disconnect: bool
+ * autoteam: bool
+ * silent: bool
+ * name: string
+ * ```
+ */
+function OnGameEvent_player_team(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * builderid: integer
+ * dist: float
+ * ```
+ */
+function OnGameEvent_player_teleported(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_turned_to_ghost(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_player_upgraded(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * object: integer
+ * index: integer
+ * isbuilder: bool
+ * ```
+ */
+function OnGameEvent_player_upgradedobject(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * entity: integer
+ * ```
+ */
+function OnGameEvent_player_use(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * type: integer
+ * time: float
+ * ```
+ */
+function OnGameEvent_player_used_powerup_bottle(params);
+
+/**
+ * Fired when the player has items resupplied, i.e. when the player spawns or touches resupply
+ * (func_regenerate).
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_post_inventory_application(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker: integer
+ * victim: integer
+ * weapon_def_index: integer
+ * ```
+ */
+function OnGameEvent_projectile_direct_hit(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker: integer
+ * weapon_def_index: integer
+ * num_hit: integer
+ * num_direct_hit: integer
+ * ```
+ */
+function OnGameEvent_projectile_removed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_pumpkin_lord_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_pumpkin_lord_summoned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * panel_style: integer
+ * winning_team: integer
+ * winreason: integer
+ * ```
+ */
+function OnGameEvent_pve_win_panel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * owner: integer
+ * scorer: integer
+ * type: integer
+ * completed: bool
+ * quest_defindex: integer
+ * ```
+ */
+function OnGameEvent_quest_progress(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_ragdoll_dissolved(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_raid_spawn_mob(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_raid_spawn_squad(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * method: integer
+ * amount: integer
+ * ```
+ */
+function OnGameEvent_rd_player_score_points(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * impulse_x: float
+ * impulse_y: float
+ * impulse_z: float
+ * ```
+ */
+function OnGameEvent_rd_robot_impact(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * weapon_logclassname: string
+ * ```
+ */
+function OnGameEvent_rd_robot_killed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_recalculate_holidays(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_recalculate_truce(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * map_index: integer
+ * vote: integer
+ * ```
+ */
+function OnGameEvent_rematch_failed_to_create(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_remove_nemesis_relationships(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_replay_endrecord(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_replay_replaysavailable(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * error: string
+ * ```
+ */
+function OnGameEvent_replay_servererror(params);
+
+/**
+ * Sent when the server begins recording, or when a client first connects - only sent once per
+ * recording session.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * sn: string
+ * di: integer
+ * cb: integer
+ * st: integer
+ * ```
+ */
+function OnGameEvent_replay_sessioninfo(params);
+
+/**
+ * Sent when the server begins recording - only used to display UI.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_replay_startrecord(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * reviver: integer
+ * ghost: integer
+ * ```
+ */
+function OnGameEvent_respawn_ghost(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_revive_player_complete(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * marker_entindex: integer
+ * ```
+ */
+function OnGameEvent_revive_player_notify(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_revive_player_stopped(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * playsound: bool
+ * ```
+ */
+function OnGameEvent_rocket_jump(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_rocket_jump_landed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_rocketpack_landed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * playsound: bool
+ * ```
+ */
+function OnGameEvent_rocketpack_launch(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * winner: integer
+ * reason: integer
+ * message: string
+ * ```
+ */
+function OnGameEvent_round_end(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * timelimit: integer
+ * fraglimit: integer
+ * objective: string
+ * ```
+ */
+function OnGameEvent_round_start(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * winner: integer
+ * winner_rps: integer
+ * loser: integer
+ * loser_rps: integer
+ * ```
+ */
+function OnGameEvent_rps_taunt_event(params);
+
+/**
+ * Fired when round resets due to mp_restartgame.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_scorestats_accumulated_reset(params);
+
+/**
+ * Fired right before map entities are cleaned up for a round restart.
+ * This event is not fired in Mann Vs Machine mode. For MvM, use recalculate_holidays and check if
+ * GetRoundState() == 3 is true, which indicates a mission reset.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_scorestats_accumulated_update(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * scout_id: integer
+ * target_id: integer
+ * ```
+ */
+function OnGameEvent_scout_grand_slam(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_sentry_on_go_active(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * name: string
+ * userid: integer
+ * networkid: string
+ * ip: string
+ * duration: string
+ * by: string
+ * kicked: bool
+ * ```
+ */
+function OnGameEvent_server_addban(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * levelname: string
+ * ```
+ */
+function OnGameEvent_server_changelevel_failed(params);
+
+/**
+ * A server console var has changed.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cvarname: string
+ * cvarvalue: string
+ * ```
+ */
+function OnGameEvent_server_cvar(params);
+
+/**
+ * A generic server message.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * text: string
+ * ```
+ */
+function OnGameEvent_server_message(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * networkid: string
+ * ip: string
+ * by: string
+ * ```
+ */
+function OnGameEvent_server_removeban(params);
+
+/**
+ * Server shut down.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * reason: string
+ * ```
+ */
+function OnGameEvent_server_shutdown(params);
+
+/**
+ * Send once a server starts.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * hostname: string
+ * address: string
+ * ip: integer
+ * port: integer
+ * game: string
+ * mapname: string
+ * maxplayers: integer
+ * os: string
+ * dedicated: bool
+ * password: bool
+ * ```
+ */
+function OnGameEvent_server_spawn(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * success: bool
+ * ```
+ */
+function OnGameEvent_show_match_summary(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * show: bool
+ * ```
+ */
+function OnGameEvent_show_vs_panel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_single_player_death(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_skeleton_killed_quest(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_skeleton_king_killed_quest(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * assister: integer
+ * weapon_logclassname: string
+ * stun_flags: integer
+ * death_flags: integer
+ * silent_kill: bool
+ * assister_fallback: string
+ * ```
+ */
+function OnGameEvent_slap_notice(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_special_score(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_spy_pda_reset(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_stats_resetround(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * playsound: bool
+ * ```
+ */
+function OnGameEvent_sticky_jump(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_sticky_jump_landed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_tagged_player_as_it(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * amount: integer
+ * total: integer
+ * ```
+ */
+function OnGameEvent_take_armor(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * amount: integer
+ * total: integer
+ * ```
+ */
+function OnGameEvent_take_health(params);
+
+/**
+ * Info about team.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * teamid: integer
+ * teamname: string
+ * ```
+ */
+function OnGameEvent_team_info(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * killer: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_team_leader_killed(params);
+
+/**
+ * Team score changed.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * teamid: integer
+ * score: integer
+ * ```
+ */
+function OnGameEvent_team_score(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * alert_type: integer
+ * ```
+ */
+function OnGameEvent_teamplay_alert(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * sound: string
+ * additional_flags: integer
+ * player: integer
+ * ```
+ */
+function OnGameEvent_teamplay_broadcast_audio(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * blocker: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_teamplay_capture_blocked(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * time_remaining: float
+ * ```
+ */
+function OnGameEvent_teamplay_capture_broken(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * carrier: integer
+ * eventtype: integer
+ * home: integer
+ * team: integer
+ * ```
+ */
+function OnGameEvent_teamplay_flag_event(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * reason: string
+ * ```
+ */
+function OnGameEvent_teamplay_game_over(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * seconds: integer
+ * ```
+ */
+function OnGameEvent_teamplay_map_time_remaining(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_overtime_begin(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_overtime_end(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * team: integer
+ * cappers: string
+ * ```
+ */
+function OnGameEvent_teamplay_point_captured(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * team: integer
+ * ```
+ */
+function OnGameEvent_teamplay_point_locked(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * team: integer
+ * capteam: integer
+ * cappers: string
+ * captime: float
+ * ```
+ */
+function OnGameEvent_teamplay_point_startcapture(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * cp: integer
+ * cpname: string
+ * team: integer
+ * ```
+ */
+function OnGameEvent_teamplay_point_unlocked(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * time: integer
+ * ```
+ */
+function OnGameEvent_teamplay_pre_round_time_left(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_ready_restart(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_restart_round(params);
+
+/**
+ * Called when round is active, players can move.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_round_active(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * seconds: integer
+ * ```
+ */
+function OnGameEvent_teamplay_round_restart_seconds(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * round: string
+ * ```
+ */
+function OnGameEvent_teamplay_round_selected(params);
+
+/**
+ * Round restart.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * full_reset: bool
+ * ```
+ */
+function OnGameEvent_teamplay_round_start(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * winreason: integer
+ * flagcaplimit: integer
+ * full_round: integer
+ * round_time: float
+ * losing_team_num_caps: integer
+ * was_sudden_death: integer
+ * ```
+ */
+function OnGameEvent_teamplay_round_win(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_setup_finished(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_suddendeath_begin(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_suddendeath_end(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * ```
+ */
+function OnGameEvent_teamplay_team_ready(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * team: integer
+ * ```
+ */
+function OnGameEvent_teamplay_teambalanced_player(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * time_remaining: integer
+ * ```
+ */
+function OnGameEvent_teamplay_timer_flash(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * timer: integer
+ * seconds_added: integer
+ * ```
+ */
+function OnGameEvent_teamplay_timer_time_added(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_waiting_abouttoend(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_waiting_begins(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_waiting_ends(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * panel_style: integer
+ * winning_team: integer
+ * winreason: integer
+ * cappers: string
+ * flagcaplimit: integer
+ * blue_score: integer
+ * red_score: integer
+ * blue_score_prev: integer
+ * red_score_prev: integer
+ * round_complete: integer
+ * rounds_remaining: integer
+ * player_1: integer
+ * player_1_points: integer
+ * player_2: integer
+ * player_2_points: integer
+ * player_3: integer
+ * player_3_points: integer
+ * killstreak_player_1: integer
+ * killstreak_player_1_count: integer
+ * game_over: integer
+ * ```
+ */
+function OnGameEvent_teamplay_win_panel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teams_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * reason: string
+ * ```
+ */
+function OnGameEvent_tf_game_over(params);
+
+/**
+ * Note: Unused and not implemented.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * seconds: integer
+ * ```
+ */
+function OnGameEvent_tf_map_time_remaining(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * victim_entindex: integer
+ * inflictor_entindex: integer
+ * attacker: integer
+ * weapon: string
+ * weaponid: integer
+ * damagebits: integer
+ * customkill: integer
+ * assister: integer
+ * weapon_logclassname: string
+ * stun_flags: integer
+ * death_flags: integer
+ * silent_kill: bool
+ * assister_fallback: string
+ * totalhits: integer
+ * ```
+ */
+function OnGameEvent_throwable_hit(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_tournament_enablecountdown(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * namechange: bool
+ * readystate: integer
+ * newname: string
+ * ```
+ */
+function OnGameEvent_tournament_stateupdate(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * next_map: string
+ * map: string
+ * text: string
+ * ```
+ */
+function OnGameEvent_training_complete(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * path: string
+ * ```
+ */
+function OnGameEvent_upgrades_file_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * vote_option: integer
+ * team: integer
+ * entityid: integer
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_cast(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_vote_ended(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * count: integer
+ * option1: string
+ * option2: string
+ * option3: string
+ * option4: string
+ * option5: string
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_options(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * class: string
+ * entindex: integer
+ * owner_entindex: integer
+ * ```
+ */
+function OnGameEvent_weapon_equipped(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * delay: float
+ * ```
+ */
+function OnGameEvent_winlimit_changed(params);
+
+
+// ==================== Clientside ====================
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_spec_target_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * killer: integer
+ * ```
+ */
+function OnGameEvent_show_freezepanel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_hide_freezepanel(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_freezecam_started(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_controlpoint_initialized(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * time: float
+ * ```
+ */
+function OnGameEvent_controlpoint_unlock_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * time: float
+ * ```
+ */
+function OnGameEvent_controlpoint_timer_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * speed: integer
+ * players: integer
+ * ```
+ */
+function OnGameEvent_escort_speed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * progress: float
+ * reset: bool
+ * ```
+ */
+function OnGameEvent_escort_progress(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * recedetime: float
+ * ```
+ */
+function OnGameEvent_escort_recede(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * vote_option1: integer
+ * vote_option2: integer
+ * vote_option3: integer
+ * vote_option4: integer
+ * vote_option5: integer
+ * potentialVotes: integer
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gameui_activated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gameui_hidden(params);
+
+/**
+ * Send when new map is completely loaded.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * mapname: string
+ * ```
+ */
+function OnGameEvent_game_newmap(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * blocker: integer
+ * victim: integer
+ * ```
+ */
+function OnGameEvent_items_acknowledged(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_store_pricesheet_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_cart_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_inventory_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * oldmode: integer
+ * newmode: integer
+ * obs_target: integer
+ * ```
+ */
+function OnGameEvent_hltv_changed_mode(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * mode: integer
+ * old_target: integer
+ * obs_target: integer
+ * ```
+ */
+function OnGameEvent_hltv_changed_target(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * team: integer
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_failed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * issue: string
+ * param1: string
+ * team: integer
+ * initiator: integer
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_started(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * details: string
+ * param1: string
+ * team: integer
+ * voteidx: integer
+ * ```
+ */
+function OnGameEvent_vote_passed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_replay_saved(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * views: integer
+ * likes: integer
+ * favorited: integer
+ * ```
+ */
+function OnGameEvent_replay_youtube_stats(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_base_player_teleported(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_browse_replays(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_entered_performance_mode(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * building_type: integer
+ * object_mode: integer
+ * remove: integer
+ * ```
+ */
+function OnGameEvent_building_info_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * target_index: integer
+ * x: float
+ * y: float
+ * z: float
+ * ```
+ */
+function OnGameEvent_scout_slamdoll_landed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_changeteam(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_changeclass(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_becameobserver(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * disguised: bool
+ * ```
+ */
+function OnGameEvent_localplayer_changedisguise(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * object: integer
+ * object_mode: integer
+ * index: integer
+ * ```
+ */
+function OnGameEvent_localplayer_builtobject(params);
+
+/**
+ * Local player has full medic charge.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_chargeready(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_pickup_weapon(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_respawn(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * score: integer
+ * ```
+ */
+function OnGameEvent_localplayer_score_changed(params);
+
+/**
+ * Local player minigun winddown.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_localplayer_winddown(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * old_value: integer
+ * new_value: integer
+ * ```
+ */
+function OnGameEvent_player_account_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * amount: integer
+ * ```
+ */
+function OnGameEvent_localplayer_healed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * currency: integer
+ * ```
+ */
+function OnGameEvent_player_currency_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * ```
+ */
+function OnGameEvent_player_calledformedic(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * medic: integer
+ * ```
+ */
+function OnGameEvent_player_healedbymedic(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * pinned: integer
+ * ```
+ */
+function OnGameEvent_player_pinned(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * id: integer
+ * ```
+ */
+function OnGameEvent_hide_annotation(params);
+
+/**
+ * Warning: `visibilityBitfield`: This was only intended for supporting 32 players, players above that
+ * index are not considered.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * worldPosX: float
+ * worldPosY: float
+ * worldPosZ: float
+ * worldNormalX: float
+ * worldNormalY: float
+ * worldNormalZ: float
+ * id: integer
+ * text: string
+ * lifetime: float
+ * visibilityBitfield: integer
+ * follow_entindex: integer
+ * show_distance: bool
+ * play_sound: string
+ * show_effect: bool
+ * ```
+ */
+function OnGameEvent_show_annotation(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * points: integer
+ * player_entindex: integer
+ * source_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_bonuspoints(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * points: integer
+ * team: integer
+ * method: integer
+ * ```
+ */
+function OnGameEvent_rd_team_points_changed(params);
+
+/**
+ * For prediction.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * quest_item_id_low: integer
+ * quest_item_id_hi: integer
+ * quest_objective_id: integer
+ * scorer_user_id: integer
+ * ```
+ */
+function OnGameEvent_quest_objective_completed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_quest_map_data_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * request: integer
+ * msg: string
+ * ```
+ */
+function OnGameEvent_quest_request(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * request: integer
+ * success: bool
+ * msg: string
+ * ```
+ */
+function OnGameEvent_quest_response(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * state: integer
+ * ```
+ */
+function OnGameEvent_quest_turn_in_state(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_questlog_opened(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_lobby_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_match_invites_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * show: bool
+ * ```
+ */
+function OnGameEvent_show_class_layout(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * message: integer
+ * ```
+ */
+function OnGameEvent_arena_player_notification(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker: integer
+ * victim: integer
+ * assister: integer
+ * ```
+ */
+function OnGameEvent_mainmenu_stabilized(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * forceupload: bool
+ * ```
+ */
+function OnGameEvent_player_stats_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_player_mvp(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * steamid: string
+ * text: string
+ * type: integer
+ * ```
+ */
+function OnGameEvent_party_chat(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * steamid: string
+ * ```
+ */
+function OnGameEvent_party_member_join(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * steamid: string
+ * ```
+ */
+function OnGameEvent_party_member_leave(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_party_criteria_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_party_invites_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_party_pref_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * matchgroup: integer
+ * ```
+ */
+function OnGameEvent_party_queue_state_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_party_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_playing_commentary(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * achievement: integer
+ * ```
+ */
+function OnGameEvent_achievement_earned_local(params);
+
+/**
+ * Fired when achievements/stats are downloaded from Steam or XBox Live.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_user_data_downloaded(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_econ_inventory_connected(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gc_lost_session(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_gc_new_session(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * hintmessage: string
+ * ```
+ */
+function OnGameEvent_player_hintmessage(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * time: integer
+ * ```
+ */
+function OnGameEvent_restart_timer_time(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_teamplay_update_timer(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * reason: integer
+ * ```
+ */
+function OnGameEvent_teamplay_round_stalemate(params);
+
+/**
+ * Sent when a player is ignited by a pyro who is being invulned, only to the medic who's doing the
+ * invulning.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * pyro_entindex: integer
+ * victim_entindex: integer
+ * medic_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_ignited_inv(params);
+
+/**
+ * Sent when a player is ignited, only to the two players involved.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * pyro_entindex: integer
+ * victim_entindex: integer
+ * weaponid: integer
+ * ```
+ */
+function OnGameEvent_player_ignited(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * amount: integer
+ * type: integer
+ * ```
+ */
+function OnGameEvent_player_damaged(params);
+
+/**
+ * Sent when a player is jarated, only to the two players involved.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * thrower_entindex: integer
+ * victim_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_jarated(params);
+
+/**
+ * Sent when a player is jarated, only to the two players involved.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * thrower_entindex: integer
+ * victim_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_jarated_fade(params);
+
+/**
+ * Sent when a player is jarated, only to the two players involved.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * attacker_entindex: integer
+ * blocker_entindex: integer
+ * ```
+ */
+function OnGameEvent_player_shield_blocked(params);
+
+/**
+ * Sent when a burning player is extinguished by a medic.
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * victim: integer
+ * healer: integer
+ * itemdefindex: integer
+ * ```
+ */
+function OnGameEvent_player_extinguished(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * damage: integer
+ * ```
+ */
+function OnGameEvent_player_damage_dodged(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * userid: integer
+ * entindex: integer
+ * ```
+ */
+function OnGameEvent_flagstatus_update(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_air_dash(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * player: integer
+ * ```
+ */
+function OnGameEvent_landed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * type: integer
+ * defindex: integer
+ * created: bool
+ * deleted: bool
+ * erase_history: bool
+ * ```
+ */
+function OnGameEvent_vote_maps_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_schema_updated(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ */
+function OnGameEvent_rd_rules_state_changed(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * level: integer
+ * ```
+ */
+function OnGameEvent_duck_xp_level_up(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * object: integer
+ * ```
+ */
+function OnGameEvent_update_status_item(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_parachute_deploy(params);
+
+/**
+ * @suggestion {table}
+ * @type {function}
+ * @param {table} params
+ * ```sqDoc
+ * index: integer
+ * ```
+ */
+function OnGameEvent_parachute_holster(params);

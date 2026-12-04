@@ -1,9 +1,10 @@
-use ::line_index::LineIndex;
 use analyser::{
     Analysable, AnalysisHost, DisplayType, FindSymbol, FunctionBack, FunctionId, HasTypeFlags,
     ImportMembers, ParamsState, Primitive, ScopeId, StringKind, Symbol, SymbolFlags, SymbolKind,
-    Type, TypeFlags, TypeFormatFlags, VScriptDatabase, can_use_identifier, parse,
+    Type, TypeFlags, TypeFormatFlags, VScriptDatabase, can_use_identifier, class_suggestions,
+    parse, table_suggestions,
 };
+use line_index::LineIndex;
 use lsp_types::{
     Command, CompletionItem, CompletionItemKind, CompletionItemTag, CompletionParams,
     CompletionResponse, CompletionTextEdit, Documentation, InsertTextFormat, MarkupContent,
@@ -11,7 +12,7 @@ use lsp_types::{
 };
 use sq_3_parser::{
     AstNode, SyntaxKind, SyntaxNode, TextRange, TextSize,
-    ast::{self, HasName, IsClassMember},
+    ast::{self, HasName, IsClassMember, IsFunction},
 };
 use std::fmt::Write as _;
 
@@ -30,7 +31,19 @@ macro_rules! keyword_completion {
             label: $kw.to_owned(),
             kind: Some(CompletionItemKind::KEYWORD),
             insert_text: Some(concat!($kw, " ").to_owned()),
-            insert_text_format: None,
+            ..Default::default()
+        }
+    };
+    ($kw:literal, SpaceWithCommand) => {
+        CompletionItem {
+            label: $kw.to_owned(),
+            kind: Some(CompletionItemKind::KEYWORD),
+            insert_text: Some(concat!($kw, " ").to_owned()),
+            command: Some(Command {
+                title: "Trigger completion".into(),
+                command: "editor.action.triggerSuggest".into(),
+                arguments: None,
+            }),
             ..Default::default()
         }
     };
@@ -67,7 +80,7 @@ fn statement_keywords() -> Vec<CompletionItem> {
         keyword_completion!("enum", Space),
         keyword_completion!("foreach", ParenthesesSpace),
         keyword_completion!("for", ParenthesesSpace),
-        keyword_completion!("function", Space),
+        keyword_completion!("function", SpaceWithCommand),
         keyword_completion!("if", ParenthesesSpace),
         keyword_completion!("local", Space),
         keyword_completion!("rawcall", Parentheses),
@@ -133,8 +146,8 @@ pub fn handle_completion<Db: VScriptDatabase>(
             Some(ContextCompletions::FromObject { typ, prefix_range }) => {
                 completions_from_object(line_idx, &host, &syntax, offset, scope, typ, prefix_range)
             }
-            Some(ContextCompletions::FromQualifiedName { typ }) => {
-                completions_from_qualified_name(&host, offset, scope, typ)
+            Some(ContextCompletions::FunctionQualifiedName { typ, only_has_name }) => {
+                completions_from_qualified_name(&host, offset, scope, typ, only_has_name)
             }
             Some(ContextCompletions::FromObjectAsString { typ, replace_range }) => {
                 completions_from_object_as_string(
@@ -152,8 +165,32 @@ pub fn handle_completion<Db: VScriptDatabase>(
                 replace_range,
             }) => completions_inside_string(line_idx, &host, kind, replace_range),
             Some(ContextCompletions::Root) => completions_root(&host, &syntax, offset, scope),
-            Some(ContextCompletions::AfterLocal | ContextCompletions::Table) => {
+            Some(ContextCompletions::AfterLocal) => {
                 vec![keyword_completion!("function", Space)]
+            }
+            Some(ContextCompletions::Property {
+                ty,
+                only_has_name: has_value,
+            }) => match ty {
+                PropertyType::Table => completions_property::<true>(&host, has_value),
+                PropertyType::Class { has_static } => {
+                    let mut completions = completions_property::<false>(&host, has_value);
+                    completions.push(keyword_completion!("constructor", Parentheses));
+                    if !has_static {
+                        completions.push(keyword_completion!("static", SpaceWithCommand));
+                    }
+                    completions
+                }
+            },
+            Some(ContextCompletions::Method {
+                is_table,
+                only_has_name,
+            }) => {
+                if is_table {
+                    completions_method::<true>(&host, only_has_name)
+                } else {
+                    completions_method::<false>(&host, only_has_name)
+                }
             }
             Some(ContextCompletions::AfterForeachValue) => {
                 vec![keyword_completion!("in", Space)]
@@ -164,24 +201,16 @@ pub fn handle_completion<Db: VScriptDatabase>(
                 completions.push(keyword_completion!("local", Space));
                 completions
             }
-            Some(ContextCompletions::Class) => {
-                vec![
-                    keyword_completion!("function", Space),
-                    keyword_completion!("constructor", Parentheses),
-                    keyword_completion!("static", Space),
-                ]
-            }
-            Some(ContextCompletions::ClassAfterStatic) => {
-                vec![
-                    keyword_completion!("function", Space),
-                    keyword_completion!("constructor", Parentheses),
-                ]
-            }
             Some(ContextCompletions::Switch) => {
                 let mut completions = completions_flat(&host, &syntax, offset);
                 completions.extend(statement_keywords());
                 completions.push(keyword_completion!("case", Space));
-                completions.push(keyword_completion!("default"));
+                completions.push(CompletionItem {
+                    label: "default".to_owned(),
+                    kind: Some(CompletionItemKind::KEYWORD),
+                    insert_text: Some("default:\n\t".to_owned()),
+                    ..Default::default()
+                });
                 completions
             }
             Some(ContextCompletions::DocTag { replace_range }) => {
@@ -211,12 +240,19 @@ pub fn handle_completion<Db: VScriptDatabase>(
 }
 
 #[derive(Debug)]
+enum PropertyType {
+    Table,
+    Class { has_static: bool },
+}
+
+#[derive(Debug)]
 enum ContextCompletions {
     Statement,
     Expression,
     Root,
-    FromQualifiedName {
+    FunctionQualifiedName {
         typ: Option<Type>,
+        only_has_name: bool,
     },
     FromObject {
         typ: Type,
@@ -233,9 +269,14 @@ enum ContextCompletions {
     AfterLocal,
     AfterForeachValue,
     ForInitialiser,
-    Table,
-    Class,
-    ClassAfterStatic,
+    Property {
+        ty: PropertyType,
+        only_has_name: bool,
+    },
+    Method {
+        is_table: bool,
+        only_has_name: bool,
+    },
     Switch,
     DocTag {
         replace_range: Option<TextRange>,
@@ -320,12 +361,24 @@ fn context_completions(
             // e.g.
             // function abc::|
             // function abc::   |
-            let part = ast::QualifiedNamePart::cast(parent)?;
+            let part = ast::QualifiedNamePart::cast(parent.clone())?;
             let name = part.name()?;
             let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
+            let ty = host.get(*symbol).ty.clone();
 
-            Some(ContextCompletions::FromQualifiedName {
-                typ: Some(host.get(*symbol).ty.clone()),
+            let only_has_name = if let Some(func) = parent
+                .parent()
+                .and_then(|p| p.parent())
+                .and_then(|p| ast::FunctionStatement::cast(p))
+            {
+                func.only_has_name()
+            } else {
+                true
+            };
+
+            Some(ContextCompletions::FunctionQualifiedName {
+                typ: Some(ty),
+                only_has_name,
             })
         }
         SyntaxKind::String => {
@@ -402,19 +455,40 @@ fn context_completions(
         SyntaxKind::FunctionKeyword if !touching => {
             let parent = token.parent()?;
             // function |
-            if ast::FunctionStatement::can_cast(parent.kind()) {
-                return Some(ContextCompletions::FromQualifiedName { typ: None });
+            if let Some(func) = ast::FunctionStatement::cast(parent.clone()) {
+                return Some(ContextCompletions::FunctionQualifiedName {
+                    typ: None,
+                    only_has_name: func.only_has_name(),
+                });
+            }
+
+            if let Some(node) = ast::Method::cast(parent.clone()) {
+                return match parent.parent()?.kind() {
+                    SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Method {
+                        is_table: false,
+                        only_has_name: node.only_has_name(),
+                    }),
+                    SyntaxKind::ClassExpression | SyntaxKind::ClassStatement => {
+                        Some(ContextCompletions::Method {
+                            is_table: false,
+                            only_has_name: node.only_has_name(),
+                        })
+                    }
+                    _ => None,
+                };
             }
 
             // The rest are
             // local function |
-            // (method) function |
             // (expression) function |
             // These should not have any completions since we're writing out the name
             None
         }
         SyntaxKind::LocalKeyword if !touching => Some(ContextCompletions::AfterLocal),
-        SyntaxKind::StaticKeyword if !touching => Some(ContextCompletions::ClassAfterStatic),
+        SyntaxKind::StaticKeyword if !touching => Some(ContextCompletions::Property {
+            ty: PropertyType::Class { has_static: true },
+            only_has_name: true,
+        }),
         SyntaxKind::EnumKeyword | SyntaxKind::ConstKeyword if !touching => None,
 
         SyntaxKind::BaseKeyword
@@ -473,26 +547,42 @@ fn context_completions(
             if ast::SimpleName::can_cast(parent.kind()) {
                 let property = ast::Property::cast(parent.parent()?)?;
                 return match property.syntax().parent()?.kind() {
-                    SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Table),
+                    SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Property {
+                        ty: PropertyType::Table,
+                        only_has_name: property.only_has_name(),
+                    }),
                     SyntaxKind::ClassStatement | SyntaxKind::ClassExpression => {
-                        if property.static_keyword().is_none() {
-                            Some(ContextCompletions::Class)
-                        } else {
-                            Some(ContextCompletions::ClassAfterStatic)
-                        }
+                        Some(ContextCompletions::Property {
+                            ty: PropertyType::Class {
+                                has_static: property.static_keyword().is_some(),
+                            },
+                            only_has_name: property.only_has_name(),
+                        })
+                    }
+                    _ => None,
+                };
+            }
+
+            if let Some(node) = ast::Method::cast(parent.clone()) {
+                return match parent.parent()?.kind() {
+                    SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Method {
+                        is_table: true,
+                        only_has_name: node.only_has_name(),
+                    }),
+                    SyntaxKind::ClassStatement | SyntaxKind::ClassExpression => {
+                        Some(ContextCompletions::Method {
+                            is_table: false,
+                            only_has_name: node.only_has_name(),
+                        })
                     }
                     _ => None,
                 };
             }
 
             // const b| = 1;
-            // local b = {
-            //    function ab|
-            // }
             if matches!(
                 parent.kind(),
                 SyntaxKind::LocalFunctionDeclaration
-                    | SyntaxKind::Method
                     | SyntaxKind::Constructor
                     | SyntaxKind::ForeachKey
                     | SyntaxKind::ForeachValue
@@ -521,16 +611,30 @@ fn context_completions(
             // function abc::wow::new|
             // function new|
             if let Some(qualified_name) = ast::QualifiedName::cast(parent.clone()) {
+                let Some(func) = parent
+                    .parent()
+                    .and_then(|p| ast::FunctionStatement::cast(parent))
+                else {
+                    return Some(ContextCompletions::FunctionQualifiedName {
+                        typ: None,
+                        only_has_name: true,
+                    });
+                };
+
                 if let Some(last) = qualified_name.parts().last() {
                     let name = last.name()?;
                     let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
 
-                    return Some(ContextCompletions::FromQualifiedName {
+                    return Some(ContextCompletions::FunctionQualifiedName {
                         typ: Some(host.get(*symbol).ty.clone()),
+                        only_has_name: func.only_has_name(),
                     });
                 }
 
-                return Some(ContextCompletions::FromQualifiedName { typ: None });
+                return Some(ContextCompletions::FunctionQualifiedName {
+                    typ: None,
+                    only_has_name: func.only_has_name(),
+                });
             }
 
             // function abc::wow|::new
@@ -548,8 +652,9 @@ fn context_completions(
                 let name = last?.name()?;
                 let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
 
-                return Some(ContextCompletions::FromQualifiedName {
+                return Some(ContextCompletions::FunctionQualifiedName {
                     typ: Some(host.get(*symbol).ty.clone()),
+                    only_has_name: false,
                 });
             }
 
@@ -605,9 +710,15 @@ fn context_completions(
             }
         }
         SyntaxKind::Comma => match token.parent()?.kind() {
-            SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Table),
+            SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Property {
+                ty: PropertyType::Table,
+                only_has_name: true,
+            }),
             SyntaxKind::ClassStatement | SyntaxKind::ClassExpression => {
-                Some(ContextCompletions::Class)
+                Some(ContextCompletions::Property {
+                    ty: PropertyType::Class { has_static: false },
+                    only_has_name: true,
+                })
             }
             SyntaxKind::ForEachStatement => Some(ContextCompletions::AfterForeachValue),
             SyntaxKind::ParameterList
@@ -628,9 +739,15 @@ fn context_completions(
 
         SyntaxKind::LineFeed | SyntaxKind::Semicolon => {
             match token.parent()?.kind() {
-                SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Table),
+                SyntaxKind::TableLiteralExpression => Some(ContextCompletions::Property {
+                    ty: PropertyType::Table,
+                    only_has_name: true,
+                }),
                 SyntaxKind::ClassStatement | SyntaxKind::ClassExpression => {
-                    Some(ContextCompletions::Class)
+                    Some(ContextCompletions::Property {
+                        ty: PropertyType::Class { has_static: false },
+                        only_has_name: true,
+                    })
                 }
                 //no default clause because no clauses below it make sense?
                 SyntaxKind::SwitchStatement | SyntaxKind::CaseClause // | SyntaxKind::DefaultClause
@@ -926,7 +1043,7 @@ fn completions_from_object(
     prefix_range: TextRange,
 ) -> Vec<CompletionItem> {
     host.members_of_type(
-        typ,
+        &typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
     )
@@ -998,8 +1115,9 @@ fn completions_from_qualified_name(
     offset: TextSize,
     scope: ScopeId,
     typ: Option<Type>,
+    only_has_name: bool,
 ) -> Vec<CompletionItem> {
-    let all_members = typ.map_or_else(
+    let all_members = typ.as_ref().map_or_else(
         || host.symbols_at(offset, false),
         |typ| {
             host.members_of_type(
@@ -1010,7 +1128,7 @@ fn completions_from_qualified_name(
         },
     );
 
-    all_members
+    let mut completions: Vec<CompletionItem> = all_members
         .into_iter()
         .filter_map(|(name, id)| {
             let symbol = host.get(id);
@@ -1028,10 +1146,30 @@ fn completions_from_qualified_name(
             Some(CompletionItem {
                 label: format!("{name}::"),
                 kind: Some(to_completion_kind(symbol)),
+                command: Some(Command {
+                    title: "Trigger completion".into(),
+                    command: "editor.action.triggerSuggest".into(),
+                    arguments: None,
+                }),
                 ..Default::default()
             })
         })
-        .collect()
+        .collect();
+
+    let this = typ.unwrap_or_else(|| host.get_scope_this(scope));
+    for p in this.primitives() {
+        match p {
+            // Merge never produces unions with multiple table or class types. :pray:
+            Primitive::Table(_) => {
+                completions.extend(completions_method::<true>(host, only_has_name))
+            }
+            Primitive::Class(_) => {
+                completions.extend(completions_method::<false>(host, only_has_name))
+            }
+            _ => {}
+        }
+    }
+    completions
 }
 
 fn completions_from_object_as_string(
@@ -1044,7 +1182,7 @@ fn completions_from_object_as_string(
     replace_range: TextRange,
 ) -> Vec<CompletionItem> {
     host.members_of_type(
-        typ,
+        &typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
     )
@@ -1169,6 +1307,77 @@ fn completions_root(
         }
     })
     .collect()
+}
+
+fn completions_property<const IS_TABLE: bool>(
+    host: &AnalysisHost<'_>,
+    only_has_name: bool,
+) -> Vec<CompletionItem> {
+    let suggestions = if IS_TABLE {
+        table_suggestions(host.db(), host.file())
+    } else {
+        class_suggestions(host.db(), host.file())
+    };
+
+    suggestions
+        .iter()
+        .map(|(name, &symbol)| {
+            let mut item = CompletionItem {
+                label: name.to_string(),
+                kind: Some(CompletionItemKind::EVENT),
+                ..Default::default()
+            };
+            if !only_has_name {
+                return item;
+            }
+
+            if let Type::Primitive(Primitive::Function(Some(id))) = host.get(symbol).ty {
+                let params = host.materialise_function_params(id);
+                item.insert_text = Some(format!("{name} = function({params}) {{\n\t$1\n}}"));
+                item.insert_text_format = Some(InsertTextFormat::SNIPPET);
+            } else {
+                item.insert_text = Some(format!("{name} = "))
+            }
+            item
+        })
+        .chain(std::iter::once(keyword_completion!(
+            "function",
+            SpaceWithCommand
+        )))
+        .collect()
+}
+
+fn completions_method<const IS_TABLE: bool>(
+    host: &AnalysisHost<'_>,
+    only_has_name: bool,
+) -> Vec<CompletionItem> {
+    let suggestions = if IS_TABLE {
+        table_suggestions(host.db(), host.file())
+    } else {
+        class_suggestions(host.db(), host.file())
+    };
+
+    suggestions
+        .iter()
+        .filter_map(|(name, &symbol)| {
+            let id = host.get(symbol).ty.to_function().ok()?;
+            let mut item = CompletionItem {
+                label: name.to_string(),
+                kind: Some(CompletionItemKind::EVENT),
+                ..Default::default()
+            };
+
+            if !only_has_name {
+                return Some(item);
+            }
+
+            let params = host.materialise_function_params(id);
+
+            item.insert_text = Some(format!("{name}({params}) {{\n\t$0\n}}"));
+            item.insert_text_format = Some(InsertTextFormat::SNIPPET);
+            Some(item)
+        })
+        .collect()
 }
 
 fn completion_doc_tag(
