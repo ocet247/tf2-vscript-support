@@ -5,8 +5,13 @@ use analyser::{
     parse, token_name_range,
 };
 use db::file_iter;
+use line_index::TextRange;
 use lsp_types::{RenameParams, TextEdit, Url, WorkspaceEdit};
-use sq_3_parser::SyntaxKind;
+use smallvec::{SmallVec, smallvec};
+use sq_3_parser::{
+    AstNode, SyntaxKind, SyntaxToken,
+    ast::{self, IsFunction},
+};
 
 use crate::positions;
 
@@ -86,8 +91,6 @@ pub fn handle_rename<Db: VScriptDatabase>(
         ));
     }
 
-    let indexed_text = format!("[\"{new_name}\"]");
-
     for (uri, candidate_file) in file_iter(db) {
         let text = candidate_file.text(db);
         if !text.contains(&*name) {
@@ -100,7 +103,7 @@ pub fn handle_rename<Db: VScriptDatabase>(
             continue;
         };
 
-        let candidate_syntax = parse(db, file).syntax();
+        let candidate_syntax = parse(db, candidate_file).syntax();
         let candidate_line_idx = positions::line_index(db, candidate_file);
         // bidirectional
 
@@ -137,19 +140,26 @@ pub fn handle_rename<Db: VScriptDatabase>(
                 return Err(anyhow::format_err!("Couldn't find token at the text range"));
             };
 
-            let new_text = if token.kind() == SyntaxKind::Identifier && !is_identifier {
-                indexed_text.clone()
+            let edits = if is_identifier {
+                rename_edit_identifier(&token, text_range, &new_name)
             } else {
-                new_name.clone()
+                rename_edit_non_identifier(&token, text_range, &new_name)
             };
 
-            let range = positions::range(candidate_line_idx, text_range)
-                .ok_or_else(|| anyhow::format_err!("Couldn't convert text range to lsp range"))?;
+            let Some(edits) = edits else {
+                continue;
+            };
 
-            changes
-                .entry(uri.clone())
-                .or_default()
-                .push(TextEdit { range, new_text });
+            for (edit_range, new_text) in edits {
+                let range = positions::range(candidate_line_idx, edit_range).ok_or_else(|| {
+                    anyhow::format_err!("Couldn't convert text range to lsp range")
+                })?;
+
+                changes
+                    .entry(uri.clone())
+                    .or_default()
+                    .push(TextEdit { range, new_text });
+            }
         }
     }
 
@@ -161,4 +171,85 @@ pub fn handle_rename<Db: VScriptDatabase>(
             ..Default::default()
         }))
     }
+}
+
+// Todo: change non identifier -> identifier sites?
+#[allow(clippy::unnecessary_wraps)]
+fn rename_edit_identifier(
+    #[allow(unused_variables)] token: &SyntaxToken,
+    text_range: TextRange,
+    new_name: &str,
+) -> Option<SmallVec<[(TextRange, String); 2]>> {
+    Some(smallvec![(text_range, new_name.to_owned())])
+}
+
+fn rename_edit_non_identifier(
+    token: &SyntaxToken,
+    text_range: TextRange,
+    new_name: &str,
+) -> Option<SmallVec<[(TextRange, String); 2]>> {
+    if token.kind() == SyntaxKind::String {
+        return Some(smallvec![(text_range, new_name.to_owned())]);
+    }
+
+    let name = token.parent()?;
+    if !ast::Name::can_cast(name.kind()) {
+        return None;
+    }
+
+    let simple = name.parent()?;
+    if ast::MemberPart::can_cast(simple.kind())
+        && let Some(member_access) = ast::MemberAccessExpression::cast(simple.parent()?)
+    {
+        let mut result = smallvec![(text_range, format!("[\"{new_name}\"]"))];
+        if let Some(dot) = member_access.dot_token() {
+            result.push((dot.text_range(), String::new()));
+        }
+        return Some(result);
+    }
+
+    if let Some(method) = ast::Method::cast(simple.clone()) {
+        let mut result = smallvec![(text_range, String::new())];
+
+        let container = simple.parent()?;
+
+        let before_function = TextRange::empty(method.function_token()?.text_range().start());
+        if ast::TableLiteralExpression::can_cast(container.kind()) {
+            result.push((before_function, format!("\"{new_name}\": ")));
+        } else {
+            result.push((before_function, format!("[\"{new_name}\"] = ")));
+        }
+        return Some(result);
+    }
+
+    if let Some(root) = ast::RootAccessExpression::cast(simple.clone()) {
+        let mut result = smallvec![(text_range, format!("[\"{new_name}\"]"))];
+
+        if let Some(colon_colon) = root.colon_colon_token() {
+            result.push((colon_colon.text_range(), "getroottable()".to_owned()));
+        }
+
+        return Some(result);
+    }
+
+    if !ast::SimpleName::can_cast(simple.kind()) {
+        // Todo: There's no guaranteee that the symbol came from `this`
+        // it needs to check whether it came from getroottable or delegates
+        return Some(smallvec![(text_range, format!("this[\"{new_name}\"]"))]);
+    }
+
+    let property = ast::Property::cast(simple.parent()?)?;
+
+    let container = property.syntax().parent()?;
+
+    if ast::TableLiteralExpression::can_cast(container.kind()) {
+        // { abc = 1 }  ->  { "new name": 1 }
+        let mut result = smallvec![(text_range, format!("\"{new_name}\""))];
+        if let Some(eq) = property.equals_token() {
+            result.push((eq.text_range(), ":".to_owned()));
+        }
+        return Some(result);
+    }
+    // class A { abc = 1 }  ->  class A { ["new name"] = 1 }
+    Some(smallvec![(text_range, format!("[\"{new_name}\"]"))])
 }
