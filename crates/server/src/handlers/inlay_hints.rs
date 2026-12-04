@@ -88,6 +88,10 @@ fn type_hints(
             | SymbolKind::Property {
                 show_inlay_hint: true,
             } => {
+                if symbol.name.starts_with('_') {
+                    return None;
+                }
+
                 // skip if type is any or null - nothing useful to show
                 if !symbol.ty.is_useful() {
                     return None;
