@@ -24,6 +24,7 @@ log = { workspace = true }
 jod-thread = "1.0.0"
 libc = "0.2.186"
 stderrlog = "0.6.0"
+smallvec = "1.16.6"
 
 # Contains unsafe in the vendored code, so no unsafe_code = "forbid"
 [lints.clippy]

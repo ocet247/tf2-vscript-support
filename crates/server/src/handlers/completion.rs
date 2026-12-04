@@ -144,7 +144,7 @@ pub fn handle_completion<Db: VScriptDatabase>(
                 completions
             }
             Some(ContextCompletions::FromObject { typ, prefix_range }) => {
-                completions_from_object(line_idx, &host, &syntax, offset, scope, typ, prefix_range)
+                completions_from_object(line_idx, &host, &syntax, offset, scope, &typ, prefix_range)
             }
             Some(ContextCompletions::FunctionQualifiedName { typ, only_has_name }) => {
                 completions_from_qualified_name(&host, offset, scope, typ, only_has_name)
@@ -156,7 +156,7 @@ pub fn handle_completion<Db: VScriptDatabase>(
                     &syntax,
                     offset,
                     scope,
-                    typ,
+                    &typ,
                     replace_range,
                 )
             }
@@ -366,15 +366,11 @@ fn context_completions(
             let symbol = host.range_to_symbol().get(&name.syntax().text_range())?;
             let ty = host.get(*symbol).ty.clone();
 
-            let only_has_name = if let Some(func) = parent
+            let only_has_name = parent
                 .parent()
                 .and_then(|p| p.parent())
-                .and_then(|p| ast::FunctionStatement::cast(p))
-            {
-                func.only_has_name()
-            } else {
-                true
-            };
+                .and_then(ast::FunctionStatement::cast)
+                .is_none_or(|func| func.only_has_name());
 
             Some(ContextCompletions::FunctionQualifiedName {
                 typ: Some(ty),
@@ -611,10 +607,7 @@ fn context_completions(
             // function abc::wow::new|
             // function new|
             if let Some(qualified_name) = ast::QualifiedName::cast(parent.clone()) {
-                let Some(func) = parent
-                    .parent()
-                    .and_then(|p| ast::FunctionStatement::cast(p))
-                else {
+                let Some(func) = parent.parent().and_then(ast::FunctionStatement::cast) else {
                     return Some(ContextCompletions::FunctionQualifiedName {
                         typ: None,
                         only_has_name: true,
@@ -1039,11 +1032,11 @@ fn completions_from_object(
     syntax: &SyntaxNode,
     offset: TextSize,
     scope: ScopeId,
-    typ: Type,
+    typ: &Type,
     prefix_range: TextRange,
 ) -> Vec<CompletionItem> {
     host.members_of_type(
-        &typ,
+        typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
     )
@@ -1161,10 +1154,10 @@ fn completions_from_qualified_name(
         match p {
             // Merge never produces unions with multiple table or class types. :pray:
             Primitive::Table(_) => {
-                completions.extend(completions_method::<true>(host, only_has_name))
+                completions.extend(completions_method::<true>(host, only_has_name));
             }
             Primitive::Class(_) => {
-                completions.extend(completions_method::<false>(host, only_has_name))
+                completions.extend(completions_method::<false>(host, only_has_name));
             }
             _ => {}
         }
@@ -1178,11 +1171,11 @@ fn completions_from_object_as_string(
     syntax: &SyntaxNode,
     offset: TextSize,
     scope: ScopeId,
-    typ: Type,
+    typ: &Type,
     replace_range: TextRange,
 ) -> Vec<CompletionItem> {
     host.members_of_type(
-        &typ,
+        typ,
         FindSymbol::BeforeIfInExecutionRange(offset, scope),
         true,
     )
@@ -1336,7 +1329,7 @@ fn completions_property<const IS_TABLE: bool>(
                 item.insert_text = Some(format!("{name} = function({params}) {{\n\t$1\n}}"));
                 item.insert_text_format = Some(InsertTextFormat::SNIPPET);
             } else {
-                item.insert_text = Some(format!("{name} = "))
+                item.insert_text = Some(format!("{name} = "));
             }
             item
         })

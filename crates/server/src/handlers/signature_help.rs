@@ -11,6 +11,7 @@ use std::fmt::Write as _;
 
 use crate::positions;
 
+#[allow(clippy::too_many_lines)]
 pub fn handle_signature_help<Db: VScriptDatabase>(
     db: &Db,
     params: SignatureHelpParams,

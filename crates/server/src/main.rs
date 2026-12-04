@@ -15,7 +15,7 @@ use std::panic::RefUnwindSafe;
 
 use analyser::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig, dependents,
+    VScriptDbInitConfig,
 };
 use anyhow::Result;
 use db::Url;

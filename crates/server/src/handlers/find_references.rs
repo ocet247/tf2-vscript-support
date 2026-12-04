@@ -66,10 +66,9 @@ pub fn handle_references<Db: VScriptDatabase>(
     let class_name = if name == "constructor" {
         reference.ty.to_function().ok().and_then(|function_id| {
             match host.get(function_id).imp.as_ref().map(|i| &i.this) {
-                Some(
-                    Type::Primitive(Primitive::Class(Some(class_id)))
-                    | Type::Primitive(Primitive::Instance(Some(class_id))),
-                ) => host
+                Some(Type::Primitive(
+                    Primitive::Class(Some(class_id)) | Primitive::Instance(Some(class_id)),
+                )) => host
                     .get(*class_id)
                     .symbol
                     .map(|s| host.get(s).name.as_ref()),

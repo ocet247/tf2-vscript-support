@@ -4058,7 +4058,7 @@ impl<'db> Analyser<'db> {
     }
 
     // Todo
-    fn is_const_true(&self, expr: &Expr) -> bool {
+    fn is_const_true(expr: &Expr) -> bool {
         matches!(expr, Expr::Literal(l) if l.token()
                 .is_none_or(|(kind, _)| kind == LiteralExpressionKind::True))
     }
@@ -4092,7 +4092,7 @@ impl<'db> Analyser<'db> {
     fn analyse_while(&mut self, env: &mut Env, s: &WhileStatement) {
         let cond = s.condition();
         let body = s.body();
-        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+        let const_true = cond.as_ref().is_some_and(Analyser::is_const_true);
         let range = body.as_ref().map(|b| b.syntax().text_range());
 
         if let Some(range) = range {
@@ -4146,7 +4146,7 @@ impl<'db> Analyser<'db> {
     fn analyse_do_while(&mut self, env: &mut Env, s: &DoWhileStatement) {
         let cond = s.condition();
         let body = s.body();
-        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+        let const_true = cond.as_ref().is_some_and(Analyser::is_const_true);
         let range = body.as_ref().map(|b| b.syntax().text_range());
 
         if let Some(range) = range {
@@ -4317,7 +4317,7 @@ impl<'db> Analyser<'db> {
         let cond = s.condition().and_then(|c| c.expression());
         let inc = s.increment().and_then(|c| c.expression());
         let body = s.body();
-        let const_true = cond.as_ref().is_some_and(|c| self.is_const_true(c));
+        let const_true = cond.as_ref().is_some_and(Analyser::is_const_true);
 
         self.run_loop(env, Some(range), |this, head| {
             let mut e = head.clone();
@@ -5781,7 +5781,7 @@ impl<'db> Analyser<'db> {
                     symbol.ty = new;
                 }
 
-                let flow = self.narrow_to_assigned(&declared, is_explicit, &assigned);
+                let flow = Analyser::narrow_to_assigned(&declared, is_explicit, &assigned);
                 env.narrowed.insert(symbol, flow);
                 // self.apply_narrowing(symbol, expr_range.end(), flow);
             }
@@ -6135,7 +6135,7 @@ impl<'db> Analyser<'db> {
                 if let Some(s) = self.get_mut(symbol) {
                     s.ty = new;
                 }
-                let flow = self.narrow_to_assigned(&declared, is_explicit, &assigned);
+                let flow = Analyser::narrow_to_assigned(&declared, is_explicit, &assigned);
                 env.narrowed.insert(symbol, flow);
                 // self.apply_narrowing(symbol, expr_range.end(), flow);
 

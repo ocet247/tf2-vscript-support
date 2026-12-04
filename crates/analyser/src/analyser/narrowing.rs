@@ -12,7 +12,7 @@ use crate::{
 
 impl Analyser<'_> {
     pub(super) fn narrow_to_assigned(
-        &self,
+        // &self,
         declared: &Type,
         is_explicit: bool,
         assigned: &Type,

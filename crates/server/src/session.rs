@@ -60,6 +60,7 @@ macro_rules! impl_handlers {
                 self.on_with_intent::<R, ALLOW_RETRYING>(ThreadIntent::Worker, handler)
             }
 
+            #[allow(unused)]
             pub fn on_latency_sensitive<R, const ALLOW_RETRYING: bool>(
                 &mut self,
                 handler: fn(&Db, R::Params) -> anyhow::Result<$result>,
@@ -70,6 +71,7 @@ macro_rules! impl_handlers {
                 self.on_with_intent::<R, ALLOW_RETRYING>(ThreadIntent::LatencySensitive, handler)
             }
 
+            #[allow(unused)]
             pub fn on_mut<R>(
                 &mut self,
                 handler: fn(&mut Session<Db>, R::Params) -> anyhow::Result<$result>,

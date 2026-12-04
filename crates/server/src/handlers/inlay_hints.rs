@@ -173,9 +173,7 @@ fn type_hints(
                     return None;
                 };
 
-                let Some(value) = val.get() else {
-                    return None;
-                };
+                let value = val.get()?;
 
                 let position = positions::range(line_idx, symbol.name_range)?.end;
 
