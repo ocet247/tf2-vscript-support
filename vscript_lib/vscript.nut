@@ -8691,6 +8691,7 @@ function Precache();
  * (i.e. vscripts keyvalue is not blank).
  * Unlike `OnPostSpawn`, this is called immediately and therefore on map respawn,
  * some entities may not exist during this point.
+ * @suggestion {table}
  * @type {function}
  * @param {table} scope
  */
@@ -8702,6 +8703,7 @@ function ConnectOutputs(scope);
  * runs after all scripts, players etc have been loaded. This could be used
  * to have an entity register itself with a master script, or adjusting
  * the entity parameters in a programmatic way.
+ * @suggestion {table}
  * @type {function}
  */
 function OnPostSpawn();
@@ -8709,6 +8711,7 @@ function OnPostSpawn();
 /**
  * Called each time an entity takes damage. The script can modify the table
  * entries not prefixed with const, and these will be sent back to the game code.
+ * @suggestion {table}
  * @type {function}
  * @param {table} params
  * ```sqDoc
