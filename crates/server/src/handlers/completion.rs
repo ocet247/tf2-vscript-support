@@ -613,7 +613,7 @@ fn context_completions(
             if let Some(qualified_name) = ast::QualifiedName::cast(parent.clone()) {
                 let Some(func) = parent
                     .parent()
-                    .and_then(|p| ast::FunctionStatement::cast(parent))
+                    .and_then(|p| ast::FunctionStatement::cast(p))
                 else {
                     return Some(ContextCompletions::FunctionQualifiedName {
                         typ: None,
@@ -1022,7 +1022,7 @@ fn completions_flat(
                 command,
                 insert_text_format,
                 tags: symbol_tags(symbol),
-                detail: Some(host.symbol_detail(id, offset)),
+                detail: Some(host.symbol_detail(id)),
                 documentation: Some(Documentation::MarkupContent(MarkupContent {
                     kind: MarkupKind::Markdown,
                     value: host.symbol_markdown(id, symbol.ty.clone()),
@@ -1057,7 +1057,7 @@ fn completions_from_object(
             kind: MarkupKind::Markdown,
             value: host.symbol_markdown(id, symbol.ty.clone()),
         }));
-        let detail = Some(host.symbol_detail(id, offset));
+        let detail = Some(host.symbol_detail(id));
 
         if can_use_identifier(&label) {
             let insert_text = None;
@@ -1212,7 +1212,7 @@ fn completions_from_object_as_string(
             command,
             insert_text_format,
             tags: symbol_tags(symbol),
-            detail: Some(host.symbol_detail(id, offset)),
+            detail: Some(host.symbol_detail(id)),
             documentation: Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
                 value: host.symbol_markdown(id, symbol.ty.clone()),
@@ -1298,7 +1298,7 @@ fn completions_root(
             command,
             insert_text_format,
             tags: symbol_tags(symbol),
-            detail: Some(host.symbol_detail(id, offset)),
+            detail: Some(host.symbol_detail(id)),
             documentation: Some(Documentation::MarkupContent(MarkupContent {
                 kind: MarkupKind::Markdown,
                 value: host.symbol_markdown(id, symbol.ty.clone()),

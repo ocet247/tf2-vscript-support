@@ -10,7 +10,7 @@ use rowan::GreenNodeBuilder;
 
 pub use crate::cst::{SyntaxElement, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken};
 pub use rowan::{
-    GreenNode, NodeOrToken, TextRange, TextSize,
+    Direction, GreenNode, NodeOrToken, TextRange, TextSize,
     ast::{AstChildren, AstNode, AstPtr},
 };
 

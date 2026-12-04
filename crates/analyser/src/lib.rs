@@ -880,7 +880,7 @@ pub trait Analysable {
     }
 
     #[must_use]
-    fn symbol_detail(&self, id: SymbolId, offset: TextSize) -> String {
+    fn symbol_detail(&self, id: SymbolId) -> String {
         let typ = &self.get(id).ty;
         match Primitive::try_from(typ) {
             Ok(Primitive::Function(Some(id))) => {

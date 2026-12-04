@@ -422,6 +422,13 @@ impl CallExpression {
 ast_node!(RootAccessExpression, RootAccessExpression);
 impl HasName for RootAccessExpression {}
 
+impl RootAccessExpression {
+    #[must_use]
+    pub fn colon_colon_token(&self) -> Option<SyntaxToken> {
+        support::token(&self.0, SyntaxKind::ColonColon)
+    }
+}
+
 ast_node!(ThisExpression, ThisExpression);
 ast_node!(BaseExpression, BaseExpression);
 ast_node!(FileExpression, FileExpression);

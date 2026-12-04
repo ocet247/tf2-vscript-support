@@ -540,8 +540,10 @@ impl<'db> Analyser<'db> {
         mut symbol: Symbol,
         doc: &DocComment,
         check_type: Option<(TypeWithRange, CheckTypeSource)>,
+        table_or_class: Option<TableOrClass>,
     ) -> SymbolId {
-        let info = self.resolve_variable_doc(env, doc, &symbol.name, symbol.name_range);
+        let info =
+            self.resolve_variable_doc(env, doc, &symbol.name, symbol.name_range, table_or_class);
 
         if let Some((ty, source)) = check_type {
             symbol.ty = if let Some(doc_ty) = info.ty {
@@ -1648,6 +1650,7 @@ impl<'db> Analyser<'db> {
                                 symbol,
                                 &doc,
                                 Some((expr_type, CheckTypeSource::Parameter)),
+                                None,
                             );
                         } else {
                             id = self.symbol(env, symbol);
@@ -1684,7 +1687,7 @@ impl<'db> Analyser<'db> {
                         }
 
                         if let Some(doc) = var.doc() {
-                            id = self.symbol_with_comment(env, symbol, &doc, None);
+                            id = self.symbol_with_comment(env, symbol, &doc, None, None);
                         } else {
                             id = self.symbol(env, symbol);
                         }
@@ -2502,6 +2505,7 @@ impl<'db> Analyser<'db> {
         doc: &DocComment,
         name: &str,
         name_range: TextRange,
+        table_or_class: Option<TableOrClass>,
     ) -> SymbolDocInfo {
         let range = doc.syntax().text_range();
 
@@ -2581,7 +2585,7 @@ impl<'db> Analyser<'db> {
                     }
                 }
                 Tag::Override(_) => {
-                    // self.check_override_tag(name, name_range);
+                    self.check_override_tag(table_or_class, name, name_range);
                 }
                 _ => {}
             }
@@ -3120,49 +3124,52 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    // fn check_override_tag(&mut self, name: &str, name_range: TextRange) {
-    //     let This::Class(class_id) = self.container else {
-    //         self.diagnostics.push(Diagnostic {
-    //             message: "'@override' can only be used inside class declarations".to_owned(),
-    //             range: name_range,
-    //             severity: DiagnosticSeverity::Warning,
-    //         });
-    //         return;
-    //     };
+    fn check_override_tag(
+        &mut self,
+        table_or_class: Option<TableOrClass>,
+        name: &str,
+        name_range: TextRange,
+    ) {
+        let Some(TableOrClass::Class(class_id)) = table_or_class else {
+            self.diagnostics.push(Diagnostic {
+                message: "'@override' can only be used inside class declarations".to_owned(),
+                range: name_range,
+                severity: DiagnosticSeverity::Warning,
+            });
+            return;
+        };
 
-    //     let base_id = match self.get(class_id).inherits {
-    //         Inherits::Yes(base_id) => base_id,
-    //         Inherits::YesButUnknown => return,
-    //         Inherits::No => {
-    //             self.diagnostics.push(Diagnostic {
-    //                 message: "Current class does have a base class to use '@override'".to_owned(),
-    //                 range: name_range,
-    //                 severity: DiagnosticSeverity::Warning,
-    //             });
-    //             return;
-    //         }
-    //     };
+        let base_id = match self.get(class_id).inherits {
+            Inherits::Yes(base_id) => base_id,
+            Inherits::YesButUnknown => return,
+            Inherits::No => {
+                self.diagnostics.push(Diagnostic {
+                    message: "Current class does have a base class to use '@override'".to_owned(),
+                    range: name_range,
+                    severity: DiagnosticSeverity::Warning,
+                });
+                return;
+            }
+        };
 
-    //     let found = self
-    //         .find_member_id(This::Class(base_id), name, name_range.start())
-    //         .is_some()
-    //         || self
-    //             .find_member_id(This::Instance(base_id), name, name_range.start())
-    //             .is_some();
+        let found = self
+            .find_member_id(TableOrClass::Class(base_id), name, name_range.start())
+            .is_some();
 
-    //     if !found {
-    //         self.diagnostics.push(Diagnostic {
-    //             message: format!(
-    //                 "Member '{name}' is marked as '@override' but does not override any base class member"
-    //             ),
-    //             range: name_range,
-    //             severity: DiagnosticSeverity::Warning,
-    //         });
-    //     }
-    // }
+        if !found {
+            self.diagnostics.push(Diagnostic {
+                message: format!(
+                    "Member '{name}' is marked as '@override' but does not override any base class member"
+                ),
+                range: name_range,
+                severity: DiagnosticSeverity::Warning,
+            });
+        }
+    }
 
     fn analyse_table_member(&mut self, env: &mut Env, table_idx: Idx<TableData>, member: &Member) {
-        let this = Type::Primitive(Primitive::Table(Some(TableId::new(self.file, table_idx))));
+        let id = TableId::new(self.file, table_idx);
+        let this = Type::Primitive(Primitive::Table(Some(id)));
         match member {
             Member::Property(property) => self.analyse_table_property(env, table_idx, property),
             Member::Method(method) => {
@@ -3181,8 +3188,6 @@ impl<'db> Analyser<'db> {
                     return;
                 };
 
-                let id = FunctionId::new(self.file, idx);
-
                 let symbol = Symbol {
                     name: name.clone(),
                     name_range,
@@ -3190,13 +3195,13 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     // Will be overriden by the doc comment if present
                     description: suggestion.and_then(|s| self.get(s).description.clone()),
                     flags: SymbolFlags::empty(),
                 };
 
-                let id = if let Some(doc) = method.doc() {
+                let symbol_id = if let Some(doc) = method.doc() {
                     let ty = TypeWithRange(
                         symbol.ty.clone(),
                         method
@@ -3208,13 +3213,14 @@ impl<'db> Analyser<'db> {
                         symbol,
                         &doc,
                         Some((ty, CheckTypeSource::Variable)),
+                        Some(TableOrClass::Table(id)),
                     )
                 } else {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[idx].symbol = Some(id);
-                insert_symbol(&mut self.arena[table_idx].members, name, id);
+                self.arena[idx].symbol = Some(symbol_id);
+                insert_symbol(&mut self.arena[table_idx].members, name, symbol_id);
             }
             Member::Constructor(constructor) => {
                 let idx = self.collect_function(env, constructor, Some(this), None);
@@ -3236,7 +3242,7 @@ impl<'db> Analyser<'db> {
                     flags: SymbolFlags::empty(),
                 };
 
-                let id = if let Some(doc) = constructor.doc() {
+                let symbol_id = if let Some(doc) = constructor.doc() {
                     let ty = TypeWithRange(
                         symbol.ty.clone(),
                         constructor
@@ -3248,19 +3254,25 @@ impl<'db> Analyser<'db> {
                         symbol,
                         &doc,
                         Some((ty, CheckTypeSource::Variable)),
+                        Some(TableOrClass::Table(id)),
                     )
                 } else {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[idx].symbol = Some(id);
-                insert_symbol(&mut self.arena[table_idx].members, "constructor".into(), id);
+                self.arena[idx].symbol = Some(symbol_id);
+                insert_symbol(
+                    &mut self.arena[table_idx].members,
+                    "constructor".into(),
+                    symbol_id,
+                );
             }
         }
     }
 
     fn analyse_class_member(&mut self, env: &mut Env, class_idx: Idx<ClassData>, member: &Member) {
-        let this = Type::Primitive(Primitive::Class(Some(ClassId::new(self.file, class_idx))));
+        let id = ClassId::new(self.file, class_idx);
+        let this = Type::Primitive(Primitive::Class(Some(id)));
         match member {
             Member::Property(property) => self.analyse_class_property(env, class_idx, property),
             Member::Method(method) => {
@@ -3280,8 +3292,6 @@ impl<'db> Analyser<'db> {
                     return;
                 };
 
-                let id = FunctionId::new(self.file, idx);
-
                 let symbol = Symbol {
                     name: name.clone(),
                     name_range,
@@ -3289,7 +3299,7 @@ impl<'db> Analyser<'db> {
                     kind: SymbolKind::Property {
                         show_inlay_hint: false,
                     },
-                    ty: Type::Primitive(Primitive::Function(Some(id))),
+                    ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
                     // will be overriden by the doc comment if present
                     description: suggestion.and_then(|s| self.get(s).description.clone()),
                     flags: if did_swap {
@@ -3299,7 +3309,7 @@ impl<'db> Analyser<'db> {
                     },
                 };
 
-                let id = if let Some(doc) = method.doc() {
+                let symbol_id = if let Some(doc) = method.doc() {
                     let ty = TypeWithRange(
                         symbol.ty.clone(),
                         method
@@ -3311,13 +3321,14 @@ impl<'db> Analyser<'db> {
                         symbol,
                         &doc,
                         Some((ty, CheckTypeSource::Variable)),
+                        Some(TableOrClass::Class(id)),
                     )
                 } else {
                     self.symbol(env, symbol)
                 };
 
-                self.arena[idx].symbol = Some(id);
-                insert_symbol(&mut self.arena[class_idx].members, name, id);
+                self.arena[idx].symbol = Some(symbol_id);
+                insert_symbol(&mut self.arena[class_idx].members, name, symbol_id);
             }
             Member::Constructor(constructor) => {
                 let idx = self.collect_function(env, constructor, Some(this), None);
@@ -3355,6 +3366,7 @@ impl<'db> Analyser<'db> {
                         symbol,
                         &doc,
                         Some((ty, CheckTypeSource::Variable)),
+                        Some(TableOrClass::Class(id)),
                     )
                 } else {
                     self.symbol(env, symbol)
@@ -3372,6 +3384,7 @@ impl<'db> Analyser<'db> {
         table_idx: Idx<TableData>,
         property: &Property,
     ) {
+        let id = TableId::new(self.file, table_idx);
         let name = property.name().and_then(|n| self.get_member_name(env, n));
 
         let suggestion = name
@@ -3382,7 +3395,7 @@ impl<'db> Analyser<'db> {
             self.analyse_property_expr(
                 env,
                 &v,
-                Type::Primitive(Primitive::Table(Some(TableId::new(self.file, table_idx)))),
+                Type::Primitive(Primitive::Table(Some(id))),
                 suggestion,
             )
         });
@@ -3410,8 +3423,11 @@ impl<'db> Analyser<'db> {
                 symbol,
                 &doc,
                 Some((init_ty, CheckTypeSource::Variable)),
+                Some(TableOrClass::Table(id)),
             ),
-            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (Some(doc), None) => {
+                self.symbol_with_comment(env, symbol, &doc, None, Some(TableOrClass::Table(id)))
+            }
             (None, Some(init_ty)) => {
                 symbol.ty = init_ty.0.add_any();
                 self.symbol(env, symbol)
@@ -3428,6 +3444,8 @@ impl<'db> Analyser<'db> {
         class_idx: Idx<ClassData>,
         property: &Property,
     ) {
+        let id = ClassId::new(self.file, class_idx);
+
         let name = property.name().and_then(|n| self.get_member_name(env, n));
 
         let suggestion = name
@@ -3438,7 +3456,7 @@ impl<'db> Analyser<'db> {
             self.analyse_property_expr(
                 env,
                 &v,
-                Type::Primitive(Primitive::Class(Some(ClassId::new(self.file, class_idx)))),
+                Type::Primitive(Primitive::Class(Some(id))),
                 suggestion,
             )
         });
@@ -3480,8 +3498,11 @@ impl<'db> Analyser<'db> {
                 symbol,
                 &doc,
                 Some((init_ty, CheckTypeSource::Variable)),
+                Some(TableOrClass::Class(id)),
             ),
-            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (Some(doc), None) => {
+                self.symbol_with_comment(env, symbol, &doc, None, Some(TableOrClass::Class(id)))
+            }
             (None, Some(init_ty)) => {
                 symbol.ty = init_ty.0.add_any();
                 self.symbol(env, symbol)
@@ -3545,6 +3566,7 @@ impl<'db> Analyser<'db> {
                 symbol,
                 &doc,
                 Some((expr_ty, CheckTypeSource::Variable)),
+                None,
             )
         } else {
             self.symbol(env, symbol)
@@ -3630,8 +3652,9 @@ impl<'db> Analyser<'db> {
                     symbol,
                     &doc,
                     Some((init_ty, CheckTypeSource::Variable)),
+                    None,
                 ),
-                (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+                (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None, None),
                 (None, Some(init_ty)) => {
                     symbol.ty = init_ty.0;
                     self.symbol(env, symbol)
@@ -3665,7 +3688,13 @@ impl<'db> Analyser<'db> {
                 decl.function_token()
                     .map_or_else(|| decl.syntax().text_range(), |t| t.text_range()),
             );
-            self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((ty, CheckTypeSource::Variable)),
+                None,
+            )
         } else {
             self.symbol(env, symbol)
         };
@@ -3708,8 +3737,9 @@ impl<'db> Analyser<'db> {
                 symbol,
                 &doc,
                 Some((init_ty, CheckTypeSource::Variable)),
+                None,
             ),
-            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None),
+            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None, None),
             (None, Some(init_ty)) => {
                 symbol.ty = init_ty.0;
                 self.symbol(env, symbol)
@@ -3870,7 +3900,13 @@ impl<'db> Analyser<'db> {
                 stmt.function_token()
                     .map_or_else(|| stmt.syntax().text_range(), |t| t.text_range()),
             );
-            self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+            self.symbol_with_comment(
+                env,
+                symbol,
+                &doc,
+                Some((ty, CheckTypeSource::Variable)),
+                None,
+            )
         } else {
             self.symbol(env, symbol)
         };
@@ -3898,7 +3934,13 @@ impl<'db> Analyser<'db> {
 
             let id = if let Some(doc) = stmt.doc() {
                 let ty = TypeWithRange(symbol.ty.clone(), stmt.syntax().text_range());
-                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+                self.symbol_with_comment(
+                    env,
+                    symbol,
+                    &doc,
+                    Some((ty, CheckTypeSource::Variable)),
+                    None,
+                )
             } else {
                 self.symbol(env, symbol)
             };
@@ -4183,7 +4225,13 @@ impl<'db> Analyser<'db> {
 
             let id = if let Some(doc) = key.doc() {
                 let ty = TypeWithRange(symbol.ty.clone(), key.syntax().text_range());
-                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+                self.symbol_with_comment(
+                    env,
+                    symbol,
+                    &doc,
+                    Some((ty, CheckTypeSource::Variable)),
+                    None,
+                )
             } else {
                 self.symbol(env, symbol)
             };
@@ -4208,7 +4256,13 @@ impl<'db> Analyser<'db> {
 
             let id = if let Some(doc) = value.doc() {
                 let ty = TypeWithRange(symbol.ty.clone(), value.syntax().text_range());
-                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+                self.symbol_with_comment(
+                    env,
+                    symbol,
+                    &doc,
+                    Some((ty, CheckTypeSource::Variable)),
+                    None,
+                )
             } else {
                 self.symbol(env, symbol)
             };
@@ -4392,7 +4446,13 @@ impl<'db> Analyser<'db> {
 
             let id = if let Some(doc) = binding.doc() {
                 let ty = TypeWithRange(ty, binding.syntax().text_range());
-                self.symbol_with_comment(env, symbol, &doc, Some((ty, CheckTypeSource::Variable)))
+                self.symbol_with_comment(
+                    env,
+                    symbol,
+                    &doc,
+                    Some((ty, CheckTypeSource::Variable)),
+                    None,
+                )
             } else {
                 self.symbol(env, symbol)
             };
@@ -4643,7 +4703,7 @@ impl<'db> Analyser<'db> {
             self.check_type(
                 &self.get(suggestion).ty.clone(),
                 &ty,
-                CheckTypeSource::Variable,
+                CheckTypeSource::Suggestion,
                 range,
             );
         }
@@ -5493,6 +5553,7 @@ impl<'db> Analyser<'db> {
                         symbol,
                         &doc,
                         Some((value, CheckTypeSource::Variable)),
+                        None,
                     )
                 } else {
                     self.symbol(env, symbol)
@@ -5564,6 +5625,7 @@ impl<'db> Analyser<'db> {
                             symbol,
                             &doc,
                             Some((value, CheckTypeSource::Variable)),
+                            None,
                         )
                     } else {
                         self.symbol(env, symbol)
