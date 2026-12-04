@@ -36,11 +36,11 @@ use crate::{
     },
     array::ArrayData,
     class::{ClassData, Inherits},
-    db::{NativeFunction, UnusedVariables, VScriptDatabase},
+    db::{NativeFunction, UnusedVariables, VScriptDatabase, table_suggestions},
     enum_::EnumData,
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
-    imports::{Import, IncludeScope, closure_of, import_list},
+    imports::closure_of,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
@@ -244,7 +244,6 @@ pub struct Analyser<'db> {
     db: &'db dyn VScriptDatabase,
     file: File,
 
-    imports: Vec<Import>,
     typed_imports: FxHashMap<TableOrClass, Vec<File>>,
 
     arena: SourceArena,
@@ -290,10 +289,6 @@ impl Analysable for Analyser<'_> {
 
     fn arena(&self) -> &SourceArena {
         &self.arena
-    }
-
-    fn imports(&self) -> &[Import] {
-        &self.imports
     }
 
     fn typed_imports(&self) -> &FxHashMap<TableOrClass, Vec<File>> {
@@ -375,42 +370,11 @@ impl<'db> Analyser<'db> {
             ..Default::default()
         });
 
-        let mut libs = Vec::new();
-        if let Some(squirrel_lib) = db.squirrel_lib()
-            && squirrel_lib != file
-        {
-            libs.push(squirrel_lib);
-        }
-
-        if let Some(vscript_lib) = db.vscript_lib()
-            && vscript_lib != file
-            && Some(file) != db.squirrel_lib()
-        {
-            libs.push(vscript_lib);
-        }
-
-        // Include by default for now
-        if let Some(folded_lib) = db.folded_lib()
-            && folded_lib != file
-            && Some(file) != db.squirrel_lib()
-            && Some(file) != db.vscript_lib()
-        {
-            libs.push(folded_lib);
-        }
-
-        let mut imports: Vec<Import> = libs
-            .into_iter()
-            .map(|file| Import {
-                scope: IncludeScope::Root,
-                file,
-            })
-            .collect();
-        imports.extend(import_list(db, file).iter().copied());
+        dbg!(table_suggestions(db, file));
 
         let mut this = Self {
             db,
             file,
-            imports,
             typed_imports: FxHashMap::default(),
             scope,
             special_scopes: Vec::new(),
@@ -489,7 +453,6 @@ impl<'db> Analyser<'db> {
         this.deprecated_diagnostics();
 
         Analysis {
-            imports: this.imports,
             typed_imports: this.typed_imports,
             arena: this.arena,
             const_table,
@@ -770,6 +733,10 @@ impl<'db> Analyser<'db> {
     }
 
     fn add_member_to_type(&mut self, ty: &Type, name: &str, symbol: SymbolId) {
+        if self.get(symbol).flags.intersects(SymbolFlags::SUGGESTION) {
+            return;
+        }
+
         for &prim in ty.primitives() {
             match prim {
                 Primitive::Table(Some(id)) => {
@@ -975,8 +942,7 @@ impl<'db> Analyser<'db> {
                         node: SyntaxNodePtr::new(param.syntax()),
                         name_range,
                         description: None,
-                        flags: SymbolFlags::default(),
-                        explicit: true,
+                        flags: SymbolFlags::TYPE_EXPLICIT,
                     },
                 );
 
@@ -1002,8 +968,7 @@ impl<'db> Analyser<'db> {
                     name_range,
                     node: SyntaxNodePtr::new(param.syntax()),
                     description: None,
-                    flags: SymbolFlags::default(),
-                    explicit: true,
+                    flags: SymbolFlags::TYPE_EXPLICIT,
                 },
             );
 
@@ -1624,7 +1589,6 @@ impl<'db> Analyser<'db> {
                         node: SyntaxNodePtr::new(var.syntax()),
                         kind: SymbolKind::Local(LocalKind::Parameter),
                         ty: Type::ANY,
-                        explicit: false,
                         description: None,
                         flags: SymbolFlags::empty(),
                     };
@@ -1712,7 +1676,6 @@ impl<'db> Analyser<'db> {
                                 node: SyntaxNodePtr::new(var_args.syntax()),
                                 kind: SymbolKind::Local(LocalKind::VariedArgs),
                                 ty: Type::Primitive(Primitive::Array(Some(array))),
-                                explicit: false,
                                 description: None,
                                 flags: SymbolFlags::default(),
                             },
@@ -2272,7 +2235,7 @@ impl<'db> Analyser<'db> {
                         let old = self.get(array_id).kind.clone();
                         let new_typ = self.update_type(
                             &old,
-                            self.get(vargv).explicit,
+                            self.get(vargv).flags.intersects(SymbolFlags::TYPE_EXPLICIT),
                             argument,
                             CheckTypeSource::VarArgs,
                         );
@@ -2290,7 +2253,7 @@ impl<'db> Analyser<'db> {
                     let old = self.get(param).ty.clone();
                     let new = self.update_type(
                         &old,
-                        self.get(param).explicit,
+                        self.get(param).flags.intersects(SymbolFlags::TYPE_EXPLICIT),
                         argument,
                         CheckTypeSource::Parameter,
                     );
@@ -2519,11 +2482,11 @@ impl<'db> Analyser<'db> {
         for tag in doc.tags() {
             match tag {
                 Tag::Type(type_tag) => {
-                    let Some(typ) = type_tag.typ() else {
+                    let Some(ty) = type_tag.ty() else {
                         continue;
                     };
 
-                    let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
+                    let Some(doc_type) = self.doc_type(env, ty.types(), offset) else {
                         continue;
                     };
 
@@ -2552,6 +2515,34 @@ impl<'db> Analyser<'db> {
                 }
                 Tag::Static(_) => {
                     info.flags |= SymbolFlags::STATIC;
+                }
+                Tag::Suggestion(tag) => {
+                    let Some(ty) = tag.ty() else {
+                        continue;
+                    };
+
+                    let Some(doc_type) = self.doc_type(env, ty.types(), offset) else {
+                        continue;
+                    };
+
+                    let mut incorrect_type = false;
+
+                    for p in doc_type.primitives() {
+                        match p {
+                            Primitive::Table(None) => info.flags |= SymbolFlags::TABLE_SUGGESTION,
+                            Primitive::Class(None) => info.flags |= SymbolFlags::CLASS_SUGGESTION,
+                            _ => incorrect_type = true,
+                        }
+                    }
+
+                    if incorrect_type {
+                        self.diagnostics.push(Diagnostic {
+                            message: "Only anonymous table or class is allowed for suggestions"
+                                .to_owned(),
+                            range,
+                            severity: DiagnosticSeverity::Warning,
+                        });
+                    }
                 }
                 Tag::Override(_) => {
                     // self.check_override_tag(name, name_range);
@@ -2632,7 +2623,7 @@ impl<'db> Analyser<'db> {
             return;
         }
 
-        let Some(typ) = tag.typ() else {
+        let Some(typ) = tag.ty() else {
             return;
         };
 
@@ -2680,7 +2671,7 @@ impl<'db> Analyser<'db> {
             param.description = desc.content();
         }
 
-        let Some(typ) = tag.typ() else {
+        let Some(typ) = tag.ty() else {
             return;
         };
 
@@ -2703,7 +2694,7 @@ impl<'db> Analyser<'db> {
 
         if let Some(param) = self.get_mut(param_id) {
             param.ty = new_type;
-            param.explicit = true;
+            param.flags |= SymbolFlags::TYPE_EXPLICIT;
         }
     }
 
@@ -2716,7 +2707,7 @@ impl<'db> Analyser<'db> {
     ) {
         self.imp_mut(idx).flags |= FunctionFlags::THROW_EXPLICIT;
 
-        let Some(typ) = tag.typ() else { return };
+        let Some(typ) = tag.ty() else { return };
 
         if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
             self.arena[idx].throws = Some(doc_type);
@@ -2760,7 +2751,7 @@ impl<'db> Analyser<'db> {
         self.imp_mut(idx).flags |= FunctionFlags::YIELD_EXPLICIT;
         self.arena[idx].back = FunctionBack::Yield(Type::ANY);
 
-        let Some(typ) = tag.typ() else { return };
+        let Some(typ) = tag.ty() else { return };
 
         if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
             self.arena[idx].back = FunctionBack::Yield(doc_type);
@@ -2784,7 +2775,7 @@ impl<'db> Analyser<'db> {
             symbol.description = desc.content();
         }
 
-        let Some(typ) = tag.typ() else {
+        let Some(typ) = tag.ty() else {
             return;
         };
 
@@ -2796,12 +2787,12 @@ impl<'db> Analyser<'db> {
         let array = self.array(doc_type);
         if let Some(symbol) = self.get_mut(id) {
             symbol.ty = Type::Primitive(Primitive::Array(Some(array)));
-            symbol.explicit = true;
+            symbol.flags |= SymbolFlags::TYPE_EXPLICIT;
         }
     }
 
     fn this_tag(&mut self, env: &mut Env, tag: &ThisTag, offset: TextSize, idx: Idx<FunctionData>) {
-        let Some(tag_type) = tag.typ() else {
+        let Some(tag_type) = tag.ty() else {
             return;
         };
 
@@ -2857,15 +2848,14 @@ impl<'db> Analyser<'db> {
             node: SyntaxNodePtr::new(tag.syntax()),
             description: None,
             flags: SymbolFlags::default(),
-            explicit: false,
         };
 
         if let Some(typ) = tag
-            .typ()
+            .ty()
             .and_then(|t| self.doc_type(env, t.types(), tag.syntax().text_range().start()))
         {
             symbol.ty = typ.this_to_concrete(&self.current_this());
-            symbol.explicit = true;
+            symbol.flags |= SymbolFlags::TYPE_EXPLICIT;
         }
 
         let id = self.symbol(env, symbol);
@@ -3154,7 +3144,6 @@ impl<'db> Analyser<'db> {
                         show_inlay_hint: false,
                     },
                     ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
                 };
@@ -3195,7 +3184,6 @@ impl<'db> Analyser<'db> {
                         show_inlay_hint: false,
                     },
                     ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
                 };
@@ -3243,7 +3231,6 @@ impl<'db> Analyser<'db> {
                         show_inlay_hint: false,
                     },
                     ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    explicit: false,
                     description: None,
                     flags: if did_swap {
                         SymbolFlags::default()
@@ -3288,7 +3275,6 @@ impl<'db> Analyser<'db> {
                         show_inlay_hint: false,
                     },
                     ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-                    explicit: false,
                     description: None,
                     flags: if did_swap {
                         SymbolFlags::default()
@@ -3347,7 +3333,6 @@ impl<'db> Analyser<'db> {
                 show_inlay_hint: true,
             },
             ty: Type::ANY,
-            explicit: false,
             description: None,
             flags: SymbolFlags::empty(),
         };
@@ -3407,7 +3392,6 @@ impl<'db> Analyser<'db> {
                 show_inlay_hint: true,
             },
             ty: Type::ANY,
-            explicit: false,
             description: None,
             flags: if did_swap {
                 SymbolFlags::empty()
@@ -3476,7 +3460,6 @@ impl<'db> Analyser<'db> {
             node: SyntaxNodePtr::new(property.syntax()),
             kind: SymbolKind::EnumMember,
             ty: expr_ty.0.clone(),
-            explicit: false,
             description: None,
             flags: SymbolFlags::CONST,
         };
@@ -3562,8 +3545,6 @@ impl<'db> Analyser<'db> {
                 node: SyntaxNodePtr::new(decl.syntax()),
                 kind: SymbolKind::Local(LocalKind::Variable),
                 ty: Type::NULL,
-
-                explicit: false,
                 description: None,
                 flags: SymbolFlags::empty(),
             };
@@ -3599,8 +3580,6 @@ impl<'db> Analyser<'db> {
             node: SyntaxNodePtr::new(decl.syntax()),
             kind: SymbolKind::Local(LocalKind::Function),
             ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-
-            explicit: false,
             description: None,
             flags: SymbolFlags::empty(),
         };
@@ -3644,7 +3623,6 @@ impl<'db> Analyser<'db> {
             node: SyntaxNodePtr::new(stmt.syntax()),
             kind: SymbolKind::Constant,
             ty: init_ty.as_ref().map_or(Type::ANY, |t| t.0.clone()),
-            explicit: false,
             description: None,
             flags: SymbolFlags::CONST,
         };
@@ -3801,7 +3779,6 @@ impl<'db> Analyser<'db> {
                 show_inlay_hint: false,
             },
             ty: Type::Primitive(Primitive::Function(Some(FunctionId::new(self.file, idx)))),
-            explicit: false,
             description: None,
             flags: SymbolFlags::empty(),
         };
@@ -3834,7 +3811,6 @@ impl<'db> Analyser<'db> {
                 node: SyntaxNodePtr::new(stmt.syntax()),
                 kind: SymbolKind::Constant,
                 ty: Type::Enum(enum_id),
-                explicit: false,
                 description: None,
                 flags: SymbolFlags::CONST,
             };
@@ -4011,13 +3987,11 @@ impl<'db> Analyser<'db> {
                 this.narrow(&mut body_env, c, true);
             }
 
-            let LoopScope { breaks, continues } = if let Some(b) = &body {
+            let LoopScope { breaks, continues } = body.as_ref().map_or_default(|b| {
                 this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
                 this.exit_loop_scope()
-            } else {
-                LoopScope::default()
-            };
+            });
 
             let mut back = body_env;
             for c in continues {
@@ -4058,13 +4032,11 @@ impl<'db> Analyser<'db> {
 
         self.run_loop(env, range, |this, head| {
             let mut body_env = head.clone();
-            let LoopScope { breaks, continues } = if let Some(b) = &body {
+            let LoopScope { breaks, continues } = body.as_ref().map_or_default(|b| {
                 this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
                 this.exit_loop_scope()
-            } else {
-                LoopScope::default()
-            };
+            });
 
             for c in continues {
                 body_env = this.join(body_env, c);
@@ -4124,7 +4096,6 @@ impl<'db> Analyser<'db> {
                 node: SyntaxNodePtr::new(key.syntax()),
                 kind: SymbolKind::Local(LocalKind::Variable),
                 ty: key_type,
-                explicit: false,
                 description: None,
                 flags: SymbolFlags::empty(),
             };
@@ -4150,7 +4121,6 @@ impl<'db> Analyser<'db> {
                 node: SyntaxNodePtr::new(value.syntax()),
                 kind: SymbolKind::Local(LocalKind::Variable),
                 ty: value_type,
-                explicit: false,
                 description: None,
                 flags: SymbolFlags::empty(),
             };
@@ -4224,13 +4194,11 @@ impl<'db> Analyser<'db> {
                 this.narrow(&mut body_env, c, true);
             }
 
-            let LoopScope { breaks, continues } = if let Some(b) = &body {
+            let LoopScope { breaks, continues } = body.as_ref().map_or_default(|b| {
                 this.enter_loop_scope();
                 this.analyse_stmt(&mut body_env, b);
                 this.exit_loop_scope()
-            } else {
-                LoopScope::default()
-            };
+            });
 
             let mut back = body_env;
             for c in continues {
@@ -4336,7 +4304,6 @@ impl<'db> Analyser<'db> {
                 node: SyntaxNodePtr::new(binding.syntax()),
                 kind: SymbolKind::Local(LocalKind::Exception),
                 ty: ty.clone(),
-                explicit: false,
                 description: None,
                 flags: SymbolFlags::empty(),
             };
@@ -4501,8 +4468,8 @@ impl<'db> Analyser<'db> {
             .iter_mut()
             .rev() // innermost first
             .find_map(|scope| match scope {
-                SpecialScope::Loop(LoopScope { breaks, .. }) => Some(breaks),
-                SpecialScope::Switch(SwitchScope { breaks, .. }) => Some(breaks),
+                SpecialScope::Loop(LoopScope { breaks, .. })
+                | SpecialScope::Switch(SwitchScope { breaks, .. }) => Some(breaks),
                 SpecialScope::Try(_) => None,
             });
 
@@ -5034,7 +5001,7 @@ impl<'db> Analyser<'db> {
         };
 
         let symbol = self.get(param_id);
-        if !symbol.explicit {
+        if !symbol.flags.intersects(SymbolFlags::TYPE_EXPLICIT) {
             return self.analyse_expr_with_range(env, expr);
         }
 
@@ -5406,7 +5373,6 @@ impl<'db> Analyser<'db> {
                         show_inlay_hint: !IS_CLASS,
                     },
                     ty: ty.clone(),
-                    explicit: false,
                     description: None,
                     flags: SymbolFlags::empty(),
                 };
@@ -5478,7 +5444,6 @@ impl<'db> Analyser<'db> {
                             show_inlay_hint: !IS_CLASS,
                         },
                         ty: ty.clone(),
-                        explicit: false,
                         description: None,
                         flags: SymbolFlags::empty(),
                     };
@@ -5631,7 +5596,10 @@ impl<'db> Analyser<'db> {
                     }
                 }
 
-                let is_explicit = self.get(symbol).explicit;
+                let is_explicit = self
+                    .get(symbol)
+                    .flags
+                    .intersects(SymbolFlags::TYPE_EXPLICIT);
                 let declared = self.get(symbol).ty.clone();
                 let assigned = right.0.clone();
                 let new =
@@ -5979,7 +5947,10 @@ impl<'db> Analyser<'db> {
                     return ty;
                 }
 
-                let is_explicit = self.get(symbol).explicit;
+                let is_explicit = self
+                    .get(symbol)
+                    .flags
+                    .intersects(SymbolFlags::TYPE_EXPLICIT);
                 let declared = self.get(symbol).ty.clone();
                 let assigned = right.0.clone();
                 let new = self.update_type(

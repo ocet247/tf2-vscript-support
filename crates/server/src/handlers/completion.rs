@@ -1184,7 +1184,6 @@ fn completion_doc_tag(
         "@varargs ",
         "@deprecated",
         "@hide",
-        "@native",
         "@var ",
         "@const",
         "@extends ",

@@ -252,21 +252,66 @@ pub fn cycle_groups(db: &dyn VScriptDatabase) -> FxHashMap<File, usize> {
     out
 }
 
+/// Implicit std libs for `file`, root-scoped. Each lib sees only the libs before it.
+fn std_libs(db: &dyn VScriptDatabase, file: File) -> Vec<Import> {
+    let (squirrel, vscript, folded) = (db.squirrel_lib(), db.vscript_lib(), db.folded_lib());
+    let mut libs = Vec::new();
+
+    if let Some(l) = squirrel
+        && l != file
+    {
+        libs.push(l);
+    }
+    if let Some(l) = vscript
+        && l != file
+        && Some(file) != squirrel
+    {
+        libs.push(l);
+    }
+    // Include by default for now
+    if let Some(l) = folded
+        && l != file
+        && Some(file) != squirrel
+        && Some(file) != vscript
+    {
+        libs.push(l);
+    }
+
+    libs.into_iter()
+        .map(|file| Import {
+            file,
+            scope: IncludeScope::Root,
+        })
+        .collect()
+}
+
 #[salsa::tracked(returns(ref))]
 pub fn import_list(db: &dyn VScriptDatabase, file: File) -> Vec<Import> {
     let groups = cycle_groups(db);
-    let Some(&mine) = groups.get(&file) else {
-        return raw_imports(db, file).clone();
+    let raw = raw_imports(db, file);
+
+    let user: Vec<Import> = match groups.get(&file) {
+        None => raw.clone(),
+        Some(&mine) => {
+            let files = db.workspace().files(db);
+            let rank = |f: File| files.iter().position(|&x| x == f).unwrap_or(usize::MAX);
+            raw.iter()
+                .copied()
+                .filter(|i| groups.get(&i.file) != Some(&mine) || rank(i.file) < rank(file))
+                .collect()
+        }
     };
 
-    let files = db.workspace().files(db);
-    let rank = |f: File| files.iter().position(|&x| x == f).unwrap_or(usize::MAX);
-
-    raw_imports(db, file)
-        .iter()
-        .copied()
-        .filter(|i| groups.get(&i.file) != Some(&mine) || rank(i.file) < rank(file))
-        .collect()
+    // Libs go first so user code overrides them. If the user also includes a lib
+    // explicitly, drop that entry: `push` semantics would otherwise move the lib
+    // after earlier user imports and let it shadow them.
+    let libs = std_libs(db, file);
+    let mut out = libs.clone();
+    out.extend(
+        user.into_iter()
+            .filter(|i| !libs.iter().any(|l| l.file == i.file)),
+    );
+    out
 }
 
 #[salsa::tracked(returns(ref))]

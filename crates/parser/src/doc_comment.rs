@@ -319,6 +319,10 @@ impl<'a> DocComment<'a> {
                 self.parse_tag_type();
                 SyntaxKind::ThisTag
             }
+            "suggestion" => {
+                self.parse_tag_type();
+                SyntaxKind::SuggestionTag
+            }
             "override" => SyntaxKind::OverrideTag,
             "nodiscard" => SyntaxKind::NoDiscardTag,
             "native" => SyntaxKind::NativeTag,

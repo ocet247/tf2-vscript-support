@@ -11,8 +11,6 @@ pub struct Symbol {
     pub node: SyntaxNodePtr,
     pub kind: SymbolKind,
     pub ty: Type,
-    // These only come from the doc comments
-    pub explicit: bool,
     pub description: Option<String>,
     pub flags: SymbolFlags,
 }
@@ -20,11 +18,18 @@ pub struct Symbol {
 bitflags::bitflags! {
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct SymbolFlags: u8 {
-        const CONST = 1 << 1;
-        const STATIC = 1 << 2;
-        const HIDE = 1 << 3;
-        const DEPRECATED = 1 << 4;
+        const TYPE_EXPLICIT = 1 << 1;
+        const CONST = 1 << 2;
+        const STATIC = 1 << 3;
+        const HIDE = 1 << 4;
+        const DEPRECATED = 1 << 5;
+        const TABLE_SUGGESTION = 1 << 6;
+        const CLASS_SUGGESTION = 1 << 7;
     }
+}
+
+impl SymbolFlags {
+    pub const SUGGESTION: Self = Self::TABLE_SUGGESTION.union(Self::CLASS_SUGGESTION);
 }
 
 /// Maps name to multiple symbols

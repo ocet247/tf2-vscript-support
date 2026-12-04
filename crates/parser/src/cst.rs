@@ -271,6 +271,7 @@ pub enum SyntaxKind {
     InputTag,
     StaticTag,
     ThisTag,
+    SuggestionTag,
 
     __Last,
 }

@@ -10,10 +10,10 @@ use salsa::Setter;
 use sq_3_parser::Parse;
 
 use crate::{
-    Analysable, Analysis, AnalysisHost,
+    Analysable, Analysis, AnalysisHost, SymbolFlags,
     analyser::Analyser,
     arena::{ArenaId, FunctionId, SymbolId},
-    imports::Workspace,
+    imports::{Import, Workspace, import_list},
     symbol::{FlatSymbolTable, to_flat_symbol_table},
     types::{Primitive, Type},
 };
@@ -682,4 +682,34 @@ pub fn top_source_and_const_members(db: &dyn VScriptDatabase, file: File) -> Fla
         .into_iter()
         .chain(top_const_members(db, file))
         .collect()
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn table_suggestions(db: &dyn VScriptDatabase, file: File) -> FlatSymbolTable {
+    let mut out = FlatSymbolTable::default();
+
+    for &Import { file, .. } in import_list(db, file) {
+        for (idx, symbol) in analysis(db, file).arena.all_symbols() {
+            if symbol.flags.intersects(SymbolFlags::TABLE_SUGGESTION) {
+                out.insert(symbol.name.clone(), SymbolId::new(file, idx));
+            }
+        }
+    }
+
+    out
+}
+
+#[salsa::tracked(returns(ref))]
+pub fn class_suggestions(db: &dyn VScriptDatabase, file: File) -> FlatSymbolTable {
+    let mut out = FlatSymbolTable::default();
+
+    for &Import { file, .. } in import_list(db, file) {
+        for (idx, symbol) in analysis(db, file).arena.all_symbols() {
+            if symbol.flags.intersects(SymbolFlags::CLASS_SUGGESTION) {
+                out.insert(symbol.name.clone(), SymbolId::new(file, idx));
+            }
+        }
+    }
+
+    out
 }

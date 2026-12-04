@@ -960,7 +960,7 @@ pub trait IsTag: AstNode<Language = SquirrelLanguage> {
 }
 
 pub trait HasDocType: AstNode<Language = SquirrelLanguage> {
-    fn typ(&self) -> Option<DocTagType> {
+    fn ty(&self) -> Option<DocTagType> {
         support::child(self.syntax())
     }
 }
@@ -1156,6 +1156,7 @@ ast_enum!(Tag {
     Const(ConstTag),
     Static(StaticTag),
     This(ThisTag),
+    Suggestion(SuggestionTag),
 });
 
 impl HasDocDescription for Tag {}
@@ -1191,6 +1192,10 @@ ast_node!(ThisTag, ThisTag);
 impl HasDocDescription for ThisTag {}
 impl IsTag for ThisTag {}
 impl HasDocType for ThisTag {}
+
+ast_node!(SuggestionTag, SuggestionTag);
+impl IsTag for SuggestionTag {}
+impl HasDocType for SuggestionTag {}
 
 ast_node!(ThrowTag, ThrowTag);
 impl HasDocDescription for ThrowTag {}
