@@ -40,7 +40,7 @@ use crate::{
     enum_::EnumData,
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
-    imports::closure_of,
+    imports::would_cycle,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     token_name_range,
@@ -3870,13 +3870,40 @@ impl<'db> Analyser<'db> {
         };
         let name = get_name(&qualified_name);
 
-        let suggestion = name
-            .as_ref()
-            .and_then(|(_, name)| table_suggestions(self.db, self.file).get(name).copied());
-        let expected_function = suggestion.and_then(|id| self.get(id).ty.to_function().ok());
+        let mut maybe_this = self.function_statement_container(env, &qualified_name);
+        let mut suggestion = None;
 
-        let this = self.function_statement_container(env, &qualified_name);
-        let idx = self.collect_function(env, stmt, this.clone(), expected_function);
+        if let Some(this) = &mut maybe_this {
+            let mut instance = None;
+
+            for &p in this.primitives() {
+                match p {
+                    Primitive::Table(_) => {
+                        if suggestion.is_none()
+                            && let Some((_, name)) = &name
+                        {
+                            suggestion = table_suggestions(self.db, self.file).get(name).copied();
+                        }
+                    }
+                    Primitive::Class(maybe_id) => {
+                        if suggestion.is_none()
+                            && let Some((_, name)) = &name
+                        {
+                            suggestion = class_suggestions(self.db, self.file).get(name).copied();
+                        }
+                        instance = Some(Primitive::Instance(maybe_id));
+                    }
+                    _ => {}
+                }
+            }
+
+            if let Some(instance) = instance {
+                *this = this.merge(&Type::Primitive(instance));
+            }
+        }
+
+        let expected_function = suggestion.and_then(|id| self.get(id).ty.to_function().ok());
+        let idx = self.collect_function(env, stmt, maybe_this.clone(), expected_function);
 
         let Some((name_range, name)) = name else {
             return;
@@ -3913,7 +3940,7 @@ impl<'db> Analyser<'db> {
 
         self.arena[idx].symbol = Some(id);
 
-        if let Some(ty) = this {
+        if let Some(ty) = maybe_this {
             self.add_member_to_type(&ty, &name, id);
         }
     }
@@ -6580,13 +6607,20 @@ impl<'db> Analyser<'db> {
         self.db.get_script(&self.get(id).text).ok()
     }
 
-    fn add_typed_import(&mut self, target: TableOrClass, script: File) {
-        let list = self.typed_imports.entry(target).or_default();
-        for f in closure_of(self.db, script) {
-            if !list.contains(&f) {
-                list.push(f);
-            }
+    fn add_typed_import(&mut self, target: TableOrClass, script: File, range: TextRange) {
+        if would_cycle(self.db, self.file, script) {
+            self.diagnostics.push(Diagnostic {
+                message:
+                    "This script includes the current file (directly or through other scripts), \
+                      so its symbols are not imported again here"
+                        .to_owned(),
+                range,
+                severity: DiagnosticSeverity::Information,
+            });
+            return;
         }
+
+        self.typed_imports.entry(target).or_default().push(script);
     }
 
     fn include_script(&mut self, arguments: &[TypeWithRange]) {
@@ -6624,7 +6658,8 @@ impl<'db> Analyser<'db> {
             },
         };
 
-        self.add_typed_import(target, script);
+        let range = arguments.first().map_or_else(TextRange::default, |a| a.1);
+        self.add_typed_import(target, script, range);
     }
 
     fn do_include_script(&mut self, arguments: &[TypeWithRange]) {
@@ -6648,7 +6683,8 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        self.add_typed_import(target, script);
+        let range = arguments.first().map_or_else(TextRange::default, |a| a.1);
+        self.add_typed_import(target, script, range);
     }
 
     fn create_entity(&self, arguments: &[TypeWithRange]) -> Option<Type> {

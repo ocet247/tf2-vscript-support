@@ -1,6 +1,6 @@
 use ::db::File;
 use petgraph::{algo::tarjan_scc, graph::DiGraph};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use sq_3_parser::{
     AstNode, SyntaxNode, TextRange,
     ast::{self, CallExpression, Expr, ExpressionWrapper, HasName, LiteralExpressionKind},
@@ -94,6 +94,66 @@ fn classify_scope(arg: Option<Expr>, is_do: bool) -> Option<IncludeScope> {
         }
         Some(_) => None,
     }
+}
+
+/// Target of `IncludeScript("x", ...)` / `DoIncludeScript("x", ...)`, if the path is a literal.
+fn literal_target(db: &dyn VScriptDatabase, call: &CallExpression) -> Option<File> {
+    if !matches!(
+        callee_name(call).as_deref(),
+        Some("IncludeScript" | "DoIncludeScript")
+    ) {
+        return None;
+    }
+
+    let Expr::Literal(lit) = call.arguments().next()? else {
+        return None;
+    };
+    let (kind, token) = lit.token()?;
+    let raw = token.text();
+    let text = match kind {
+        LiteralExpressionKind::String => {
+            let s = raw.strip_prefix('"').unwrap_or(raw);
+            s.strip_suffix('"').unwrap_or(s).to_owned()
+        }
+        LiteralExpressionKind::VerbatimString => {
+            let s = raw.strip_prefix("@\"").unwrap_or(raw);
+            s.strip_suffix('"').unwrap_or(s).replace("\"\"", "\\\"")
+        }
+        _ => return None,
+    };
+
+    db.get_script(&text).ok()
+}
+
+/// Every literal include in `file`, including ones inside function bodies.
+/// A superset of what actually runs; only used to rule out cycles.
+#[salsa::tracked(returns(ref))]
+pub fn literal_includes(db: &dyn VScriptDatabase, file: File) -> Vec<File> {
+    crate::parse(db, file)
+        .source_file()
+        .syntax()
+        .descendants()
+        .filter_map(CallExpression::cast)
+        .filter_map(|call| literal_target(db, &call))
+        .collect()
+}
+
+/// Every file reachable from `file` through literal includes. Never calls `analysis`.
+#[salsa::tracked(returns(ref))]
+pub fn include_reach(db: &dyn VScriptDatabase, file: File) -> FxHashSet<File> {
+    let mut seen = FxHashSet::default();
+    let mut stack = literal_includes(db, file).clone();
+    while let Some(next) = stack.pop() {
+        if seen.insert(next) {
+            stack.extend(literal_includes(db, next).iter().copied());
+        }
+    }
+    seen
+}
+
+/// Would `from` importing `to` make `analysis(from)` depend on itself?
+pub fn would_cycle(db: &dyn VScriptDatabase, from: File, to: File) -> bool {
+    from == to || include_reach(db, to).contains(&from)
 }
 
 #[salsa::tracked(returns(ref))]
