@@ -37,6 +37,7 @@ pub struct Database {
     builtins: Option<Arc<Builtins>>,
     workspace: Option<Workspace>,
     scripts_state: ScriptsState,
+    builtints_lib: Option<File>,
     squirrel_lib: Option<File>,
     vscript_lib: Option<File>,
     folded_lib: Option<File>,
@@ -101,6 +102,7 @@ pub enum NativeFunction {
 #[salsa::db]
 pub trait VScriptDatabase: BaseDatabase {
     fn builtins(&self) -> Option<&Builtins>;
+    fn builtins_lib(&self) -> Option<File>;
     fn squirrel_lib(&self) -> Option<File>;
     fn vscript_lib(&self) -> Option<File>;
     fn folded_lib(&self) -> Option<File>;
@@ -143,6 +145,10 @@ fn path_to_url(base: &Url, path: &Path) -> Option<Url> {
 #[allow(clippy::unwrap_used, clippy::missing_panics_doc)]
 #[salsa::db]
 impl VScriptDatabase for Database {
+    fn builtins_lib(&self) -> Option<File> {
+        self.builtints_lib
+    }
+
     fn builtins(&self) -> Option<&Builtins> {
         self.builtins.as_deref()
     }
@@ -416,6 +422,8 @@ impl Database {
         builtins
             .set_text(self)
             .with_durability(salsa::Durability::HIGH);
+
+        self.builtints_lib = Some(builtins);
 
         self.builtins = Some(Arc::new(Builtins {
             integer: self.init_builtin(builtins, "integer"),

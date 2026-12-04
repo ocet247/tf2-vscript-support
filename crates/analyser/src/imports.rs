@@ -254,6 +254,10 @@ pub fn cycle_groups(db: &dyn VScriptDatabase) -> FxHashMap<File, usize> {
 
 /// Implicit std libs for `file`, root-scoped. Each lib sees only the libs before it.
 fn std_libs(db: &dyn VScriptDatabase, file: File) -> Vec<Import> {
+    if Some(file) == db.builtins_lib() {
+        return Vec::new();
+    }
+
     let (squirrel, vscript, folded) = (db.squirrel_lib(), db.vscript_lib(), db.folded_lib());
     let mut libs = Vec::new();
 
