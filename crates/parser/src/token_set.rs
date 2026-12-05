@@ -166,11 +166,8 @@ impl TokenSet {
         SyntaxKind::StaticKeyword,
     ]);
 
-    pub const MEMBER_FIRST_NO_IDENTIFIER: Self =
-        Self::MEMBER_FIRST.difference(Self::new(&[SyntaxKind::Identifier]));
-
     pub const FUNCTION_EXPRESSION_RECOVERY: Self =
-        Self::MEMBER_FIRST_NO_IDENTIFIER.union(Self::FUNCTION_RECOVERY);
+        Self::MEMBER_FIRST.union(Self::FUNCTION_RECOVERY);
 
     pub const NON_MEMBER_FIRST_EXPRESSIONS: Self = Self::EXPRESSIONS.difference(Self::MEMBER_FIRST);
 

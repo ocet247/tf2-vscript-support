@@ -607,7 +607,7 @@ impl Parser {
         };
 
         let m = self.start();
-        if has_env {
+        let has_open = if has_env {
             self.expect(SyntaxKind::OpenParenthesis)
         } else {
             self.expect_with_message(SyntaxKind::OpenParenthesis, "'(' or '['")
@@ -618,7 +618,7 @@ impl Parser {
             return true;
         }
 
-        if self.at_set(recovery) {
+        if !has_open && self.at_set(recovery) {
             self.finish(m, SyntaxKind::ParameterList);
             return false;
         }
@@ -834,7 +834,7 @@ impl Parser {
                     self.error_at_token("Expected '(' or '[', 'constructor' cannot be used as a plain property name here".to_owned());
                     self.parse_property_init(m, object_kind, None);
                 } else {
-                    if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                    if self.parse_function_signature(TokenSet::MEMBER_FIRST) {
                         self.parse_statement(ParseStatement::MethodBody);
                     }
                     self.finish(m, SyntaxKind::Constructor);
@@ -852,7 +852,7 @@ impl Parser {
                 self.bump();
 
                 self.parse_name("method's name", TokenSet::EVERYTHING);
-                if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                if self.parse_function_signature(TokenSet::MEMBER_FIRST) {
                     self.parse_statement(ParseStatement::MethodBody);
                 }
                 self.finish(m, SyntaxKind::Method);
@@ -928,7 +928,7 @@ impl Parser {
                     self.error_at_token("Method needs to be prepended with a name".to_owned());
                 }
 
-                if self.parse_function_signature(TokenSet::MEMBER_FIRST_NO_IDENTIFIER) {
+                if self.parse_function_signature(TokenSet::MEMBER_FIRST) {
                     self.parse_statement(ParseStatement::MethodBody);
                 }
                 self.finish(m, SyntaxKind::Method);
