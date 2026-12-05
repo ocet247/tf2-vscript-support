@@ -1387,10 +1387,6 @@ impl<'db> Analyser<'db> {
     ) -> Type {
         if is_explicit {
             self.check_type(current, new, context)
-        } else if context == TypeCheckContext::Variable
-            && current.type_flags() == TypeFlags::ANY_OR_NULL
-        {
-            new.0.add_any()
         } else {
             current.merge(&new.0)
         }
