@@ -1,3 +1,5 @@
+use std::fmt::Display;
+
 use crate::{
     Event, Marker, SyntaxError,
     SyntaxKind::{self, IfStatement},
@@ -64,6 +66,18 @@ enum MemberObject {
     Class,
     Enum,
     PostCallInitialiser,
+}
+
+impl Display for MemberObject {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let name = match self {
+            MemberObject::Table => "table",
+            MemberObject::Class => "class",
+            MemberObject::Enum => "enum",
+            MemberObject::PostCallInitialiser => "post-call initialiser",
+        };
+        f.write_str(name)
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -868,6 +882,12 @@ impl Parser {
         object_kind: MemberObject,
         has_prefix_construct: bool,
     ) {
+        if self.at(SyntaxKind::ColonColon) {
+            self.error_and_advance(format!(
+                "Can't create a global variable inside the {object_kind}"
+            ));
+        }
+
         let name_range = if let Some(name) = self.parse_name(
             match object_kind {
                 MemberObject::Table => "property, 'constructor' or 'function'",

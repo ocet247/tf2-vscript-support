@@ -164,6 +164,8 @@ impl TokenSet {
         SyntaxKind::FunctionKeyword,
         SyntaxKind::OpenBracket,
         SyntaxKind::StaticKeyword,
+        // Technically not present, but recovery does handle this case
+        SyntaxKind::ColonColon,
     ]);
 
     pub const FUNCTION_EXPRESSION_RECOVERY: Self =
