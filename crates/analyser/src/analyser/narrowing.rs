@@ -55,7 +55,7 @@ impl Analyser<'_> {
         if let Some(condition) = condition {
             self.narrow(env, condition, truthy);
         }
-        self.analyse_expr_with_range(env, expr)
+        self.analyse_expr(env, expr)
     }
 
     pub(super) fn narrow(&mut self, env: &mut Env, cond: &Expr, truthy: bool) {

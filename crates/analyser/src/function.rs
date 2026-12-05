@@ -17,9 +17,18 @@ pub enum FunctionBack {
     Yield(Type),
 }
 
+impl FunctionBack {
+    // Only exists at building stage
+    const UNRESOLVED: Self = Self::Return(Type::Never);
+
+    pub(crate) fn is_unresolved(&self) -> bool {
+        *self == Self::UNRESOLVED
+    }
+}
+
 impl Default for FunctionBack {
     fn default() -> Self {
-        Self::Return(Type::NULL)
+        Self::UNRESOLVED
     }
 }
 
