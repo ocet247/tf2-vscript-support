@@ -45,9 +45,11 @@
 - Metamethod and VScript hooks suggestions
 
 ## Possible future development (in order)
-- Being able to describe keys in the table
-- Function overloading
-- Generics?
+- Type system improvements:
+  - Being able to describe keys in the table
+  - Function overloading
+  - Tuples
+  - Generics?
 - Formatting
 - Completions and validation for assets like models / sounds
 - Improving reuse with salsa for individual files (meaning more speed)

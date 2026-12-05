@@ -1,6 +1,6 @@
 # Changelog
 
-## [3.6.1]
+## [3.6.2]
 - Fix bugs in the assignement type evolution
 - Fix param count errors for function parameters with variadic arguments
 
