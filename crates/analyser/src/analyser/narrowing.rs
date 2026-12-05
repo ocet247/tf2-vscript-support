@@ -7,44 +7,10 @@ use crate::{
     Analysable,
     analyser::{Analyser, Env, TypeWithRange},
     symbol::StringKind,
-    types::{FloatValue, HasTypeFlags, IntValue, Primitive, Type, Union},
+    types::{FloatValue, IntValue, Primitive, Type, Union},
 };
 
 impl Analyser<'_> {
-    pub(super) fn narrow_to_assigned(
-        // &self,
-        declared: &Type,
-        is_explicit: bool,
-        assigned: &Type,
-    ) -> Type {
-        if !is_explicit {
-            return assigned.clone();
-        }
-        if !assigned.is_strict() {
-            return declared.clone();
-        }
-        // let assigned: Vec<Primitive> = match assigned {
-        //     Type::Primitive(p) => vec![*p],
-        //     Type::Union(u) => u.primitives.iter().copied().collect(),
-        //     Type::Enum(_) | Type::Never => return declared.clone(),
-        // };
-        // let kept: Vec<Primitive> = union
-        //     .primitives
-        //     .iter()
-        //     .copied()
-        //     .filter(|d| assigned.iter().any(|a| self.primitive_accepts(*d, *a)))
-        //     .collect();
-
-        // dbg!(&kept);
-
-        // if kept.is_empty() {
-        //     declared.clone()
-        // } else {
-        //     rebuild_union(kept)
-        // }
-        assigned.clone()
-    }
-
     pub(super) fn narrowed_expr(
         &mut self,
         env: &mut Env,

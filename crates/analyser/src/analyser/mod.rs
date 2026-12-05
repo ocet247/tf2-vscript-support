@@ -100,7 +100,7 @@ enum AssignmentLeftHandSide {
     Exists {
         parent: Option<Type>,
         expr_range: TextRange,
-        symbol: SymbolId,
+        symbol_id: SymbolId,
         name_range: TextRange,
     },
     NonStringName {
@@ -154,7 +154,7 @@ struct DeferredFunctionEntry {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum CheckTypeSource {
+enum TypeCheckContext {
     Variable,
     Parameter,
     VarArgs,
@@ -556,25 +556,48 @@ impl<'db> Analyser<'db> {
         env: &mut Env,
         mut symbol: Symbol,
         doc: &DocComment,
-        check_type: Option<(TypeWithRange, CheckTypeSource)>,
+        context: TypeCheckContext,
+        ty: Option<TypeWithRange>,
         table_or_class: Option<TableOrClass>,
     ) -> SymbolId {
         let info =
             self.resolve_variable_doc(env, doc, &symbol.name, symbol.name_range, table_or_class);
 
-        if let Some((ty, source)) = check_type {
-            symbol.ty = if let Some(doc_ty) = info.ty {
-                self.check_type(&doc_ty, &ty.0, source, ty.1)
-            } else {
-                ty.0
-            }
-        }
+        let ty = ty.unwrap_or(TypeWithRange(symbol.ty, symbol.name_range));
+
+        symbol.ty = if let Some(doc_ty) = info.ty {
+            self.check_type(&doc_ty, &ty, context)
+        } else {
+            ty.0
+        };
+
         symbol.flags |= info.flags;
         symbol.description = info.description;
 
         let id = self.symbol(env, symbol);
         self.doc_to_symbol.insert(info.range, id);
         id
+    }
+
+    fn assign_symbol(&mut self, env: &mut Env, symbol_id: SymbolId, new: &TypeWithRange) {
+        let symbol = self.get(symbol_id);
+        let is_explicit = symbol.flags.intersects(SymbolFlags::TYPE_EXPLICIT);
+
+        let declared = symbol.ty.clone();
+        let assigned_to = if !is_explicit
+            && matches!(symbol.kind, SymbolKind::Property { .. })
+            && declared.type_flags() == TypeFlags::ANY_OR_NULL
+        {
+            new.0.add_any()
+        } else {
+            self.update_type(&declared, is_explicit, new, TypeCheckContext::Variable)
+        };
+
+        if let Some(s) = self.get_mut(symbol_id) {
+            s.ty = assigned_to;
+        }
+
+        env.narrowed.insert(symbol_id, new.0.clone());
     }
 
     fn class(&mut self, env: &mut Env, class: &impl IsClass) -> ClassId {
@@ -1219,50 +1242,51 @@ impl<'db> Analyser<'db> {
     fn check_type(
         &mut self,
         doc_type: &Type,
-        other_type: &Type,
-        source: CheckTypeSource,
-        error_range: TextRange,
+        other_type: &TypeWithRange,
+        context: TypeCheckContext,
     ) -> Type {
-        let message = |this: &Self| match source {
-            CheckTypeSource::Variable => format!(
+        let message = |this: &Self| match context {
+            TypeCheckContext::Variable => format!(
                 "Trying to assign a variable of type '{}' to '{}'",
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS)
             ),
-            CheckTypeSource::VarArgs | CheckTypeSource::Parameter => format!(
+            TypeCheckContext::VarArgs | TypeCheckContext::Parameter => format!(
                 "Expected parameter of type '{}', but got '{}'",
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS)
             ),
-            CheckTypeSource::Return => format!(
+            TypeCheckContext::Return => format!(
                 "Trying to return a value of type '{}' in a function with declared return type of '{}'",
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS),
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
-            CheckTypeSource::Throw => format!(
+            TypeCheckContext::Throw => format!(
                 "Trying to throw a value of type '{}' in a function with declared throw type of '{}'",
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS),
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
-            CheckTypeSource::Yield => format!(
+            TypeCheckContext::Yield => format!(
                 "Trying to yield a value of type '{}' in a function with declared yield type of '{}'",
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS),
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS),
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
             ),
-            CheckTypeSource::Suggestion => format!(
+            TypeCheckContext::Suggestion => format!(
                 "This member is expected to be '{}', but got '{}'",
                 this.type_to_str(doc_type, TypeFormatFlags::NO_LITERALS),
-                this.type_to_str(other_type, TypeFormatFlags::NO_LITERALS)
+                this.type_to_str(&other_type.0, TypeFormatFlags::NO_LITERALS)
             ),
         };
 
-        match (doc_type, other_type) {
+        let range = other_type.1;
+
+        match (doc_type, &other_type.0) {
             (Type::Union(doc), Type::Union(other)) => {
                 let mut result = Vec::new();
                 let mut matched = false;
                 'inner: for left in doc.primitives.iter() {
                     for right in other.primitives.iter() {
-                        if let Some(merged) = self.check_primitive(*left, *right, error_range) {
+                        if let Some(merged) = self.check_primitive(*left, *right, range) {
                             result.push(merged);
                             matched = true;
                             continue 'inner;
@@ -1274,7 +1298,7 @@ impl<'db> Analyser<'db> {
                 if !matched && doc.is_strict() && other.is_strict() {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
-                        range: error_range,
+                        range,
                         severity: DiagnosticSeverity::Warning,
                     });
                 }
@@ -1288,7 +1312,7 @@ impl<'db> Analyser<'db> {
                 let mut result = Vec::new();
                 let mut iter = doc.primitives.iter();
                 while let Some(left) = iter.next() {
-                    if let Some(merged) = self.check_primitive(*left, *other, error_range) {
+                    if let Some(merged) = self.check_primitive(*left, *other, range) {
                         result.push(merged);
                         result.extend(&mut iter);
 
@@ -1302,11 +1326,11 @@ impl<'db> Analyser<'db> {
 
                 if doc.is_strict()
                     && *other != Primitive::Any
-                    && (source != CheckTypeSource::Variable || *other != Primitive::Null)
+                    && (context != TypeCheckContext::Variable || *other != Primitive::Null)
                 {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
-                        range: error_range,
+                        range,
                         severity: DiagnosticSeverity::Warning,
                     });
                 }
@@ -1316,7 +1340,7 @@ impl<'db> Analyser<'db> {
 
             (Type::Primitive(doc), Type::Union(other)) => {
                 for right in other.primitives.iter() {
-                    if let Some(merged) = self.check_primitive(*doc, *right, error_range) {
+                    if let Some(merged) = self.check_primitive(*doc, *right, range) {
                         return Type::Primitive(merged);
                     }
                 }
@@ -1324,7 +1348,7 @@ impl<'db> Analyser<'db> {
                 if *doc != Primitive::Any && other.is_strict() {
                     self.diagnostics.push(Diagnostic {
                         message: message(self),
-                        range: error_range,
+                        range,
                         severity: DiagnosticSeverity::Warning,
                     });
                 }
@@ -1333,16 +1357,16 @@ impl<'db> Analyser<'db> {
             }
 
             (Type::Primitive(doc), Type::Primitive(other)) => {
-                if let Some(merged) = self.check_primitive(*doc, *other, error_range) {
+                if let Some(merged) = self.check_primitive(*doc, *other, range) {
                     Type::Primitive(merged)
                 } else {
                     if *doc != Primitive::Any
                         && *other != Primitive::Any
-                        && (source != CheckTypeSource::Variable || *other != Primitive::Null)
+                        && (context != TypeCheckContext::Variable || *other != Primitive::Null)
                     {
                         self.diagnostics.push(Diagnostic {
                             message: message(self),
-                            range: error_range,
+                            range,
                             severity: DiagnosticSeverity::Warning,
                         });
                     }
@@ -1359,11 +1383,11 @@ impl<'db> Analyser<'db> {
         current: &Type,
         is_explicit: bool,
         new: &TypeWithRange,
-        check: CheckTypeSource,
+        context: TypeCheckContext,
     ) -> Type {
         if is_explicit {
-            self.check_type(current, &new.0, check, new.1)
-        } else if check == CheckTypeSource::Variable
+            self.check_type(current, new, context)
+        } else if context == TypeCheckContext::Variable
             && current.type_flags() == TypeFlags::ANY_OR_NULL
         {
             new.0.add_any()
@@ -1407,7 +1431,7 @@ impl<'db> Analyser<'db> {
             .flags
             .intersects(FunctionFlags::THROW_EXPLICIT);
 
-        let new = self.update_type(&throws, is_explicit, &throw, CheckTypeSource::Throw);
+        let new = self.update_type(&throws, is_explicit, &throw, TypeCheckContext::Throw);
 
         self.arena[function].throws = Some(new);
     }
@@ -1651,7 +1675,8 @@ impl<'db> Analyser<'db> {
                                 env,
                                 symbol,
                                 &doc,
-                                Some((expr_type, CheckTypeSource::Parameter)),
+                                TypeCheckContext::Parameter,
+                                Some(expr_type),
                                 None,
                             );
                         } else {
@@ -1689,7 +1714,14 @@ impl<'db> Analyser<'db> {
                         }
 
                         if let Some(doc) = var.doc() {
-                            id = self.symbol_with_comment(env, symbol, &doc, None, None);
+                            id = self.symbol_with_comment(
+                                env,
+                                symbol,
+                                &doc,
+                                TypeCheckContext::Parameter,
+                                None,
+                                None,
+                            );
                         } else {
                             id = self.symbol(env, symbol);
                         }
@@ -2270,7 +2302,7 @@ impl<'db> Analyser<'db> {
                             &old,
                             self.get(vargv).flags.intersects(SymbolFlags::TYPE_EXPLICIT),
                             &argument,
-                            CheckTypeSource::VarArgs,
+                            TypeCheckContext::VarArgs,
                         );
 
                         if new_typ != old {
@@ -2288,7 +2320,7 @@ impl<'db> Analyser<'db> {
                         &old,
                         self.get(param).flags.intersects(SymbolFlags::TYPE_EXPLICIT),
                         &argument,
-                        CheckTypeSource::Parameter,
+                        TypeCheckContext::Parameter,
                     );
 
                     if new != old {
@@ -2725,12 +2757,7 @@ impl<'db> Analyser<'db> {
         let doc_type = doc_type.this_to_concrete(&self.current_this());
 
         let new_type = if let Some(param_type) = &entry.trace.raw_param_types[idx] {
-            self.check_type(
-                &doc_type,
-                &param_type.0,
-                CheckTypeSource::Parameter,
-                param_type.1,
-            )
+            self.check_type(&doc_type, param_type, TypeCheckContext::Parameter)
         } else {
             doc_type
         };
@@ -2996,7 +3023,7 @@ impl<'db> Analyser<'db> {
                 };
 
                 let new =
-                    self.update_type(&ret, is_return_explicit, &new_ret, CheckTypeSource::Return);
+                    self.update_type(&ret, is_return_explicit, &new_ret, TypeCheckContext::Return);
                 self.arena[idx].back = FunctionBack::Return(new);
             }
             FunctionBody::Stmt(stmt) => {
@@ -3251,7 +3278,8 @@ impl<'db> Analyser<'db> {
                         env,
                         symbol,
                         &doc,
-                        Some((ty, CheckTypeSource::Variable)),
+                        TypeCheckContext::Variable,
+                        Some(ty),
                         Some(TableOrClass::Table(id)),
                     )
                 } else {
@@ -3292,7 +3320,8 @@ impl<'db> Analyser<'db> {
                         env,
                         symbol,
                         &doc,
-                        Some((ty, CheckTypeSource::Variable)),
+                        TypeCheckContext::Variable,
+                        Some(ty),
                         Some(TableOrClass::Table(id)),
                     )
                 } else {
@@ -3359,7 +3388,8 @@ impl<'db> Analyser<'db> {
                         env,
                         symbol,
                         &doc,
-                        Some((ty, CheckTypeSource::Variable)),
+                        TypeCheckContext::Variable,
+                        Some(ty),
                         Some(TableOrClass::Class(id)),
                     )
                 } else {
@@ -3404,7 +3434,8 @@ impl<'db> Analyser<'db> {
                         env,
                         symbol,
                         &doc,
-                        Some((ty, CheckTypeSource::Variable)),
+                        TypeCheckContext::Variable,
+                        Some(ty),
                         Some(TableOrClass::Class(id)),
                     )
                 } else {
@@ -3456,22 +3487,20 @@ impl<'db> Analyser<'db> {
             flags: SymbolFlags::empty(),
         };
 
-        let id = match (property.doc(), init_ty) {
-            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+        let id = if let Some(doc) = property.doc() {
+            self.symbol_with_comment(
                 env,
                 symbol,
                 &doc,
-                Some((init_ty, CheckTypeSource::Variable)),
+                TypeCheckContext::Variable,
+                init_ty,
                 Some(TableOrClass::Table(id)),
-            ),
-            (Some(doc), None) => {
-                self.symbol_with_comment(env, symbol, &doc, None, Some(TableOrClass::Table(id)))
-            }
-            (None, Some(init_ty)) => {
+            )
+        } else {
+            if let Some(init_ty) = init_ty {
                 symbol.ty = init_ty.0.add_any();
-                self.symbol(env, symbol)
             }
-            (None, None) => self.symbol(env, symbol),
+            self.symbol(env, symbol)
         };
 
         insert_symbol(&mut self.arena[table_idx].members, name, id);
@@ -3531,22 +3560,20 @@ impl<'db> Analyser<'db> {
             },
         };
 
-        let id = match (property.doc(), init_ty) {
-            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+        let id = if let Some(doc) = property.doc() {
+            self.symbol_with_comment(
                 env,
                 symbol,
                 &doc,
-                Some((init_ty, CheckTypeSource::Variable)),
+                TypeCheckContext::Variable,
+                init_ty,
                 Some(TableOrClass::Class(id)),
-            ),
-            (Some(doc), None) => {
-                self.symbol_with_comment(env, symbol, &doc, None, Some(TableOrClass::Class(id)))
-            }
-            (None, Some(init_ty)) => {
+            )
+        } else {
+            if let Some(init_ty) = init_ty {
                 symbol.ty = init_ty.0.add_any();
-                self.symbol(env, symbol)
             }
-            (None, None) => self.symbol(env, symbol),
+            self.symbol(env, symbol)
         };
 
         insert_symbol(&mut self.arena[class_idx].members, name, id);
@@ -3604,7 +3631,8 @@ impl<'db> Analyser<'db> {
                 env,
                 symbol,
                 &doc,
-                Some((expr_ty, CheckTypeSource::Variable)),
+                TypeCheckContext::Variable,
+                Some(expr_ty),
                 None,
             )
         } else {
@@ -3685,20 +3713,20 @@ impl<'db> Analyser<'db> {
                 flags: SymbolFlags::empty(),
             };
 
-            let id = match (doc, init_ty) {
-                (Some(doc), Some(init_ty)) => self.symbol_with_comment(
+            let id = if let Some(doc) = doc {
+                self.symbol_with_comment(
                     env,
                     symbol,
                     &doc,
-                    Some((init_ty, CheckTypeSource::Variable)),
+                    TypeCheckContext::Variable,
+                    init_ty,
                     None,
-                ),
-                (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None, None),
-                (None, Some(init_ty)) => {
+                )
+            } else {
+                if let Some(init_ty) = init_ty {
                     symbol.ty = init_ty.0;
-                    self.symbol(env, symbol)
                 }
-                (None, None) => self.symbol(env, symbol),
+                self.symbol(env, symbol)
             };
 
             insert_symbol(&mut self.current_scope().locals, name, id);
@@ -3731,7 +3759,8 @@ impl<'db> Analyser<'db> {
                 env,
                 symbol,
                 &doc,
-                Some((ty, CheckTypeSource::Variable)),
+                TypeCheckContext::Variable,
+                Some(ty),
                 None,
             )
         } else {
@@ -3770,20 +3799,13 @@ impl<'db> Analyser<'db> {
             flags: SymbolFlags::CONST,
         };
 
-        let id = match (stmt.doc(), init_ty) {
-            (Some(doc), Some(init_ty)) => self.symbol_with_comment(
-                env,
-                symbol,
-                &doc,
-                Some((init_ty, CheckTypeSource::Variable)),
-                None,
-            ),
-            (Some(doc), None) => self.symbol_with_comment(env, symbol, &doc, None, None),
-            (None, Some(init_ty)) => {
+        let id = if let Some(doc) = stmt.doc() {
+            self.symbol_with_comment(env, symbol, &doc, TypeCheckContext::Variable, init_ty, None)
+        } else {
+            if let Some(init_ty) = init_ty {
                 symbol.ty = init_ty.0;
-                self.symbol(env, symbol)
             }
-            (None, None) => self.symbol(env, symbol),
+            self.symbol(env, symbol)
         };
 
         insert_symbol(&mut self.arena[self.const_table].members, name, id);
@@ -3966,7 +3988,8 @@ impl<'db> Analyser<'db> {
                 env,
                 symbol,
                 &doc,
-                Some((ty, CheckTypeSource::Variable)),
+                TypeCheckContext::Variable,
+                Some(ty),
                 None,
             )
         } else {
@@ -4000,7 +4023,8 @@ impl<'db> Analyser<'db> {
                     env,
                     symbol,
                     &doc,
-                    Some((ty, CheckTypeSource::Variable)),
+                    TypeCheckContext::Variable,
+                    Some(ty),
                     None,
                 )
             } else {
@@ -4291,7 +4315,8 @@ impl<'db> Analyser<'db> {
                     env,
                     symbol,
                     &doc,
-                    Some((ty, CheckTypeSource::Variable)),
+                    TypeCheckContext::Variable,
+                    Some(ty),
                     None,
                 )
             } else {
@@ -4322,7 +4347,8 @@ impl<'db> Analyser<'db> {
                     env,
                     symbol,
                     &doc,
-                    Some((ty, CheckTypeSource::Variable)),
+                    TypeCheckContext::Variable,
+                    Some(ty),
                     None,
                 )
             } else {
@@ -4512,7 +4538,8 @@ impl<'db> Analyser<'db> {
                     env,
                     symbol,
                     &doc,
-                    Some((ty, CheckTypeSource::Variable)),
+                    TypeCheckContext::Variable,
+                    Some(ty),
                     None,
                 )
             } else {
@@ -4577,7 +4604,7 @@ impl<'db> Analyser<'db> {
             .flags
             .intersects(FunctionFlags::RETURN_EXPLICIT);
 
-        let new = self.update_type(&ret, is_explicit, &value, CheckTypeSource::Return);
+        let new = self.update_type(&ret, is_explicit, &value, TypeCheckContext::Return);
 
         self.arena[function].back = FunctionBack::Return(new);
     }
@@ -4632,7 +4659,7 @@ impl<'db> Analyser<'db> {
             .flags
             .intersects(FunctionFlags::YIELD_EXPLICIT);
 
-        let new = self.update_type(&yields, is_explicit, &value, CheckTypeSource::Yield);
+        let new = self.update_type(&yields, is_explicit, &value, TypeCheckContext::Yield);
 
         self.arena[function].back = FunctionBack::Yield(new);
     }
@@ -4739,20 +4766,18 @@ impl<'db> Analyser<'db> {
             }
         };
 
-        let range = expr.syntax().text_range();
-
+        let ty = TypeWithRange(ty, expr.syntax().text_range());
         if let Some(suggestion) = suggestion {
             self.check_type(
                 &self.get(suggestion).ty.clone(),
                 &ty,
-                CheckTypeSource::Suggestion,
-                range,
+                TypeCheckContext::Suggestion,
             );
         }
 
-        self.range_to_type.insert(range, ty.clone());
+        self.range_to_type.insert(ty.1, ty.0.clone());
 
-        TypeWithRange(ty, range)
+        ty
     }
 
     fn integer_literal(
@@ -5330,12 +5355,12 @@ impl<'db> Analyser<'db> {
                         })
                     });
 
-                if let Some((symbol, parent)) = found {
+                if let Some((symbol_id, parent)) = found {
                     self.range_to_type
-                        .insert(expr_range, self.symbol_value(env, symbol));
+                        .insert(expr_range, self.symbol_value(env, symbol_id));
                     return AssignmentLeftHandSide::Exists {
                         parent,
-                        symbol,
+                        symbol_id,
                         name_range: expr_range,
                         expr_range,
                     };
@@ -5374,12 +5399,12 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |&id| {
+                    |&symbol_id| {
                         self.range_to_type
-                            .insert(expr_range, self.symbol_value(env, id));
+                            .insert(expr_range, self.symbol_value(env, symbol_id));
                         AssignmentLeftHandSide::Exists {
                             parent: Some(ty.clone()),
-                            symbol: id,
+                            symbol_id,
                             name_range,
                             expr_range,
                         }
@@ -5431,12 +5456,12 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |&id| {
+                    |&symbol_id| {
                         self.range_to_type
-                            .insert(expr_range, self.symbol_value(env, id));
+                            .insert(expr_range, self.symbol_value(env, symbol_id));
                         AssignmentLeftHandSide::Exists {
                             parent: Some(obj.clone()),
-                            symbol: id,
+                            symbol_id,
                             name_range,
                             expr_range,
                         }
@@ -5466,12 +5491,12 @@ impl<'db> Analyser<'db> {
                         name_range,
                         expr_range,
                     },
-                    |&id| {
+                    |&symbol_id| {
                         self.range_to_type
-                            .insert(expr_range, self.symbol_value(env, id));
+                            .insert(expr_range, self.symbol_value(env, symbol_id));
                         AssignmentLeftHandSide::Exists {
                             parent: Some(Type::Primitive(Primitive::Table(Some(root)))),
-                            symbol: id,
+                            symbol_id,
                             name_range,
                             expr_range,
                         }
@@ -5590,7 +5615,8 @@ impl<'db> Analyser<'db> {
                         env,
                         symbol,
                         &doc,
-                        Some((value, CheckTypeSource::Variable)),
+                        TypeCheckContext::Variable,
+                        Some(value),
                         None,
                     )
                 } else {
@@ -5606,7 +5632,7 @@ impl<'db> Analyser<'db> {
             }
             AssignmentLeftHandSide::Exists {
                 parent,
-                symbol,
+                symbol_id,
                 name_range,
                 expr_range,
             } => {
@@ -5636,7 +5662,7 @@ impl<'db> Analyser<'db> {
                         return;
                     }
 
-                    let name = self.get(symbol).name.clone();
+                    let name = self.get(symbol_id).name.clone();
                     let ty = if IS_CLASS {
                         value.0.clone()
                     } else {
@@ -5660,7 +5686,8 @@ impl<'db> Analyser<'db> {
                             env,
                             symbol,
                             &doc,
-                            Some((value, CheckTypeSource::Variable)),
+                            TypeCheckContext::Variable,
+                            Some(value),
                             None,
                         )
                     } else {
@@ -5674,7 +5701,7 @@ impl<'db> Analyser<'db> {
                         self.add_member_to_type(&ty, &name, id);
                     }
                 } else {
-                    self.new_reference(name_range, symbol);
+                    self.new_reference(name_range, symbol_id);
                     // Parent is only None for locals and consts
                     // ```
                     // local a = 2
@@ -5718,7 +5745,7 @@ impl<'db> Analyser<'db> {
             && let Some(function) = self.get_mut(id)
             && let Some(imp) = function.imp.as_mut()
         {
-            let class = this.find(|p| match p {
+            let class = this.primitives().iter().find_map(|&p| match p {
                 Primitive::Class(id) => Some(id),
                 _ => None,
             });
@@ -5779,13 +5806,13 @@ impl<'db> Analyser<'db> {
             }
             AssignmentLeftHandSide::Exists {
                 parent,
-                symbol,
+                symbol_id,
                 expr_range,
                 name_range,
             } => {
-                self.new_reference(name_range, symbol);
-                if self.get(symbol).flags.intersects(SymbolFlags::CONST) {
-                    let name = &self.get(symbol).name;
+                self.new_reference(name_range, symbol_id);
+                if self.get(symbol_id).flags.intersects(SymbolFlags::CONST) {
+                    let name = &self.get(symbol_id).name;
                     self.diagnostics.push(Diagnostic {
                         message: format!("Symbol '{name}' is not modifiable"),
                         range: expr_range,
@@ -5802,22 +5829,7 @@ impl<'db> Analyser<'db> {
                     }
                 }
 
-                let is_explicit = self
-                    .get(symbol)
-                    .flags
-                    .intersects(SymbolFlags::TYPE_EXPLICIT);
-                let declared = self.get(symbol).ty.clone();
-                let assigned = right.0.clone();
-                let new =
-                    self.update_type(&declared, is_explicit, &right, CheckTypeSource::Variable);
-
-                if let Some(symbol) = self.get_mut(symbol) {
-                    symbol.ty = new;
-                }
-
-                let flow = Analyser::narrow_to_assigned(&declared, is_explicit, &assigned);
-                env.narrowed.insert(symbol, flow);
-                // self.apply_narrowing(symbol, expr_range.end(), flow);
+                self.assign_symbol(env, symbol_id, &right);
             }
             AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -6109,69 +6121,43 @@ impl<'db> Analyser<'db> {
             }
             Some(AssignmentLeftHandSide::Exists {
                 parent,
-                symbol,
+                symbol_id,
                 expr_range,
                 name_range,
             }) => {
-                self.new_reference(name_range, symbol);
+                self.new_reference(name_range, symbol_id);
                 let Some(ty) = self.arithmetic(
                     env,
-                    &TypeWithRange(self.symbol_value(env, symbol), name_range),
+                    &TypeWithRange(self.symbol_value(env, symbol_id), name_range),
                     &right,
                     operator,
                 ) else {
                     return Type::ANY;
                 };
 
-                let type_with_range = TypeWithRange(ty.clone(), expr_range);
+                let ty = TypeWithRange(ty, expr_range);
 
-                if self.get(symbol).flags.intersects(SymbolFlags::CONST) {
-                    let name = &self.get(symbol).name;
+                if self.get(symbol_id).flags.intersects(SymbolFlags::CONST) {
+                    let name = &self.get(symbol_id).name;
                     self.diagnostics.push(Diagnostic {
                         message: format!("Symbol '{name}' is not modifiable"),
                         range: name_range,
                         ..Default::default()
                     });
-                    return ty;
+                    return ty.0;
                 }
 
                 if let Some(parent) = parent {
-                    let (operand, arguments) = to_operand_and_arguments(
-                        parent,
-                        expr_range,
-                        name_range,
-                        type_with_range.clone(),
-                    );
+                    let (operand, arguments) =
+                        to_operand_and_arguments(parent, expr_range, name_range, ty.clone());
                     if self.set(env, &operand, &arguments).is_none() {
-                        return ty;
+                        return ty.0;
                     }
                 }
 
-                if symbol.file() != self.file {
-                    return ty;
-                }
+                self.assign_symbol(env, symbol_id, &ty);
 
-                let is_explicit = self
-                    .get(symbol)
-                    .flags
-                    .intersects(SymbolFlags::TYPE_EXPLICIT);
-                let declared = self.get(symbol).ty.clone();
-                let assigned = right.0.clone();
-                let new = self.update_type(
-                    &declared,
-                    is_explicit,
-                    &type_with_range,
-                    CheckTypeSource::Variable,
-                );
-
-                if let Some(s) = self.get_mut(symbol) {
-                    s.ty = new;
-                }
-                let flow = Analyser::narrow_to_assigned(&declared, is_explicit, &assigned);
-                env.narrowed.insert(symbol, flow);
-                // self.apply_narrowing(symbol, expr_range.end(), flow);
-
-                ty
+                ty.0
             }
             Some(AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -6208,13 +6194,13 @@ impl<'db> Analyser<'db> {
                     return Type::ANY;
                 };
 
-                let type_with_range = TypeWithRange(ty.clone(), expr_range);
+                let ty = TypeWithRange(ty, expr_range);
 
                 let (operand, arguments) =
-                    to_operand_and_arguments(parent, expr_range, name.1, type_with_range);
+                    to_operand_and_arguments(parent, expr_range, name.1, ty.clone());
                 self.set(env, &operand, &arguments);
 
-                ty
+                ty.0
             }
 
             _ => Type::ANY,
@@ -6440,17 +6426,17 @@ impl<'db> Analyser<'db> {
             }
             AssignmentLeftHandSide::Exists {
                 parent,
-                symbol,
+                symbol_id,
                 expr_range,
                 name_range,
             } => {
-                self.new_reference(name_range, symbol);
+                self.new_reference(name_range, symbol_id);
                 if let Some(parent) = parent {
                     let delete_operand = TypeWithRange(parent, expr_range);
                     let index = TypeWithRange(Type::STRING, name_range);
                     self.delete(env, &delete_operand, &index);
 
-                    return self.symbol_value(env, symbol);
+                    return self.symbol_value(env, symbol_id);
                 }
                 // ```
                 // local a = 2
@@ -6464,7 +6450,7 @@ impl<'db> Analyser<'db> {
                     ..Default::default()
                 });
 
-                self.symbol_value(env, symbol)
+                self.symbol_value(env, symbol_id)
             }
             AssignmentLeftHandSide::Invalid(ty) => ty,
         }

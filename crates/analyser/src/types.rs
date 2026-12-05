@@ -25,7 +25,9 @@ macro_rules! primitive_accessor {
                 });
             }
 
-            self.find(|p| if let $pattern = p { $value } else { None })
+            self.primitives()
+                .iter()
+                .find_map(|&p| if let $pattern = p { $value } else { None })
                 .ok_or(ToPrimitiveError::NotSpecific)
         }
     };
@@ -348,33 +350,6 @@ impl Type {
         }
     }
 
-    pub fn find<T, U>(&self, func: T) -> Option<U>
-    where
-        T: Fn(Primitive) -> Option<U>,
-    {
-        match self {
-            Self::Never | Self::Enum(_) => None,
-            Self::Union(union) => union.primitives.iter().find_map(|p| func(*p)),
-            Self::Primitive(prim) => func(*prim),
-        }
-    }
-
-    pub fn find_with_filter<T, U, V>(&self, func: T, filter: V) -> Option<U>
-    where
-        T: Fn(Primitive) -> Option<U>,
-        V: Fn(Primitive) -> bool,
-    {
-        match self {
-            Self::Never | Self::Enum(_) => None,
-            Self::Union(union) => union
-                .primitives
-                .iter()
-                .filter(|p| filter(**p))
-                .find_map(|p| func(*p)),
-            Self::Primitive(prim) => func(*prim),
-        }
-    }
-
     #[must_use]
     pub fn add_any(&self) -> Self {
         self.merge(&Self::ANY)
@@ -413,16 +388,6 @@ impl Type {
         } else {
             self.clone()
         }
-    }
-
-    #[must_use]
-    pub fn is_useful(&self) -> bool {
-        !TypeFlags::ANY_OR_NULL.contains(self.type_flags())
-    }
-
-    #[must_use]
-    pub fn null_to_any(&self) -> &Self {
-        if self.is_useful() { self } else { &Self::ANY }
     }
 
     primitive_accessor!(

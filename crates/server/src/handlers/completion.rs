@@ -1501,10 +1501,7 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "\n * @type {{${{1:{}}}}}",
-            host.type_to_str(
-                typ.null_to_any(),
-                TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS
-            ),
+            host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS),
         );
         let mut stop_idx = 1u16;
         let func = host.get(id);
@@ -1517,7 +1514,7 @@ fn completion_doc_auto_generated(
             let _ = write!(
                 text,
                 "\n * @param {{${{{stop_idx}:{}}}}} {}",
-                host.type_to_str(symbol.ty.null_to_any(), TypeFormatFlags::NO_LITERALS),
+                host.type_to_str(&symbol.ty, TypeFormatFlags::NO_LITERALS),
                 symbol.name
             );
         }
@@ -1530,7 +1527,7 @@ fn completion_doc_auto_generated(
                     let _ = write!(
                         text,
                         "\n * @returns {{${{{stop_idx}:{}}}}}",
-                        host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS)
+                        host.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
                     );
                 }
             }
@@ -1540,7 +1537,7 @@ fn completion_doc_auto_generated(
                 let _ = write!(
                     text,
                     "\n * @yields {{${{{stop_idx}:{}}}}}",
-                    host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS)
+                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
                 );
             }
         }
@@ -1560,7 +1557,7 @@ fn completion_doc_auto_generated(
         let _ = write!(
             text,
             "@type {{${{1:{}}}}} */",
-            host.type_to_str(typ.null_to_any(), TypeFormatFlags::NO_LITERALS),
+            host.type_to_str(typ, TypeFormatFlags::NO_LITERALS),
         );
     }
 

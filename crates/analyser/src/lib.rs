@@ -114,7 +114,7 @@ pub enum TableOrClass {
 impl TableOrClass {
     #[must_use]
     pub fn try_from_type(ty: &Type) -> Option<Self> {
-        ty.find(|p| match p {
+        ty.primitives().iter().find_map(|&p| match p {
             Primitive::Table(Some(id)) => Some(Self::Table(id)),
             Primitive::Class(Some(id)) => Some(Self::Class(id)),
             _ => None,
@@ -241,7 +241,7 @@ pub trait Analysable {
     }
 
     fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
-        typ.find(|p| match p {
+        typ.primitives().iter().find_map(|&p| match p {
             Primitive::Class(Some(id)) => {
                 let Some(member) =
                     self.find_member_id(TableOrClass::Class(id), "constructor", offset)

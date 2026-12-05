@@ -93,7 +93,7 @@ fn type_hints(
                 }
 
                 // skip if type is any or null - nothing useful to show
-                if !symbol.ty.is_useful() {
+                if TypeFlags::ANY_OR_NULL.contains(symbol.ty.type_flags()) {
                     return None;
                 }
 
