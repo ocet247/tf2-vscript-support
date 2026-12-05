@@ -46,6 +46,8 @@
 
 ## Possible future development (in order)
 - Being able to describe keys in the table
+- Function overloading
+- Generics?
 - Formatting
 - Completions and validation for assets like models / sounds
 - Improving reuse with salsa for individual files (meaning more speed)

@@ -1,6 +1,10 @@
 # Changelog
 
 ## [3.6.1]
+- Fix bugs in the assignement type evolution
+- Fix param count errors for function parameters with variadic arguments
+
+## [3.6.1]
 - Improve function return value inference
 - Produce less inferred non strict types (due to now present type flowing)
 
