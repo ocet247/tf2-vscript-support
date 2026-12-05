@@ -1508,7 +1508,7 @@ impl<'db> Analyser<'db> {
         let (exp_required, exp_total, exp_varargs) = self.function_arity(expected);
         let (act_required, act_total, act_varargs) = self.function_arity(actual);
 
-        if act_required > exp_required {
+        if !exp_varargs && act_required > exp_required {
             self.diagnostics.push(Diagnostic {
             message: format!(
                 "Function requires at least {act_required} parameter(s), but only {exp_required} would be provided"
