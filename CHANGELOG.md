@@ -1,5 +1,9 @@
 # Changelog
 
+## [3.6.1]
+- Improve function return value inference
+- Produce less inferred non strict types (due to now present type flowing)
+
 ## [3.6.0]
 - Improve rename
 - Add table/class suggestion keyvalues
