@@ -4382,7 +4382,7 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_for(&mut self, env: &mut Env, s: &ForStatement) {
-        let range = s.syntax().text_range();
+        let mut range = s.syntax().text_range();
         self.enter_scope(range);
         if let Some(init) = s.initialiser() {
             match init.kind() {
@@ -4397,6 +4397,8 @@ impl<'db> Analyser<'db> {
                 }
                 None => {}
             }
+            // So it doesn't trigger purge_bookkeeping for the initialiser part
+            range = TextRange::new(init.syntax().text_range().end(), range.end());
         }
         let cond = s.condition().and_then(|c| c.expression());
         let inc = s.increment().and_then(|c| c.expression());
@@ -4423,10 +4425,12 @@ impl<'db> Analyser<'db> {
             for c in continues {
                 back = this.join(back, c);
             }
-            if back.reachable
-                && let Some(i) = &inc
-            {
-                this.analyse_expr(&mut back, i);
+            if let Some(i) = &inc {
+                if back.reachable {
+                    this.analyse_expr(&mut back, i);
+                } else {
+                    this.analyse_expr(&mut back.clone(), i);
+                }
             }
             let mut exit = if const_true {
                 Env::unreachable()
