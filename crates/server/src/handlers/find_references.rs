@@ -38,13 +38,13 @@ pub fn handle_references<Db: VScriptDatabase>(
 
     let mut all_locations = Vec::new();
     if matches!(reference.kind, SymbolKind::Local(_)) {
-        if let Some(ranges) = host.symbol_to_ranges().get(&reference_id) {
-            for text_range in ranges {
-                if *text_range == name_range {
+        if let Some(ranges) = host.references().get(&reference_id) {
+            for &(_, text_range) in ranges {
+                if text_range == name_range {
                     continue;
                 }
 
-                let Some(range) = positions::range(line_idx, *text_range) else {
+                let Some(range) = positions::range(line_idx, text_range) else {
                     continue;
                 };
 
@@ -87,13 +87,13 @@ pub fn handle_references<Db: VScriptDatabase>(
 
         let candidate_analysis = AnalysisHost::new(db, candidate_file);
 
-        let Some(ranges) = candidate_analysis.symbol_to_ranges().get(&reference_id) else {
+        let Some(ranges) = candidate_analysis.references().get(&reference_id) else {
             continue;
         };
 
         let line_idx = positions::line_index(db, candidate_file);
 
-        for &text_range in ranges {
+        for &(_, text_range) in ranges {
             if candidate_file == reference_id.file() && text_range == name_range {
                 continue;
             }

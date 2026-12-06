@@ -60,8 +60,8 @@ pub fn handle_rename<Db: VScriptDatabase>(
             ));
         }
 
-        if let Some(ranges) = host.symbol_to_ranges().get(&symbol_id) {
-            for &text_range in ranges {
+        if let Some(ranges) = host.references().get(&symbol_id) {
+            for &(_, text_range) in ranges {
                 let range = positions::range(line_idx, text_range).ok_or_else(|| {
                     anyhow::format_err!("Couldn't convert text range to lsp range")
                 })?;
@@ -99,7 +99,7 @@ pub fn handle_rename<Db: VScriptDatabase>(
 
         let candidate_host = AnalysisHost::new(db, candidate_file);
 
-        let Some(ranges) = candidate_host.symbol_to_ranges().get(&symbol_id) else {
+        let Some(ranges) = candidate_host.references().get(&symbol_id) else {
             continue;
         };
 
@@ -132,7 +132,7 @@ pub fn handle_rename<Db: VScriptDatabase>(
         //   ["abc"] = 1
         // }
 
-        for &text_range in ranges {
+        for &(_, text_range) in ranges {
             let Some(token) = candidate_syntax
                 .token_at_offset(text_range.start())
                 .right_biased()

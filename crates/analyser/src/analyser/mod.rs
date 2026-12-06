@@ -3,7 +3,7 @@ pub mod narrowing;
 use la_arena::Idx;
 use rustc_hash::{FxHashMap, FxHashSet};
 use sq_3_parser::{
-    AstNode, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken, TextRange, TextSize,
+    AstChildren, AstNode, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken, TextRange, TextSize,
     ast::{
         self, ArrayLiteralExpression, ArrowKind, BaseExpression, BinaryExpression, BinaryOperator,
         BlockStatement, BreakStatement, CallExpression, ClassExpression, ClassStatement,
@@ -28,7 +28,7 @@ use string_literals::CLASSNAMES_TO_CLASSES;
 
 use crate::{
     Analysable, Analysis, Diagnostic, DiagnosticSeverity, File, FindSymbol, FunctionIdResolution,
-    ImportMembers, TableOrClass, TypeFormatFlags,
+    ImportMembers, ReferenceType, TableOrClass, TypeFormatFlags, UnreachableCode,
     analyser::narrowing::remove_falsy_from_type,
     arena::{
         ArenaAlloc, ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, Scope, ScopeId,
@@ -40,10 +40,10 @@ use crate::{
     enum_::EnumData,
     function::{FunctionBack, FunctionData, FunctionFlags, FunctionImpl, ParamsState},
     generator::GeneratorData,
+    get_name,
     imports::would_cycle,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
-    token_name_range,
     types::{
         FloatValue, HasTypeFlags, IntValue, Primitive, ToPrimitiveError, Type, TypeFlags, Union,
         primitive_to_str_generic,
@@ -136,12 +136,6 @@ impl AssignmentLeftHandSide {
     }
 }
 
-fn get_name<T: HasName>(node: &T) -> Option<(TextRange, Box<str>)> {
-    let name = node.name()?;
-    let token = name.identifier()?;
-    Some((token.text_range(), token.text().into()))
-}
-
 struct DeferredFunctionTrace {
     node: Box<dyn IsFunction>,
     scope: ScopeId,
@@ -176,7 +170,6 @@ struct SymbolDocInfo {
     description: Option<String>,
     ty: Option<Type>,
     flags: SymbolFlags,
-    range: TextRange,
 }
 
 enum SpecialScope {
@@ -198,7 +191,7 @@ struct SwitchScope {
 
 #[derive(Debug)]
 struct TryScope {
-    exceptions: Vec<Type>,
+    exception_ty: Type,
     throws: Vec<Env>,
 }
 
@@ -208,7 +201,7 @@ impl Default for TryScope {
             // By default invalid operations will produce a string exception
             // it's not worth verifying whether invalid operations did happen
             // as they can be contained in pretty much every try statement
-            exceptions: vec![Type::STRING],
+            exception_ty: Type::STRING,
             throws: Vec::new(),
         }
     }
@@ -272,8 +265,7 @@ pub struct Analyser<'db> {
 
     range_to_type: FxHashMap<TextRange, Type>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
-    doc_to_symbol: FxHashMap<TextRange, SymbolId>,
-    symbol_to_ranges: FxHashMap<SymbolId, FxHashSet<TextRange>>,
+    references: FxHashMap<SymbolId, Vec<(ReferenceType, TextRange)>>,
     diagnostics: Vec<Diagnostic>,
 
     extensions: FxHashMap<TableOrClass, SymbolTable>,
@@ -320,12 +312,8 @@ impl Analysable for Analyser<'_> {
         &self.range_to_symbol
     }
 
-    fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
-        &self.doc_to_symbol
-    }
-
-    fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>> {
-        &self.symbol_to_ranges
+    fn references(&self) -> &FxHashMap<SymbolId, Vec<(ReferenceType, TextRange)>> {
+        &self.references
     }
 
     fn get<T>(&self, id: T) -> &T::Data
@@ -351,7 +339,7 @@ impl Analysable for Analyser<'_> {
 }
 
 impl<'db> Analyser<'db> {
-    pub fn symbol_from_source_file(
+    pub fn analyse_source_file(
         db: &'db dyn VScriptDatabase,
         file: File,
         node: &SourceFile,
@@ -387,8 +375,7 @@ impl<'db> Analyser<'db> {
             pending_signature_checks: Vec::new(),
             range_to_type: FxHashMap::default(),
             range_to_symbol: FxHashMap::default(),
-            doc_to_symbol: FxHashMap::default(),
-            symbol_to_ranges: FxHashMap::default(),
+            references: FxHashMap::default(),
             diagnostics: Vec::new(),
             extensions: FxHashMap::default(),
         };
@@ -407,9 +394,7 @@ impl<'db> Analyser<'db> {
             }
         }
 
-        for stmt in node.statements() {
-            this.analyse_stmt(&mut env, &stmt);
-        }
+        this.analyse_stmts(&mut env, node.statements());
 
         assert_eq!(this.arena[this.scope].parent, None);
 
@@ -449,8 +434,6 @@ impl<'db> Analyser<'db> {
             this.unused_variables_diagnostics();
         }
 
-        this.deprecated_diagnostics();
-
         Analysis {
             typed_imports: this.typed_imports,
             arena: this.arena,
@@ -459,8 +442,7 @@ impl<'db> Analyser<'db> {
             source_table,
             range_to_type: this.range_to_type,
             range_to_symbol: this.range_to_symbol,
-            doc_to_symbol: this.doc_to_symbol,
-            symbol_to_ranges: this.symbol_to_ranges,
+            references: this.references,
             diagnostics: this.diagnostics,
             extensions: this.extensions,
         }
@@ -485,37 +467,25 @@ impl<'db> Analyser<'db> {
             .expect("Functions that are stored by Idx should have an implementation")
     }
 
-    fn new_reference(&mut self, range: TextRange, id: SymbolId) {
+    fn new_reference(&mut self, ty: ReferenceType, range: TextRange, id: SymbolId) {
         self.range_to_symbol.insert(range, id);
-        self.symbol_to_ranges
+
+        let symbol = self.get(id);
+        if symbol.flags.intersects(SymbolFlags::DEPRECATED) {
+            self.diagnostics.push(Diagnostic {
+                message: format!("'{}' is deprecated", symbol.name),
+                range,
+                severity: DiagnosticSeverity::Deprecated,
+            });
+        }
+
+        let tuple = (ty, range);
+        self.references
             .entry(id)
             .and_modify(|list| {
-                list.insert(range);
+                list.push(tuple);
             })
-            .or_insert_with(|| FxHashSet::from_iter([range]));
-    }
-
-    fn condition_symbol(&self, expr: &Expr) -> Option<SymbolId> {
-        match expr {
-            Expr::Name(name) => self.symbol_at(name.identifier()?.text_range()),
-            Expr::RootAccess(access) => self.symbol_at(get_name(access)?.0),
-            Expr::MemberAccess(access) => self.symbol_at(get_name(&access.member_part()?)?.0),
-            Expr::ElementAccess(access) => {
-                let Expr::Literal(lit) = access.index()?.expression()? else {
-                    return None;
-                };
-                let (kind, token) = lit.token()?;
-                if !matches!(
-                    kind,
-                    LiteralExpressionKind::String | LiteralExpressionKind::VerbatimString
-                ) {
-                    return None;
-                }
-                self.symbol_at(token_name_range(&token))
-            }
-            Expr::Parenthesised(e) => self.condition_symbol(&e.inner()?),
-            _ => None,
-        }
+            .or_insert_with(|| vec![tuple]);
     }
 
     fn symbol(&mut self, env: &mut Env, symbol: Symbol) -> SymbolId {
@@ -546,7 +516,7 @@ impl<'db> Analyser<'db> {
             function.symbol = Some(id);
         }
 
-        self.new_reference(name_range, id);
+        self.new_reference(ReferenceType::Declaration, name_range, id);
         env.narrowed.insert(id, self.get(id).ty.clone());
         id
     }
@@ -574,9 +544,7 @@ impl<'db> Analyser<'db> {
         symbol.flags |= info.flags;
         symbol.description = info.description;
 
-        let id = self.symbol(env, symbol);
-        self.doc_to_symbol.insert(info.range, id);
-        id
+        self.symbol(env, symbol)
     }
 
     fn assign_symbol(&mut self, env: &mut Env, symbol_id: SymbolId, new: &TypeWithRange) {
@@ -936,7 +904,11 @@ impl<'db> Analyser<'db> {
                 };
 
                 for symbol in self.type_to_symbols(&typ) {
-                    self.new_reference(name.syntax().text_range(), symbol);
+                    self.new_reference(
+                        ReferenceType::Declaration,
+                        name.syntax().text_range(),
+                        symbol,
+                    );
                 }
 
                 typ
@@ -1403,7 +1375,7 @@ impl<'db> Analyser<'db> {
             });
 
         if let Some(scope) = scope {
-            scope.exceptions.push(throw.0);
+            scope.exception_ty = scope.exception_ty.merge(&throw.0);
             scope.throws.push(env.clone());
             // Do not add exceptions to the function if it's inside `try` block
             return;
@@ -2380,12 +2352,11 @@ impl<'db> Analyser<'db> {
                 if let Some(id) =
                     self.find_member_id(TableOrClass::Class(id), "constructor", range.start())
                 {
-                    self.symbol_to_ranges
-                        .entry(id)
-                        .and_modify(|list| {
-                            list.insert(range);
-                        })
-                        .or_insert_with(|| FxHashSet::from_iter([range]));
+                    let old = self.range_to_symbol.get(&range).copied();
+                    self.new_reference(ReferenceType::Read, range, id);
+                    if let Some(old) = old {
+                        self.range_to_symbol.insert(range, old);
+                    }
 
                     self.callable(
                         env,
@@ -2539,10 +2510,7 @@ impl<'db> Analyser<'db> {
     ) -> SymbolDocInfo {
         let range = doc.syntax().text_range();
 
-        let mut info = SymbolDocInfo {
-            range,
-            ..Default::default()
-        };
+        let mut info = SymbolDocInfo::default();
 
         if let Some(desc) = doc.full_description() {
             info.description = Some(desc);
@@ -2734,7 +2702,11 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        self.new_reference(param_name.text_range(), param_id);
+        self.new_reference(
+            ReferenceType::Declaration,
+            param_name.text_range(),
+            param_id,
+        );
 
         if let Some(param) = self.get_mut(param_id)
             && let Some(desc) = tag.description()
@@ -2984,8 +2956,8 @@ impl<'db> Analyser<'db> {
             self.imp_mut(idx).flags |= FunctionFlags::STALE;
         }
 
-        self.symbol_to_ranges.retain(|_, ranges| {
-            ranges.retain(|r| !range.contains_range(*r));
+        self.references.retain(|_, ranges| {
+            ranges.retain(|(_, r)| !range.contains_range(*r));
             !ranges.is_empty()
         });
         self.diagnostics.retain(|d| !range.contains_range(d.range));
@@ -3641,26 +3613,6 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_stmt(&mut self, env: &mut Env, stmt: &Stmt) {
-        if !env.reachable && !matches!(stmt, Stmt::Empty(_)) {
-            // match self.db.config().unreachable_code {
-            //     UnreachableCode::Off => {}
-            //     UnreachableCode::Hint => {
-            self.diagnostics.push(Diagnostic {
-                message: "Unreachable statement detected".to_owned(),
-                range: stmt.syntax().text_range(),
-                severity: DiagnosticSeverity::UnnecessaryHint,
-            });
-            //     }
-            //     UnreachableCode::Warn => {
-            //         self.diagnostics.push(Diagnostic {
-            //             message: "Unreachable statement detected".to_owned(),
-            //             range: stmt.syntax().text_range(),
-            //             severity: DiagnosticSeverity::UnnecessaryWarn,
-            //         });
-            //     }
-            // }
-        }
-
         match stmt {
             Stmt::LocalVariable(stmt) => self.analyse_local_statement(env, stmt),
             Stmt::LocalFunction(stmt) => self.analyse_local_function(env, stmt),
@@ -3687,9 +3639,10 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_local_statement(&mut self, env: &mut Env, s: &LocalVariableDeclaration) {
-        let stmt_doc = s.doc();
-        for decl in s.declarations() {
-            let doc = decl.doc().or_else(|| stmt_doc.clone());
+        for (index, decl) in s.declarations().enumerate() {
+            let doc = decl
+                .doc()
+                .or_else(|| if index == 0 { s.doc() } else { None });
             let init_ty = decl
                 .initialiser()
                 .and_then(|i| i.expression())
@@ -3767,11 +3720,36 @@ impl<'db> Analyser<'db> {
         insert_symbol(&mut self.current_scope().locals, name, id);
     }
 
-    fn analyse_block(&mut self, env: &mut Env, stmt: &BlockStatement) {
-        self.enter_scope(stmt.syntax().text_range());
-        for stmt in stmt.statements() {
+    fn analyse_stmts(&mut self, env: &mut Env, stmts: AstChildren<Stmt>) {
+        let mut reported = false;
+        for stmt in stmts {
+            if !env.reachable && !matches!(stmt, Stmt::Empty(_)) {
+                match self.db.config().unreachable_code {
+                    UnreachableCode::Hint => {
+                        self.diagnostics.push(Diagnostic {
+                            message: "Unreachable statement detected".to_owned(),
+                            range: stmt.syntax().text_range(),
+                            severity: DiagnosticSeverity::UnnecessaryHint,
+                        });
+                    }
+                    UnreachableCode::Warn if !reported => {
+                        reported = true;
+                        self.diagnostics.push(Diagnostic {
+                            message: "Unreachable statement detected".to_owned(),
+                            range: stmt.syntax().text_range(),
+                            severity: DiagnosticSeverity::UnnecessaryWarn,
+                        });
+                    }
+                    _ => {}
+                }
+            }
             self.analyse_stmt(env, &stmt);
         }
+    }
+
+    fn analyse_block(&mut self, env: &mut Env, stmt: &BlockStatement) {
+        self.enter_scope(stmt.syntax().text_range());
+        self.analyse_stmts(env, stmt.statements());
         self.exit_scope();
     }
 
@@ -3874,7 +3852,7 @@ impl<'db> Analyser<'db> {
         };
 
         let mut typ = TypeWithRange(self.symbol_value(env, symbol_id), range);
-        self.new_reference(range, symbol_id);
+        self.new_reference(ReferenceType::Read, range, symbol_id);
 
         for segment in parts {
             let arguments = [
@@ -3898,7 +3876,7 @@ impl<'db> Analyser<'db> {
                 .copied()?;
 
             typ = TypeWithRange(self.symbol_value(env, id), range);
-            self.new_reference(range, id);
+            self.new_reference(ReferenceType::Read, range, id);
         }
 
         let range = name.name()?.identifier()?.text_range();
@@ -4465,7 +4443,7 @@ impl<'db> Analyser<'db> {
 
         for clause in s.clauses() {
             let mut e = entry.clone();
-            let body: Vec<Stmt>;
+            let body;
             match &clause {
                 SwitchClause::Case(c) => {
                     if let Some(t) = c.test() {
@@ -4474,17 +4452,15 @@ impl<'db> Analyser<'db> {
                             self.narrow_equality(&mut e, d, &t, true);
                         }
                     }
-                    body = c.body().collect();
+                    body = c.body();
                 }
                 SwitchClause::Default(d) => {
                     has_default = true;
-                    body = d.body().collect();
+                    body = d.body();
                 }
             }
             let mut e = self.join(e, fall);
-            for st in &body {
-                self.analyse_stmt(&mut e, st);
-            }
+            self.analyse_stmts(&mut e, body);
             fall = e;
         }
 
@@ -4507,7 +4483,10 @@ impl<'db> Analyser<'db> {
         if let Some(b) = s.body() {
             self.analyse_stmt(env, &b);
         }
-        let TryScope { throws, exceptions } = self.exit_try_scope();
+        let TryScope {
+            throws,
+            exception_ty,
+        } = self.exit_try_scope();
 
         let Some(cc) = s.catch_clause() else {
             return;
@@ -4521,19 +4500,18 @@ impl<'db> Analyser<'db> {
         if let Some(binding) = cc.binding()
             && let Some((name_range, name)) = get_name(&binding)
         {
-            let ty = Type::aggregate(&exceptions);
             let symbol = Symbol {
                 name: name.clone(),
                 name_range,
                 node: SyntaxNodePtr::new(binding.syntax()),
                 kind: SymbolKind::Local(LocalKind::Exception),
-                ty: ty.clone(),
+                ty: exception_ty.clone(),
                 description: None,
                 flags: SymbolFlags::empty(),
             };
 
             let id = if let Some(doc) = binding.doc() {
-                let ty = TypeWithRange(ty, binding.syntax().text_range());
+                let ty = TypeWithRange(exception_ty, binding.syntax().text_range());
                 self.symbol_with_comment(
                     env,
                     symbol,
@@ -5014,7 +4992,7 @@ impl<'db> Analyser<'db> {
             return Type::ANY;
         };
 
-        self.new_reference(ident.text_range(), id);
+        self.new_reference(ReferenceType::Read, ident.text_range(), id);
         let ty = self.symbol_value(env, id);
         if matches!(ty, Type::Enum(_))
             && expr
@@ -5054,7 +5032,7 @@ impl<'db> Analyser<'db> {
             return Type::ANY;
         };
 
-        self.new_reference(name_range, id);
+        self.new_reference(ReferenceType::Read, name_range, id);
         self.symbol_value(env, id)
     }
 
@@ -5109,7 +5087,7 @@ impl<'db> Analyser<'db> {
             self.no_member_error(&ot, &name, expr.syntax().text_range());
             return Type::ANY;
         };
-        self.new_reference(name_range, id);
+        self.new_reference(ReferenceType::Read, name_range, id);
         self.symbol_value(env, id)
     }
 
@@ -5149,7 +5127,7 @@ impl<'db> Analyser<'db> {
                 };
 
                 if let Some(range) = name_range {
-                    self.new_reference(range, id);
+                    self.new_reference(ReferenceType::Read, range, id);
                 }
                 self.symbol_value(env, id)
             }
@@ -5701,7 +5679,7 @@ impl<'db> Analyser<'db> {
                         self.add_member_to_type(&ty, &name, id);
                     }
                 } else {
-                    self.new_reference(name_range, symbol_id);
+                    self.new_reference(ReferenceType::Declaration, name_range, symbol_id);
                     // Parent is only None for locals and consts
                     // ```
                     // local a = 2
@@ -5810,7 +5788,7 @@ impl<'db> Analyser<'db> {
                 expr_range,
                 name_range,
             } => {
-                self.new_reference(name_range, symbol_id);
+                self.new_reference(ReferenceType::Assignment, name_range, symbol_id);
                 if self.get(symbol_id).flags.intersects(SymbolFlags::CONST) {
                     let name = &self.get(symbol_id).name;
                     self.diagnostics.push(Diagnostic {
@@ -6125,7 +6103,7 @@ impl<'db> Analyser<'db> {
                 expr_range,
                 name_range,
             }) => {
-                self.new_reference(name_range, symbol_id);
+                self.new_reference(ReferenceType::Assignment, name_range, symbol_id);
                 let Some(ty) = self.arithmetic(
                     env,
                     &TypeWithRange(self.symbol_value(env, symbol_id), name_range),
@@ -6430,7 +6408,7 @@ impl<'db> Analyser<'db> {
                 expr_range,
                 name_range,
             } => {
-                self.new_reference(name_range, symbol_id);
+                self.new_reference(ReferenceType::Assignment, name_range, symbol_id);
                 if let Some(parent) = parent {
                     let delete_operand = TypeWithRange(parent, expr_range);
                     let index = TypeWithRange(Type::STRING, name_range);
@@ -6758,62 +6736,41 @@ impl<'db> Analyser<'db> {
     }
 
     fn unused_variables_diagnostics(&mut self) {
-        for (id, references) in &self.symbol_to_ranges {
-            if references.len() > 1 {
+        for (id, references) in &self.references {
+            if references.iter().any(|&(ty, _)| ty == ReferenceType::Read) {
                 continue;
             }
 
             let symbol = self.get(*id);
-            if symbol.name.starts_with('_') {
+            if self.get(*id).name.starts_with('_') {
                 continue;
             }
 
-            self.diagnostics.push(Diagnostic {
-                message: match symbol.kind {
-                    SymbolKind::Local(LocalKind::Function | LocalKind::Variable) => {
-                        format!("Unused local variable '{}'. Prepend the name with '_' if it cannot be removed", symbol.name)
-                    }
-                    SymbolKind::Local(LocalKind::Parameter) => {
-                        format!(
-                            "Unused parameter '{}'. Prepend the name with '_' if it cannot be removed",
-                            symbol.name
-                        )
-                    }
-                    // SymbolKind::Local(LocalKind::VariedArgs) => {
-                    //     "Unused variable arguments".to_owned()
-                    // }
-                    _ => continue
-                },
-                range: symbol.name_range,
-                severity: if self.db.config().unused_variables == UnusedVariables::Hint {
-                    DiagnosticSeverity::UnnecessaryHint
-                } else {
-                    DiagnosticSeverity::UnnecessaryWarn
-                },
-            });
-        }
-    }
+            let message = match symbol.kind {
+                SymbolKind::Local(LocalKind::Function | LocalKind::Variable) => {
+                    format!(
+                        "Local variable '{}' is never read. Prepend the name with '_' if it cannot be removed",
+                        symbol.name
+                    )
+                }
+                SymbolKind::Local(LocalKind::Parameter) => {
+                    format!(
+                        "Parameter '{}' is never read. Prepend the name with '_' if it cannot be removed",
+                        symbol.name
+                    )
+                }
+                _ => continue,
+            };
 
-    fn deprecated_diagnostics(&mut self) {
-        for (id, references) in &self.symbol_to_ranges {
-            let symbol = self.get(*id);
-            if !symbol.flags.intersects(SymbolFlags::DEPRECATED) {
-                continue;
-            }
-
-            let message = format!("'{}' is deprecated", symbol.name);
-
-            let mut references = references.iter().copied();
-            // Skip the definition
-            if id.file() == self.file() {
-                references.next();
-            }
-
-            for reference in references {
+            for &(_, range) in references {
                 self.diagnostics.push(Diagnostic {
                     message: message.clone(),
-                    range: reference,
-                    severity: DiagnosticSeverity::Deprecated,
+                    range,
+                    severity: if self.db.config().unused_variables == UnusedVariables::Hint {
+                        DiagnosticSeverity::UnnecessaryHint
+                    } else {
+                        DiagnosticSeverity::UnnecessaryWarn
+                    },
                 });
             }
         }
@@ -6838,13 +6795,17 @@ fn parent_doc(node: &SyntaxNode) -> Option<DocComment> {
 
     // Initially wrapped in 'Initialiser' node
     let parent = parent.parent()?;
-    let init = VariableDeclaration::cast(parent.clone())?;
-
     // local
     // /** ... */
     // a = function() {}
-    init.doc().or_else(||
-                    // /** ... */
-                    // local a = function() {}
-                    LocalVariableDeclaration::cast(parent.parent()?)?.doc())
+    let init = VariableDeclaration::cast(parent.clone())?;
+
+    init.doc().or_else(|| {
+        let local = LocalVariableDeclaration::cast(parent.parent()?)?;
+        if local.declarations().next() != Some(init) {
+            return None;
+        }
+
+        local.doc()
+    })
 }

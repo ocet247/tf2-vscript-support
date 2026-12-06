@@ -102,7 +102,7 @@ impl Analyser<'_> {
             _ => return,
         };
 
-        let Some(id) = self.condition_symbol(other) else {
+        let Some(id) = self.symbol_of_expr(other) else {
             return;
         };
 
@@ -136,7 +136,7 @@ impl Analyser<'_> {
             _ => return,
         };
 
-        let Some(id) = self.condition_symbol(&operand) else {
+        let Some(id) = self.symbol_of_expr(&operand) else {
             return;
         };
 
@@ -170,7 +170,7 @@ impl Analyser<'_> {
         let (Some(lhs), Some(rhs)) = (expr.lhs(), expr.rhs()) else {
             return;
         };
-        let Some(id) = self.condition_symbol(&lhs) else {
+        let Some(id) = self.symbol_of_expr(&lhs) else {
             return;
         };
 
@@ -186,7 +186,7 @@ impl Analyser<'_> {
     }
 
     fn narrow_truthy(&self, env: &mut Env, expr: &Expr, truthy: bool) {
-        let Some(id) = self.condition_symbol(expr) else {
+        let Some(id) = self.symbol_of_expr(expr) else {
             return;
         };
         let current = self.symbol_value(env, id);

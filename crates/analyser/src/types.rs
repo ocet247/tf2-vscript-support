@@ -331,16 +331,6 @@ impl HasTypeFlags for Type {
 }
 
 impl Type {
-    pub(crate) fn aggregate(collection: &[Self]) -> Self {
-        let mut iter = collection.iter();
-
-        let Some(first) = iter.next() else {
-            return Self::ANY;
-        };
-
-        iter.fold(first.clone(), |acc, ty| acc.merge(ty))
-    }
-
     #[must_use]
     pub fn primitives(&self) -> &[Primitive] {
         match self {

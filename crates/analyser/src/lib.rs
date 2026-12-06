@@ -16,8 +16,14 @@ use std::{collections::hash_map::Entry, fmt::Write as _};
 use ::db::File;
 use la_arena::Idx;
 use phf::phf_set;
-use rustc_hash::{FxHashMap, FxHashSet};
-use sq_3_parser::{AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize, ast};
+use rustc_hash::FxHashMap;
+use sq_3_parser::{
+    AstNode, SyntaxKind, SyntaxToken, TextRange, TextSize,
+    ast::{
+        self, DocComment, Expr, ExpressionWrapper, HasDoc, HasName, LiteralExpressionKind,
+        MemberName,
+    },
+};
 
 use crate::{
     arena::{ClassId, EnumId, SourceArena, TableId},
@@ -156,6 +162,13 @@ impl TypeFormatFlags {
         .union(Self::FUNCTION_SIGNATURE);
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReferenceType {
+    Declaration,
+    Assignment,
+    Read,
+}
+
 #[must_use]
 pub fn can_use_identifier(name: &str) -> bool {
     static HARD_KEYWORDS: phf::Set<&'static str> = phf::phf_set! {
@@ -213,8 +226,7 @@ pub trait Analysable {
     fn const_table(&self) -> TableId;
     fn range_to_type(&self) -> &FxHashMap<TextRange, Type>;
     fn range_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
-    fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId>;
-    fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>>;
+    fn references(&self) -> &FxHashMap<SymbolId, Vec<(ReferenceType, TextRange)>>;
     fn diagnostics(&self) -> &[Diagnostic];
     fn extensions(&self) -> &FxHashMap<TableOrClass, SymbolTable>;
 
@@ -806,6 +818,40 @@ pub trait Analysable {
         self.range_to_symbol().get(&range).copied()
     }
 
+    fn symbol_of_expr(&self, expr: &Expr) -> Option<SymbolId> {
+        match expr {
+            Expr::Name(name) => self.symbol_at(name.identifier()?.text_range()),
+            Expr::RootAccess(access) => self.symbol_at(get_name(access)?.0),
+            Expr::MemberAccess(access) => self.symbol_at(get_name(&access.member_part()?)?.0),
+            Expr::ElementAccess(access) => {
+                let Expr::Literal(lit) = access.index()?.expression()? else {
+                    return None;
+                };
+                let (kind, token) = lit.token()?;
+                if !matches!(
+                    kind,
+                    LiteralExpressionKind::String | LiteralExpressionKind::VerbatimString
+                ) {
+                    return None;
+                }
+                self.symbol_at(token_name_range(&token))
+            }
+            Expr::Parenthesised(e) => self.symbol_of_expr(&e.inner()?),
+            _ => None,
+        }
+    }
+
+    fn symbol_of_member_name(&self, name: &MemberName) -> Option<SymbolId> {
+        match name {
+            MemberName::Identifier(n) => self.symbol_at(n.name()?.identifier()?.text_range()),
+            MemberName::String(n) => self.symbol_at(token_name_range(&n.token()?.1)),
+            MemberName::Computed(n) => match n.expression()? {
+                Expr::Literal(lit) => self.symbol_at(token_name_range(&lit.token()?.1)),
+                _ => None,
+            },
+        }
+    }
+
     fn type_at(&self, text_range: TextRange) -> Option<Type> {
         self.range_to_type().get(&text_range).cloned()
     }
@@ -1197,11 +1243,79 @@ pub trait Analysable {
             .join(", ")
     }
 
-    fn materialise_function_as_expression(&self, id: FunctionId) -> String {
-        let params = self.materialise_function_params(id);
+    fn doc_to_symbol(&self, doc: &DocComment) -> Option<SymbolId> {
+        let node = doc.syntax().parent()?;
 
-        format!("function({params}) {{\n}}")
+        if let Some(n) = ast::VariableDeclaration::cast(node.clone()) {
+            let name = n.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(n) = ast::LocalFunctionDeclaration::cast(node.clone()) {
+            let name = n.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(n) = ast::ConstStatement::cast(node.clone()) {
+            let name = n.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(n) = ast::EnumStatement::cast(node.clone()) {
+            let name = n.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(stmt) = ast::LocalVariableDeclaration::cast(node.clone()) {
+            let first_decl = stmt.declarations().next()?;
+
+            if first_decl.doc().is_some() {
+                return None;
+            }
+
+            let name = first_decl.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(stmt) = ast::FunctionStatement::cast(node.clone()) {
+            let name = stmt.name().and_then(|q| q.name())?;
+
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(stmt) = ast::ClassStatement::cast(node.clone()) {
+            let name = stmt.name()?;
+            return self.symbol_of_expr(&name);
+        }
+
+        if let Some(stmt) = ast::Property::cast(node.clone()) {
+            let name = stmt.name()?;
+            return self.symbol_of_member_name(&name);
+        }
+
+        if let Some(stmt) = ast::Method::cast(node.clone()) {
+            let name = stmt.name()?;
+            return self.symbol_at(name.syntax().text_range());
+        }
+
+        if let Some(c) = ast::Constructor::cast(node.clone()) {
+            let name = c.constructor_keyword()?;
+            return self.symbol_at(name.text_range());
+        }
+
+        if let Some(bin) = ast::BinaryExpression::cast(node) {
+            let lhs = bin.lhs()?;
+            return self.symbol_of_expr(&lhs);
+        }
+
+        None
     }
+}
+
+fn get_name<T: HasName>(node: &T) -> Option<(TextRange, Box<str>)> {
+    let name = node.name()?;
+    let token = name.identifier()?;
+    Some((token.text_range(), token.text().into()))
 }
 
 #[must_use]
@@ -1295,12 +1409,8 @@ impl Analysable for AnalysisHost<'_> {
         &self.analysis().range_to_symbol
     }
 
-    fn doc_to_symbol(&self) -> &FxHashMap<TextRange, SymbolId> {
-        &self.analysis().doc_to_symbol
-    }
-
-    fn symbol_to_ranges(&self) -> &FxHashMap<SymbolId, FxHashSet<TextRange>> {
-        &self.analysis().symbol_to_ranges
+    fn references(&self) -> &FxHashMap<SymbolId, Vec<(ReferenceType, TextRange)>> {
+        &self.analysis().references
     }
 
     fn diagnostics(&self) -> &[Diagnostic] {
@@ -1324,8 +1434,7 @@ pub struct Analysis {
 
     range_to_type: FxHashMap<TextRange, Type>,
     range_to_symbol: FxHashMap<TextRange, SymbolId>,
-    doc_to_symbol: FxHashMap<TextRange, SymbolId>,
-    symbol_to_ranges: FxHashMap<SymbolId, FxHashSet<TextRange>>,
+    references: FxHashMap<SymbolId, Vec<(ReferenceType, TextRange)>>,
     diagnostics: Vec<Diagnostic>,
 }
 

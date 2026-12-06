@@ -29,13 +29,13 @@ pub fn handle_document_highlight<Db: VScriptDatabase>(
         return Ok(None);
     };
 
-    let Some(ranges) = host.symbol_to_ranges().get(&id) else {
+    let Some(ranges) = host.references().get(&id) else {
         return Ok(None);
     };
 
     ranges
         .iter()
-        .map(|&text_range| {
+        .map(|&(_, text_range)| {
             let range = positions::range(line_idx, text_range)
                 .ok_or_else(|| anyhow::format_err!("Couldn't convert text range to lsp range"))?;
             Ok(DocumentHighlight {

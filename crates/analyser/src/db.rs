@@ -653,7 +653,7 @@ pub fn analysis(db: &dyn VScriptDatabase, file: File) -> Analysis {
     let now = Instant::now();
     log::info!("Started source symbol");
     let p = parse(db, file);
-    let analysis = Analyser::symbol_from_source_file(db, file, &p.source_file());
+    let analysis = Analyser::analyse_source_file(db, file, &p.source_file());
     log::info!("Source symbol took {:?}", now.elapsed());
     analysis
 }
