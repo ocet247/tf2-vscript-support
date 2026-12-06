@@ -210,48 +210,24 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
                 .get_file(uri)
                 .ok_or_else(|| anyhow::format_err!("File not found in workspace"))?;
 
-            // let new_version = file.version(&session.db) + 1;
-            // if params.text_document.version != new_version {
-            //     return Err(anyhow::format_err!("Document versions are out of sync"));
-            // }
-
             let mut text = file.text(&session.db).clone();
-            let line_index = positions::line_index(&session.db, file);
-
-            let mut changes: Vec<_> = params
-                .content_changes
-                .into_iter()
-                .filter_map(|change| {
-                    let Some(range) = change.range else {
-                        text = change.text;
-                        return None;
-                    };
-                    let text_range = positions::text_range(line_index, range)?;
-                    let range: std::ops::Range<usize> = text_range.into();
-                    if range.end > text.len() {
-                        log::error!(
-                            "Invalid edit range {:?}, document length {}",
-                            range,
-                            text.len()
-                        );
-                        return None;
+            for change in params.content_changes {
+                match change.range {
+                    None => text = change.text,
+                    Some(range) => {
+                        let (Some(start), Some(end)) =
+                            (offset_of(&text, range.start), offset_of(&text, range.end))
+                        else {
+                            log::error!("Invalid edit range {range:?}");
+                            continue;
+                        };
+                        if start <= end {
+                            text.replace_range(start..end, &change.text);
+                        }
                     }
-
-                    Some((range, change.text))
-                })
-                .collect();
-
-            changes.sort_by_key(|(range, _)| range.start);
-            for (range, new_text) in changes.into_iter().rev() {
-                text.replace_range(range, &new_text);
+                }
             }
-
             file.set_text(&mut session.db).to(text);
-            // file.set_version(&mut session.db).to(new_version);
-            // for dep in dependents(db, db.workspace(), file) {
-            //     republish_diagnostics(dep);
-            // }
-
             Ok(())
         })
         .on_mut::<DidChangeConfiguration>(|session, params| {
@@ -367,4 +343,21 @@ fn extract_config(options: Option<&Value>) -> VScriptDbConfig {
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false),
     }
+}
+
+fn offset_of(text: &str, pos: lsp_types::Position) -> Option<usize> {
+    let mut line_start = 0;
+    for _ in 0..pos.line {
+        line_start += text[line_start..].find('\n')? + 1;
+    }
+    let rest = &text[line_start..];
+    let line = &rest[..rest.find('\n').unwrap_or(rest.len())];
+    let mut utf16 = 0u32;
+    for (i, ch) in line.char_indices() {
+        if utf16 >= pos.character {
+            return Some(line_start + i);
+        }
+        utf16 += ch.len_utf16() as u32;
+    }
+    Some(line_start + line.len())
 }
