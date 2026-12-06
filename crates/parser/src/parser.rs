@@ -71,10 +71,10 @@ enum MemberObject {
 impl Display for MemberObject {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let name = match self {
-            MemberObject::Table => "table",
-            MemberObject::Class => "class",
-            MemberObject::Enum => "enum",
-            MemberObject::PostCallInitialiser => "post-call initialiser",
+            Self::Table => "table",
+            Self::Class => "class",
+            Self::Enum => "enum",
+            Self::PostCallInitialiser => "post-call initialiser",
         };
         f.write_str(name)
     }
