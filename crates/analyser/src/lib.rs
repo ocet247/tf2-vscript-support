@@ -290,7 +290,7 @@ pub trait Analysable {
         while let Some(current_scope) = scope {
             let new = self.arena()[current_scope].locals.clone();
             for (name, ids) in new {
-                let entry = result.entry(name.clone());
+                let entry = result.entry(name);
                 let Entry::Vacant(entry) = entry else {
                     continue;
                 };
@@ -298,7 +298,7 @@ pub trait Analysable {
                 let mut last = None;
                 for id in ids {
                     let symbol = self.get(id);
-                    if symbol.name_range.end() >= offset {
+                    if symbol.node.text_range().end() >= offset {
                         break;
                     }
 
