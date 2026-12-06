@@ -4479,14 +4479,17 @@ impl<'db> Analyser<'db> {
 
     fn analyse_try(&mut self, env: &mut Env, s: &TryStatement) {
         let pre = env.clone();
-        self.enter_try_scope();
-        if let Some(b) = s.body() {
-            self.analyse_stmt(env, &b);
-        }
+
         let TryScope {
             throws,
             exception_ty,
-        } = self.exit_try_scope();
+        } = s.body().map_or_default(|b| {
+            self.enter_try_scope();
+            self.enter_scope(b.syntax().text_range());
+            self.analyse_stmt(env, &b);
+            self.exit_scope();
+            self.exit_try_scope()
+        });
 
         let Some(cc) = s.catch_clause() else {
             return;
