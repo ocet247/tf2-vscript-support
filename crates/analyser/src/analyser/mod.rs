@@ -6106,7 +6106,7 @@ impl<'db> Analyser<'db> {
                 expr_range,
                 name_range,
             }) => {
-                self.new_reference(ReferenceType::Assignment, name_range, symbol_id);
+                self.new_reference(ReferenceType::Read, name_range, symbol_id);
                 let Some(ty) = self.arithmetic(
                     env,
                     &TypeWithRange(self.symbol_value(env, symbol_id), name_range),
