@@ -26,7 +26,7 @@ use sq_3_parser::{
 };
 
 use crate::{
-    arena::{ArrayId, ClassId, EnumId, SourceArena, TableId},
+    arena::{ArrayId, ClassId, EnumId, GeneratorId, SourceArena, TableId},
     class::Inherits,
     db::{top_const_members, top_root_members, top_source_and_root_members, top_source_members},
     function::FunctionImpl,
@@ -145,27 +145,29 @@ pub enum FunctionMarkdown<'a> {
 struct Visiting {
     functions: Vec<FunctionId>,
     arrays: Vec<ArrayId>,
+    generators: Vec<GeneratorId>,
 }
 
 bitflags::bitflags! {
     #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
     pub struct TypeFormatFlags: u8 {
-        const INTEGER_LITERAL    = 1 << 0;
-        const FLOAT_LITERAL      = 1 << 1;
-        const BOOL_LITERAL       = 1 << 2;
-        const STRING_LITERAL     = 1 << 3;
-        const INSTANCE_NAME      = 1 << 4;
-        const ARRAY_ELEMENT_TYPE = 1 << 5;
-        const FUNCTION_SIGNATURE = 1 << 6;
+        const INTEGER_LITERAL      = 1 << 0;
+        const FLOAT_LITERAL        = 1 << 1;
+        const BOOL_LITERAL         = 1 << 2;
+        const STRING_LITERAL       = 1 << 3;
+        const INSTANCE_NAME        = 1 << 4;
+        const ARRAY_ELEMENT_TYPE   = 1 << 5;
+        const FUNCTION_SIGNATURE   = 1 << 6;
+        const GENERATOR_YIELD_TYPE = 1 << 7;
     }
 }
 
 impl TypeFormatFlags {
-    pub const NO_LITERALS_AND_FUNCTIONS: Self = Self::INSTANCE_NAME.union(Self::ARRAY_ELEMENT_TYPE);
-
-    pub const NO_LITERALS: Self = Self::INSTANCE_NAME
+    pub const NO_LITERALS_AND_FUNCTIONS: Self = Self::INSTANCE_NAME
         .union(Self::ARRAY_ELEMENT_TYPE)
-        .union(Self::FUNCTION_SIGNATURE);
+        .union(Self::GENERATOR_YIELD_TYPE);
+
+    pub const NO_LITERALS: Self = Self::NO_LITERALS_AND_FUNCTIONS.union(Self::FUNCTION_SIGNATURE);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,12 +927,27 @@ pub trait Analysable {
                 if expand.contains(TypeFormatFlags::FUNCTION_SIGNATURE)
                     && !visiting.functions.contains(id) =>
             {
-                self.function_markdown_inner(
-                    FunctionMarkdown::Anonymous,
-                    *id,
-                    &mut Visiting::default(),
-                )
-                .into_boxed_str()
+                self.function_markdown_inner(FunctionMarkdown::Anonymous, *id, visiting)
+                    .into_boxed_str()
+            }
+
+            Primitive::Generator(Some(id))
+                if expand.contains(TypeFormatFlags::GENERATOR_YIELD_TYPE)
+                    && !visiting.generators.contains(id) =>
+            {
+                let ty = &self.get(*id).ret;
+
+                if *ty == Type::ANY {
+                    return "generator".into();
+                }
+
+                visiting.generators.push(*id);
+                let s = format!(
+                    "generator<{}>",
+                    self.type_to_str_inner(ty, expand, visiting)
+                );
+                visiting.generators.pop();
+                s.into_boxed_str()
             }
             _ => primitive_to_str_generic(primitive).into(),
         }
@@ -950,7 +967,7 @@ pub trait Analysable {
         match typ {
             Type::Never => "never".into(),
             Type::Enum(_) => "enum".into(),
-            Type::Primitive(prim) => self.primitive_to_str(prim, expand),
+            Type::Primitive(prim) => self.primitive_to_str_inner(prim, expand, visiting),
             Type::Union(id) => id
                 .primitives
                 .iter()
