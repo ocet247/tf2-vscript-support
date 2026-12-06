@@ -281,9 +281,9 @@ impl<Db: salsa::Database + Clone + Send + RefUnwindSafe> Session<Db> {
     }
 
     fn req_complete(&mut self, response: lsp_server::Response) -> anyhow::Result<()> {
-        let id = response.id.clone();
-        if !self.req_queue.incoming.is_completed(&id) {
-            self.req_queue.incoming.complete(&id);
+        // Only the first response for an id goes out; late results for cancelled requests are dropped.
+        if self.req_queue.incoming.complete(&response.id).is_none() {
+            return Ok(());
         }
         Ok(self.connection.sender.send(Message::Response(response))?)
     }
