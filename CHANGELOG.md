@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.6]
+- Fix stack overflow caused by function to string unrolling
+- Improve function handling
+- Fix local variables using name range for boundaries rather than the declaration node range
+
 ## [3.6.5]
 - Improve arithmetic assignment operations handling
 
