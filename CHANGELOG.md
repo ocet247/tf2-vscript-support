@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.7]
+- Improve generator display
+- Fix stack overflow now for sure?
+- Properly yield generator yield type with returns in the body
+
 ## [3.6.6]
 - Fix stack overflow caused by function to string unrolling
 - Improve function handling
