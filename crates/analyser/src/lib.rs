@@ -26,7 +26,7 @@ use sq_3_parser::{
 };
 
 use crate::{
-    arena::{ClassId, EnumId, SourceArena, TableId},
+    arena::{ArrayId, ClassId, EnumId, SourceArena, TableId},
     class::Inherits,
     db::{top_const_members, top_root_members, top_source_and_root_members, top_source_members},
     function::FunctionImpl,
@@ -139,6 +139,12 @@ pub enum FunctionMarkdown<'a> {
     Full(&'a str),
     OnlyTypes,
     Anonymous,
+}
+
+#[derive(Default)]
+struct Visiting {
+    functions: Vec<FunctionId>,
+    arrays: Vec<ArrayId>,
 }
 
 bitflags::bitflags! {
@@ -857,6 +863,16 @@ pub trait Analysable {
     }
 
     fn primitive_to_str(&self, primitive: &Primitive, expand: TypeFormatFlags) -> Box<str> {
+        self.primitive_to_str_inner(primitive, expand, &mut Visiting::default())
+    }
+
+    #[allow(private_interfaces)]
+    fn primitive_to_str_inner(
+        &self,
+        primitive: &Primitive,
+        expand: TypeFormatFlags,
+        visiting: &mut Visiting,
+    ) -> Box<str> {
         match primitive {
             Primitive::Integer(val)
                 if let Some(v) = val.get()
@@ -889,27 +905,48 @@ pub trait Analysable {
                     .map_or_else(|| "instance".into(), |symbol| self.get(symbol).name.clone())
             }
 
-            Primitive::Array(Some(id)) if expand.contains(TypeFormatFlags::ARRAY_ELEMENT_TYPE) => {
+            Primitive::Array(Some(id))
+                if expand.contains(TypeFormatFlags::ARRAY_ELEMENT_TYPE)
+                    && !visiting.arrays.contains(id) =>
+            {
                 let ty = &self.get(*id).kind;
 
                 if *ty == Type::ANY {
                     return "array".into();
                 }
 
-                format!("[{}]", self.type_to_str(ty, expand)).into_boxed_str()
+                visiting.arrays.push(*id);
+                let s = format!("[{}]", self.type_to_str_inner(ty, expand, visiting));
+                visiting.arrays.pop();
+                s.into_boxed_str()
             }
 
             Primitive::Function(Some(id))
-                if expand.contains(TypeFormatFlags::FUNCTION_SIGNATURE) =>
+                if expand.contains(TypeFormatFlags::FUNCTION_SIGNATURE)
+                    && !visiting.functions.contains(id) =>
             {
-                self.function_markdown(FunctionMarkdown::Anonymous, *id)
-                    .into_boxed_str()
+                self.function_markdown_inner(
+                    FunctionMarkdown::Anonymous,
+                    *id,
+                    &mut Visiting::default(),
+                )
+                .into_boxed_str()
             }
             _ => primitive_to_str_generic(primitive).into(),
         }
     }
 
     fn type_to_str(&self, typ: &Type, expand: TypeFormatFlags) -> Box<str> {
+        self.type_to_str_inner(typ, expand, &mut Visiting::default())
+    }
+
+    #[allow(private_interfaces)]
+    fn type_to_str_inner(
+        &self,
+        typ: &Type,
+        expand: TypeFormatFlags,
+        visiting: &mut Visiting,
+    ) -> Box<str> {
         match typ {
             Type::Never => "never".into(),
             Type::Enum(_) => "enum".into(),
@@ -918,7 +955,7 @@ pub trait Analysable {
                 .primitives
                 .iter()
                 .filter(|prim| **prim != Primitive::Any)
-                .map(|p| self.primitive_to_str(p, expand))
+                .map(|p| self.primitive_to_str_inner(p, expand, visiting))
                 .collect::<Vec<_>>()
                 .join("|")
                 .into_boxed_str(),
@@ -1076,7 +1113,18 @@ pub trait Analysable {
 
     #[must_use]
     fn function_markdown(&self, kind: FunctionMarkdown, id: FunctionId) -> String {
+        self.function_markdown_inner(kind, id, &mut Visiting::default())
+    }
+
+    #[allow(private_interfaces)]
+    fn function_markdown_inner(
+        &self,
+        kind: FunctionMarkdown,
+        id: FunctionId,
+        visiting: &mut Visiting,
+    ) -> String {
         let func = self.get(id);
+        visiting.functions.push(id);
         let mut label = match kind {
             FunctionMarkdown::Full(name) => format!("function {name}("),
             FunctionMarkdown::Anonymous | FunctionMarkdown::OnlyTypes => "@(".to_owned(),
@@ -1095,7 +1143,11 @@ pub trait Analysable {
             let param = self.get(param_id);
             match kind {
                 FunctionMarkdown::OnlyTypes => {
-                    label.push_str(&self.type_to_str(&param.ty, TypeFormatFlags::NO_LITERALS));
+                    label.push_str(&self.type_to_str_inner(
+                        &param.ty,
+                        TypeFormatFlags::NO_LITERALS,
+                        visiting,
+                    ));
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
                     label.push_str(&param.name);
@@ -1107,7 +1159,7 @@ pub trait Analysable {
                     let _ = write!(
                         label,
                         ": {}",
-                        self.type_to_str(&param.ty, TypeFormatFlags::NO_LITERALS)
+                        self.type_to_str_inner(&param.ty, TypeFormatFlags::NO_LITERALS, visiting)
                     );
                 }
             }
@@ -1122,9 +1174,11 @@ pub trait Analysable {
                     label.push_str("...");
                     let symbol = self.get(id);
                     if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
-                        label.push_str(
-                            &self.type_to_str(&self.get(*id).kind, TypeFormatFlags::NO_LITERALS),
-                        );
+                        label.push_str(&self.type_to_str_inner(
+                            &self.get(*id).kind,
+                            TypeFormatFlags::NO_LITERALS,
+                            visiting,
+                        ));
                     }
                 }
                 FunctionMarkdown::Anonymous | FunctionMarkdown::Full(_) => {
@@ -1136,7 +1190,7 @@ pub trait Analysable {
                         let _ = write!(
                             label,
                             ": {}",
-                            self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                            self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
                         );
                     }
                 }
@@ -1155,7 +1209,7 @@ pub trait Analysable {
                     let _ = write!(
                         label,
                         " -> {}",
-                        self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                        self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
                     );
                 }
             }
@@ -1163,10 +1217,11 @@ pub trait Analysable {
                 let _ = write!(
                     label,
                     " ~> {}",
-                    self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                    self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
                 );
             }
         }
+        visiting.functions.pop();
 
         label
     }

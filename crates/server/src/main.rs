@@ -357,7 +357,7 @@ fn offset_of(text: &str, pos: lsp_types::Position) -> Option<usize> {
         if utf16 >= pos.character {
             return Some(line_start + i);
         }
-        utf16 += ch.len_utf16() as u32;
+        utf16 += u32::try_from(ch.len_utf16()).ok()?;
     }
     Some(line_start + line.len())
 }
