@@ -1,5 +1,8 @@
 # Changelog
 
+## [3.6.5]
+- Improve arithmetic assignment operations handling
+
 ## [3.6.4]
 - Improve unused variables diagnostic
 - Read unreachable statement config option properly again
