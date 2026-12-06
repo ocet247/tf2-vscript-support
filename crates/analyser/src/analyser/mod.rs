@@ -3430,7 +3430,7 @@ impl<'db> Analyser<'db> {
             .and_then(|(_, name)| table_suggestions(self.db, self.file).get(name).copied());
 
         let init_ty = property.value().map(|v| {
-            self.analyse_expr_inner(
+            self.analyse_expr_inner::<false>(
                 env,
                 &v,
                 Some(Type::Primitive(Primitive::Table(Some(id)))),
@@ -3489,7 +3489,7 @@ impl<'db> Analyser<'db> {
             .and_then(|(_, name)| class_suggestions(self.db, self.file).get(name).copied());
 
         let init_ty = property.value().map(|v| {
-            self.analyse_expr_inner(
+            self.analyse_expr_inner::<false>(
                 env,
                 &v,
                 Some(Type::Primitive(Primitive::Class(Some(id)))),
@@ -3569,7 +3569,7 @@ impl<'db> Analyser<'db> {
                 self.check_constant(&expr);
                 (
                     true,
-                    self.analyse_expr_inner(
+                    self.analyse_expr_inner::<false>(
                         env,
                         &expr,
                         Some(Type::Enum(EnumId::new(self.file, enum_idx))),
@@ -4022,7 +4022,7 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        self.analyse_expr(env, &expr);
+        self.analyse_expr_inner::<true>(env, &expr, None, None);
         self.check_no_discard(&expr);
     }
 
@@ -4702,10 +4702,10 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_expr(&mut self, env: &mut Env, expr: &Expr) -> TypeWithRange {
-        self.analyse_expr_inner(env, expr, None, None)
+        self.analyse_expr_inner::<false>(env, expr, None, None)
     }
 
-    fn analyse_expr_inner(
+    fn analyse_expr_inner<const IS_STATEMENT: bool>(
         &mut self,
         env: &mut Env,
         expr: &Expr,
@@ -4727,18 +4727,20 @@ impl<'db> Analyser<'db> {
             Expr::ElementAccess(expr) => self.analyse_element_access(env, expr),
             Expr::Call(expr) => self.analyse_call(env, expr),
             Expr::Clone(expr) => self.analyse_clone(env, expr),
-            Expr::Binary(expr) => self.analyse_binary(env, expr),
+            Expr::Binary(expr) => self.analyse_binary::<IS_STATEMENT>(env, expr),
             Expr::Conditional(expr) => self.analyse_conditional(env, expr),
             Expr::PrefixUnary(expr) => self.prefix_unary_expression(env, expr),
-            Expr::PrefixUpdate(expr) => self.prefix_update_expression(env, expr),
-            Expr::PostfixUpdate(expr) => self.postfix_update_expression(env, expr),
+            Expr::PrefixUpdate(expr) => self.prefix_update_expression::<IS_STATEMENT>(env, expr),
+            Expr::PostfixUpdate(expr) => self.postfix_update_expression::<IS_STATEMENT>(env, expr),
             Expr::Delete(expr) => self.analyse_delete(env, expr),
             Expr::TypeOf(expr) => self.analyse_type_of(env, expr),
             Expr::Resume(expr) => self.analyse_resume(env, expr),
             Expr::RawCall(expr) => self.analyse_raw_call(env, expr),
             Expr::File(_) => Type::STRING,
             Expr::Line(_) => Type::INTEGER,
-            Expr::Parenthesised(expr) => self.analyse_parenthesised(env, expr),
+            Expr::Parenthesised(expr) => {
+                self.analyse_parenthesised::<IS_STATEMENT>(env, expr, this, suggestion)
+            }
             Expr::Function(expr) => {
                 self.function_expression_with_expected(env, expr, this, function_suggestion())
             }
@@ -5491,7 +5493,11 @@ impl<'db> Analyser<'db> {
         }
     }
 
-    fn analyse_binary(&mut self, env: &mut Env, expr: &BinaryExpression) -> Type {
+    fn analyse_binary<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &BinaryExpression,
+    ) -> Type {
         let Some((operator, _)) = expr.operator() else {
             return Type::ANY;
         };
@@ -5540,7 +5546,7 @@ impl<'db> Analyser<'db> {
                 let right = expr.rhs().map(|r| self.analyse_expr(env, &r));
                 let left = expr.lhs().map(|l| self.assignment_lhs(env, &l));
 
-                self.arithmetic_assign_operator(
+                self.arithmetic_assign_operator::<IS_STATEMENT>(
                     env,
                     left,
                     right.unwrap_or_else(|| TypeWithRange(Type::ANY, expr.syntax().text_range())),
@@ -6081,7 +6087,7 @@ impl<'db> Analyser<'db> {
     }
 
     // This signature is so weird because it is also used by increment / decrement operators
-    fn arithmetic_assign_operator(
+    fn arithmetic_assign_operator<const IS_STATEMENT: bool>(
         &mut self,
         env: &mut Env,
         left: Option<AssignmentLeftHandSide>,
@@ -6106,7 +6112,15 @@ impl<'db> Analyser<'db> {
                 expr_range,
                 name_range,
             }) => {
-                self.new_reference(ReferenceType::Read, name_range, symbol_id);
+                self.new_reference(
+                    if IS_STATEMENT {
+                        ReferenceType::Assignment
+                    } else {
+                        ReferenceType::Read
+                    },
+                    name_range,
+                    symbol_id,
+                );
                 let Some(ty) = self.arithmetic(
                     env,
                     &TypeWithRange(self.symbol_value(env, symbol_id), name_range),
@@ -6268,24 +6282,36 @@ impl<'db> Analyser<'db> {
         Type::BOOL
     }
 
-    fn prefix_update_expression(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+    fn prefix_update_expression<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &PrefixUpdateExpression,
+    ) -> Type {
         let Some((operator, _)) = expr.operator() else {
             return Type::ANY;
         };
 
         match operator {
-            PrefixUpdateOperator::Increment => self.prefix_increment_operator(env, expr),
-            PrefixUpdateOperator::Decrement => self.prefix_decrement_operator(env, expr),
+            PrefixUpdateOperator::Increment => {
+                self.prefix_increment_operator::<IS_STATEMENT>(env, expr)
+            }
+            PrefixUpdateOperator::Decrement => {
+                self.prefix_decrement_operator::<IS_STATEMENT>(env, expr)
+            }
         }
     }
 
-    fn prefix_increment_operator(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+    fn prefix_increment_operator<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &PrefixUpdateExpression,
+    ) -> Type {
         let Some(operand) = expr.operand() else {
             return Type::ANY;
         };
 
         let operand = self.assignment_lhs(env, &operand);
-        self.arithmetic_assign_operator(
+        self.arithmetic_assign_operator::<IS_STATEMENT>(
             env,
             Some(operand),
             TypeWithRange(
@@ -6296,14 +6322,18 @@ impl<'db> Analyser<'db> {
         )
     }
 
-    fn prefix_decrement_operator(&mut self, env: &mut Env, expr: &PrefixUpdateExpression) -> Type {
+    fn prefix_decrement_operator<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &PrefixUpdateExpression,
+    ) -> Type {
         let Some(operand) = expr.operand() else {
             return Type::ANY;
         };
 
         let operand = self.assignment_lhs(env, &operand);
 
-        self.arithmetic_assign_operator(
+        self.arithmetic_assign_operator::<IS_STATEMENT>(
             env,
             Some(operand),
             TypeWithRange(
@@ -6314,18 +6344,26 @@ impl<'db> Analyser<'db> {
         )
     }
 
-    fn postfix_update_expression(&mut self, env: &mut Env, expr: &PostfixUpdateExpression) -> Type {
+    fn postfix_update_expression<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &PostfixUpdateExpression,
+    ) -> Type {
         let Some((operator, _)) = expr.operator() else {
             return Type::ANY;
         };
 
         match operator {
-            PostfixUpdateOperator::Increment => self.postfix_increment_operator(env, expr),
-            PostfixUpdateOperator::Decrement => self.postfix_decrement_operator(env, expr),
+            PostfixUpdateOperator::Increment => {
+                self.postfix_increment_operator::<IS_STATEMENT>(env, expr)
+            }
+            PostfixUpdateOperator::Decrement => {
+                self.postfix_decrement_operator::<IS_STATEMENT>(env, expr)
+            }
         }
     }
 
-    fn postfix_increment_operator(
+    fn postfix_increment_operator<const IS_STATEMENT: bool>(
         &mut self,
         env: &mut Env,
         expr: &PostfixUpdateExpression,
@@ -6335,7 +6373,7 @@ impl<'db> Analyser<'db> {
         };
 
         let lhs = self.assignment_lhs(env, &operand);
-        self.arithmetic_assign_operator(
+        self.arithmetic_assign_operator::<IS_STATEMENT>(
             env,
             Some(lhs),
             TypeWithRange(
@@ -6348,7 +6386,7 @@ impl<'db> Analyser<'db> {
             .unwrap_or(Type::ANY)
     }
 
-    fn postfix_decrement_operator(
+    fn postfix_decrement_operator<const IS_STATEMENT: bool>(
         &mut self,
         env: &mut Env,
         expr: &PostfixUpdateExpression,
@@ -6358,7 +6396,7 @@ impl<'db> Analyser<'db> {
         };
 
         let lhs = self.assignment_lhs(env, &operand);
-        self.arithmetic_assign_operator(
+        self.arithmetic_assign_operator::<IS_STATEMENT>(
             env,
             Some(lhs),
             TypeWithRange(
@@ -6489,12 +6527,19 @@ impl<'db> Analyser<'db> {
             .unwrap_or(Type::ANY)
     }
 
-    fn analyse_parenthesised(&mut self, env: &mut Env, expr: &ParenthesisedExpression) -> Type {
+    fn analyse_parenthesised<const IS_STATEMENT: bool>(
+        &mut self,
+        env: &mut Env,
+        expr: &ParenthesisedExpression,
+        this: Option<Type>,
+        suggestion: Option<SymbolId>,
+    ) -> Type {
         let Some(expr) = expr.inner() else {
             return Type::ANY;
         };
 
-        self.analyse_expr(env, &expr).0
+        self.analyse_expr_inner::<IS_STATEMENT>(env, &expr, this, suggestion)
+            .0
     }
 
     fn function_expression_with_expected(
