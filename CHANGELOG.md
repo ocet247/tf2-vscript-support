@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.4]
+- Improve unused variables diagnostic
+- Read unreachable statement config option properly again
+- Fix `try` not creating a scope (it didn't in squirrel v2)
+
 ## [3.6.3]
 - Fix for purging wrong range and increment not being analysed
 - Improve member parsing recovery
