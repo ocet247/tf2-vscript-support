@@ -4590,19 +4590,30 @@ impl<'db> Analyser<'db> {
         //     return;
         // }
 
-        let ret = match &self.arena[function].back {
-            FunctionBack::Return(ret) => ret.clone(),
-            FunctionBack::Yield(_) => return,
-        };
+        match &self.arena[function].back {
+            FunctionBack::Return(ret) => {
+                let is_explicit = self
+                    .imp(function)
+                    .flags
+                    .intersects(FunctionFlags::RETURN_EXPLICIT);
 
-        let is_explicit = self
-            .imp(function)
-            .flags
-            .intersects(FunctionFlags::RETURN_EXPLICIT);
+                let new =
+                    self.update_type(&ret.clone(), is_explicit, &value, TypeCheckContext::Return);
 
-        let new = self.update_type(&ret, is_explicit, &value, TypeCheckContext::Return);
+                self.arena[function].back = FunctionBack::Return(new);
+            }
+            FunctionBack::Yield(ret) => {
+                let is_explicit = self
+                    .imp(function)
+                    .flags
+                    .intersects(FunctionFlags::YIELD_EXPLICIT);
 
-        self.arena[function].back = FunctionBack::Return(new);
+                let new =
+                    self.update_type(&ret.clone(), is_explicit, &value, TypeCheckContext::Yield);
+
+                self.arena[function].back = FunctionBack::Yield(new);
+            }
+        }
     }
 
     fn analyse_yield(&mut self, env: &mut Env, stmt: &YieldStatement) {
@@ -4633,21 +4644,15 @@ impl<'db> Analyser<'db> {
             .intersects(FunctionFlags::RETURN_EXPLICIT)
         {
             self.diagnostics.push(Diagnostic {
-                message: "Yielding while having explicit return value. \
-                    Turning function into a generator prevents the caller from retrieving any returned values".to_owned(),
+                message: "Yielding while having an explicit return value".to_owned(),
                 range: stmt.syntax().text_range(),
                 severity: DiagnosticSeverity::Warning,
             });
+            return;
         }
 
         let yields = match &self.arena[function].back {
-            // Yielding will always result in a generator, return values are ignored and return
-            // is only used as a stop sign for the generator
-            FunctionBack::Return(_) => {
-                self.arena[function].back = FunctionBack::Yield(value.0);
-                return;
-            }
-            FunctionBack::Yield(yields) => yields.clone(),
+            FunctionBack::Return(ty) | FunctionBack::Yield(ty) => ty.clone(),
         };
 
         let is_explicit = self
