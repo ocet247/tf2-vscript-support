@@ -1,7 +1,9 @@
 pub mod narrowing;
 
+use std::rc::Rc;
+
 use la_arena::Idx;
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashMap;
 use sq_3_parser::{
     AstChildren, AstNode, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken, TextRange, TextSize,
     ast::{
@@ -136,15 +138,21 @@ impl AssignmentLeftHandSide {
     }
 }
 
-struct DeferredFunctionTrace {
-    node: Box<dyn IsFunction>,
-    scope: ScopeId,
-    raw_param_types: Vec<Option<TypeWithRange>>,
+#[derive(Debug, PartialEq, Eq)]
+enum FunctionResolutionStatus {
+    Waiting,
+    CommentDone,
+    InProgress,
+    Done,
 }
 
-struct DeferredFunctionEntry {
+struct FunctionMetadata {
     idx: Idx<FunctionData>,
-    trace: DeferredFunctionTrace,
+    status: FunctionResolutionStatus,
+    body: Option<FunctionBody>,
+    doc: Option<DocComment>,
+    scope: ScopeId,
+    raw_param_types: Rc<[Option<TypeWithRange>]>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,18 +257,11 @@ pub struct Analyser<'db> {
 
     special_scopes: Vec<SpecialScope>,
 
-    /// Persists for the lifetime of the resolver - a function's trace gets checked
-    /// out (removed) while its body is being resolved and checked back in when done.
-    /// Never deleted, so a function can be re-resolved as many times as a call site
-    /// genuinely widens one of its parameters.
-    traces: FxHashMap<Idx<FunctionData>, DeferredFunctionTrace>,
-    /// Whether a function's @doc tags have been folded into its param types yet.
-    /// This must happen exactly once - see `resolve_deferred_function_entry`.
-    resolved_once: FxHashSet<Idx<FunctionData>>,
+    func_metadata: FxHashMap<TextRange, FunctionMetadata>,
+
     /// Insertion order, used only for the end-of-file backstop pass over functions
     /// that were never called from anywhere (dead code, or values only ever handed
     /// to an opaque native sink).
-    pending_functions: Vec<Idx<FunctionData>>,
     pending_signature_checks: Vec<(FunctionId, FunctionId, TextRange)>,
 
     range_to_type: FxHashMap<TextRange, Type>,
@@ -369,9 +370,7 @@ impl<'db> Analyser<'db> {
             source_table,
             const_table,
             root_table,
-            traces: FxHashMap::default(),
-            resolved_once: FxHashSet::default(),
-            pending_functions: Vec::new(),
+            func_metadata: FxHashMap::default(),
             pending_signature_checks: Vec::new(),
             range_to_type: FxHashMap::default(),
             range_to_symbol: FxHashMap::default(),
@@ -398,33 +397,27 @@ impl<'db> Analyser<'db> {
 
         assert_eq!(this.arena[this.scope].parent, None);
 
-        // Resolve remaining functions
         let offset = node.syntax().text_range().end() + TextSize::new(1);
-        let mut function_i = 0;
-
         loop {
-            while function_i < this.pending_functions.len()
-                && this
-                    .resolved_once
-                    .contains(&this.pending_functions[function_i])
-            {
-                function_i += 1;
+            let mut pending: Vec<TextRange> = this
+                .func_metadata
+                .iter()
+                .filter(|(_, m)| m.status != FunctionResolutionStatus::Done)
+                .map(|(range, _)| *range)
+                .collect();
+
+            if pending.is_empty() {
+                break;
             }
 
-            if function_i < this.pending_functions.len() {
-                let idx = this.pending_functions[function_i];
-                function_i += 1;
-                if let Some(trace) = this.traces.remove(&idx) {
-                    let entry = DeferredFunctionEntry { idx, trace };
-                    this.resolve_function_doc(&mut env, &entry, offset);
-                    this.resolve_deferred_function_entry(entry);
-                }
-                continue;
-            }
+            // HashMap order is arbitrary; keep diagnostics deterministic
+            pending.sort_by_key(|r| r.start());
 
-            break;
+            for range in pending {
+                this.ensure_function_doc(&mut env, range, offset);
+                this.resolve_function(range, false);
+            }
         }
-
         let checks = std::mem::take(&mut this.pending_signature_checks);
         for (expected, actual, range) in checks {
             this.check_function_signature(&env, expected, actual, range);
@@ -2214,6 +2207,20 @@ impl<'db> Analyser<'db> {
         }
     }
 
+    fn ensure_function_doc(&mut self, env: &mut Env, range: TextRange, offset: TextSize) {
+        let Some(m) = self.func_metadata.get_mut(&range) else {
+            return;
+        };
+        if m.status != FunctionResolutionStatus::Waiting {
+            return;
+        }
+        let Some(doc) = m.doc.clone() else { return };
+        m.status = FunctionResolutionStatus::CommentDone;
+        let (idx, raw) = (m.idx, m.raw_param_types.clone());
+
+        self.resolve_function_doc(env, idx, &doc, &raw, offset);
+    }
+
     fn callable_primitive(
         &mut self,
         env: &mut Env,
@@ -2228,19 +2235,9 @@ impl<'db> Analyser<'db> {
                 let Some(id) = id else {
                     return Some(Type::ANY);
                 };
-                let idx = id.idx();
-                let first_encounter = id.file() == self.file && !self.resolved_once.contains(&idx);
 
-                // Doc tags must be folded in exactly once — see the comment on
-                // `resolve_deferred_function_entry`.
-                let mut data = if first_encounter {
-                    self.deferred_entry(id)
-                } else {
-                    None
-                };
-
-                if let Some(ref d) = data {
-                    self.resolve_function_doc(env, d, range.end());
+                if let Some(range) = self.metadata_range(id) {
+                    self.ensure_function_doc(env, range, range.end());
                 }
 
                 let mut params_changed = false;
@@ -2300,12 +2297,6 @@ impl<'db> Analyser<'db> {
                     }
                 }
 
-                // Wasn't the first time, but this call just taught us something
-                // new about a parameter - go re-walk the body with it.
-                if data.is_none() && !first_encounter && params_changed {
-                    data = self.deferred_entry(id);
-                }
-
                 let least_params_required = match self.get(id).params_state {
                     ParamsState::NoDefault => self.get(id).params.len(),
                     ParamsState::Default(from) | ParamsState::VarArgs(from, _) => from,
@@ -2323,8 +2314,8 @@ impl<'db> Analyser<'db> {
                     });
                 }
 
-                if let Some(data) = data {
-                    self.resolve_deferred_function_entry(data);
+                if let Some(range) = self.metadata_range(id) {
+                    self.resolve_function(range, params_changed);
                 }
 
                 if let Some(throws) = self.get(id).throws.clone() {
@@ -2444,13 +2435,13 @@ impl<'db> Analyser<'db> {
                 None
             });
 
-        let range = match node.body() {
+        let range = match &node.body() {
             Some(FunctionBody::Expr(body)) => body.syntax().text_range(),
             Some(FunctionBody::Stmt(body)) => body.syntax().text_range(),
             None => TextRange::empty(node.syntax().text_range().end()),
         };
 
-        let idx = self.arena.alloc(FunctionData {
+        let data = FunctionData {
             imp: Some(FunctionImpl {
                 range,
                 node: SyntaxNodePtr::new(node.syntax()),
@@ -2458,20 +2449,35 @@ impl<'db> Analyser<'db> {
                 bindenv,
                 flags: FunctionFlags::default(),
             }),
+            back: if node.body().is_none() {
+                FunctionBack::Return(Type::ANY)
+            } else {
+                FunctionBack::UNRESOLVED
+            },
             ..Default::default()
-        });
+        };
+
+        let idx = if let Some(metadata) = self.func_metadata.get(&range) {
+            self.arena[metadata.idx] = data;
+            metadata.idx
+        } else {
+            self.arena.alloc(data)
+        };
 
         self.enter_function_scope(range, idx);
 
         let raw_param_types = node.parameter_list().map_or_default(|param_list| {
             self.collect_params(env, idx, param_list.parameters(), expected)
+                .into()
         });
 
-        self.pending_functions.push(idx);
-        self.traces.insert(
-            idx,
-            DeferredFunctionTrace {
-                node: Box::new(node.clone()),
+        self.func_metadata.insert(
+            range,
+            FunctionMetadata {
+                idx,
+                status: FunctionResolutionStatus::Waiting,
+                body: node.body(),
+                doc: function_doc(node),
                 scope: self.scope,
                 raw_param_types,
             },
@@ -2479,25 +2485,7 @@ impl<'db> Analyser<'db> {
 
         self.exit_scope();
 
-        if let Some(expected) = expected {
-            self.pending_signature_checks.push((
-                expected,
-                FunctionId::new(self.file, idx),
-                node.syntax().text_range(),
-            ));
-        }
-
         idx
-    }
-
-    fn deferred_entry(&mut self, id: FunctionId) -> Option<DeferredFunctionEntry> {
-        if id.file() != self.file {
-            return None;
-        }
-
-        let idx = id.idx();
-        let trace = self.traces.remove(&idx)?;
-        Some(DeferredFunctionEntry { idx, trace })
     }
 
     fn resolve_variable_doc(
@@ -2596,32 +2584,27 @@ impl<'db> Analyser<'db> {
     fn resolve_function_doc(
         &mut self,
         env: &mut Env,
-        entry: &DeferredFunctionEntry,
+        idx: Idx<FunctionData>,
+        doc: &DocComment,
+        raw_param_types: &[Option<TypeWithRange>],
         offset: TextSize,
     ) {
-        let Some(doc) = entry.trace.node.doc().or_else(|| {
-            let syntax = entry.trace.node.syntax();
-            if !matches!(
-                syntax.kind(),
-                SyntaxKind::FunctionExpression | SyntaxKind::LambdaExpression
-            ) {
-                return None;
-            }
-            parent_doc(syntax)
-        }) else {
-            return;
-        };
+        // if self.func_metadata[idx].status != FunctionResolutionStatus::No {
+        //     return;
+        // }
+
+        // self.func_metadata[idx].status = FunctionResolutionStatus::Comment;
 
         for tag in doc.tags() {
             match tag {
-                Tag::Return(tag) => self.return_tag(env, &tag, offset, entry.idx),
-                Tag::Param(tag) => self.param_tag(env, &tag, offset, entry),
-                Tag::Throw(tag) => self.throw_tag(env, &tag, offset, entry.idx),
-                Tag::Yield(tag) => self.yield_tag(env, &tag, offset, entry.idx),
-                Tag::VarArgs(tag) => self.var_args_tag(env, &tag, offset, entry.idx),
-                Tag::This(tag) => self.this_tag(env, &tag, offset, entry.idx),
-                Tag::Static(tag) => self.static_tag(&tag, entry.idx),
-                Tag::NoDiscard(tag) => self.no_discard_tag(&tag, entry.idx),
+                Tag::Return(tag) => self.return_tag(env, &tag, offset, idx),
+                Tag::Param(tag) => self.param_tag(env, &tag, offset, raw_param_types, idx),
+                Tag::Throw(tag) => self.throw_tag(env, &tag, offset, idx),
+                Tag::Yield(tag) => self.yield_tag(env, &tag, offset, idx),
+                Tag::VarArgs(tag) => self.var_args_tag(env, &tag, offset, idx),
+                Tag::This(tag) => self.this_tag(env, &tag, offset, idx),
+                Tag::Static(tag) => self.static_tag(&tag, idx),
+                Tag::NoDiscard(tag) => self.no_discard_tag(&tag, idx),
                 Tag::Var(tag) => self.var_tag(env, &tag),
                 _ => {}
             }
@@ -2679,7 +2662,8 @@ impl<'db> Analyser<'db> {
         env: &mut Env,
         tag: &ParamTag,
         offset: TextSize,
-        entry: &DeferredFunctionEntry,
+        raw_param_types: &[Option<TypeWithRange>],
+        idx: Idx<FunctionData>,
     ) {
         let Some(param_name) = tag.name().and_then(|n| n.identifier()) else {
             return;
@@ -2687,7 +2671,7 @@ impl<'db> Analyser<'db> {
 
         let text = param_name.text();
 
-        let Some((idx, &param_id)) = self.arena[entry.idx]
+        let Some((param_idx, &param_id)) = self.arena[idx]
             .params
             .iter()
             .enumerate()
@@ -2724,8 +2708,8 @@ impl<'db> Analyser<'db> {
 
         let doc_type = doc_type.this_to_concrete(&self.current_this());
 
-        let new_type = if let Some(param_type) = &entry.trace.raw_param_types[idx] {
-            self.check_type(&doc_type, param_type, TypeCheckContext::Parameter)
+        let new_type = if let Some(param_type) = raw_param_types[param_idx].clone() {
+            self.check_type(&doc_type, &param_type, TypeCheckContext::Parameter)
         } else {
             doc_type
         };
@@ -2900,62 +2884,70 @@ impl<'db> Analyser<'db> {
         insert_symbol(&mut self.current_scope().locals, text.into(), id);
     }
 
-    fn resolve_deferred_function_entry(&mut self, entry: DeferredFunctionEntry) {
-        let DeferredFunctionEntry { idx, trace } = entry;
-
-        if self.resolved_once.contains(&idx) {
-            // We've walked this body before under a narrower parameter type;
-            // clear out the symbols/diagnostics that run produced so we don't
-            // end up with duplicates or spurious "unused variable" hits on
-            // orphaned locals from the earlier pass.
-            let body_range = self.imp(idx).range;
-            self.purge_range_bookkeeping(body_range);
+    fn metadata_range(&self, id: FunctionId) -> Option<TextRange> {
+        if id.file() != self.file {
+            return None;
         }
+        let range = self.arena[id.idx()].imp.as_ref()?.range;
+        self.func_metadata.contains_key(&range).then_some(range)
+    }
 
-        let Some(body) = trace.node.body() else {
-            self.resolved_once.insert(idx);
-            self.traces.insert(idx, trace);
-            self.arena[idx].back = FunctionBack::Return(Type::ANY);
+    fn resolve_function(&mut self, range: TextRange, forceful: bool) {
+        let Some(m) = self.func_metadata.get_mut(&range) else {
+            return;
+        };
+        let Some(body) = m.body.clone() else {
+            m.status = FunctionResolutionStatus::Done;
             return;
         };
 
-        let save_scope = self.scope;
-        self.scope = trace.scope;
-        let save_special_scopes = std::mem::take(&mut self.special_scopes);
-
-        // let range = self.arena[self.scope].range;
-        // let changes = self.enter_function_flow(range);
-
-        self.process_deferred_function_body(&body, idx);
-
-        // for (symbol, ty) in changes {
-        //     self.apply_narrowing(symbol, range.end(), ty);
-        // }
-
-        self.scope = save_scope;
-        self.special_scopes = save_special_scopes;
-
-        self.resolved_once.insert(idx);
-        self.traces.insert(idx, trace);
-    }
-
-    /// Drops everything keyed by a range inside `range` - used to clear a function
-    /// body's previous-run bookkeeping (locals, references, diagnostics) before
-    /// re-resolving it with wider parameter types.
-    fn purge_range_bookkeeping(&mut self, range: TextRange) {
-        // Mark every symbol whose defining node falls inside the re-resolved
-        // body as stale, so arena-wide consumers (inlay hints, workspace
-        // symbols) can filter them out. la_arena has no removal, so this flag
-        // is the only way to "delete" a symbol.
-        let stale_ids: Vec<_> = self
-            .all_functions()
-            .filter_map(|(idx, _, imp)| range.contains_range(imp.node.text_range()).then_some(idx))
-            .collect();
-
-        for idx in stale_ids {
-            self.imp_mut(idx).flags |= FunctionFlags::STALE;
+        match m.status {
+            FunctionResolutionStatus::InProgress => return,
+            FunctionResolutionStatus::Done => {
+                if !forceful {
+                    return;
+                }
+                let r = match &body {
+                    FunctionBody::Expr(e) => e.syntax().text_range(),
+                    FunctionBody::Stmt(s) => s.syntax().text_range(),
+                };
+                m.status = FunctionResolutionStatus::InProgress;
+                let (idx, scope) = (m.idx, m.scope);
+                self.purge_range_bookkeeping(r);
+                self.run_deferred(range, idx, scope, &body);
+                return;
+            }
+            _ => {}
         }
 
+        m.status = FunctionResolutionStatus::InProgress;
+        let (idx, scope) = (m.idx, m.scope);
+        self.run_deferred(range, idx, scope, &body);
+    }
+
+    fn run_deferred(
+        &mut self,
+        range: TextRange,
+        idx: Idx<FunctionData>,
+        scope: ScopeId,
+        body: &FunctionBody,
+    ) {
+        let save_scope = std::mem::replace(&mut self.scope, scope);
+        let save_special = std::mem::take(&mut self.special_scopes);
+
+        self.process_deferred_function_body(body, idx);
+
+        self.scope = save_scope;
+        self.special_scopes = save_special;
+
+        if let Some(m) = self.func_metadata.get_mut(&range)
+            && m.idx == idx
+        {
+            m.status = FunctionResolutionStatus::Done;
+        }
+    }
+
+    fn purge_range_bookkeeping(&mut self, range: TextRange) {
         self.references.retain(|_, ranges| {
             ranges.retain(|(_, r)| !range.contains_range(*r));
             !ranges.is_empty()
@@ -3218,6 +3210,14 @@ impl<'db> Analyser<'db> {
 
                 let idx = self.collect_function(env, method, Some(this), expected_function);
 
+                if let Some(expected) = expected_function {
+                    self.pending_signature_checks.push((
+                        expected,
+                        FunctionId::new(self.file, idx),
+                        method.syntax().text_range(),
+                    ));
+                }
+
                 let Some((name_range, name)) = name else {
                     return;
                 };
@@ -3322,6 +3322,14 @@ impl<'db> Analyser<'db> {
                     suggestion.and_then(|id| self.get(id).ty.to_function().ok());
 
                 let idx = self.collect_function(env, method, Some(this), expected_function);
+                if let Some(expected) = expected_function {
+                    self.pending_signature_checks.push((
+                        expected,
+                        FunctionId::new(self.file, idx),
+                        method.syntax().text_range(),
+                    ));
+                }
+
                 let did_swap = self.try_swap_to_instance(class_idx, method, Some(idx));
 
                 let Some((name_range, name)) = name else {
@@ -3935,6 +3943,13 @@ impl<'db> Analyser<'db> {
 
         let expected_function = suggestion.and_then(|id| self.get(id).ty.to_function().ok());
         let idx = self.collect_function(env, stmt, maybe_this.clone(), expected_function);
+        if let Some(expected) = expected_function {
+            self.pending_signature_checks.push((
+                expected,
+                FunctionId::new(self.file, idx),
+                stmt.syntax().text_range(),
+            ));
+        }
 
         let Some((name_range, name)) = name else {
             return;
@@ -4405,9 +4420,9 @@ impl<'db> Analyser<'db> {
             }
             if let Some(i) = &inc {
                 if back.reachable {
-                    this.analyse_expr(&mut back, i);
+                    this.analyse_expr_inner::<true>(&mut back, i, None, None);
                 } else {
-                    this.analyse_expr(&mut back.clone(), i);
+                    this.analyse_expr_inner::<true>(&mut back.clone(), i, None, None);
                 }
             }
             let mut exit = if const_true {
@@ -5249,6 +5264,10 @@ impl<'db> Analyser<'db> {
 
         let obj = self.analyse_expr(env, &callee);
         let arguments: Vec<TypeWithRange> = if let Ok(callee_id) = obj.0.to_function() {
+            if let Some(range) = self.metadata_range(callee_id) {
+                self.ensure_function_doc(env, range, obj.1.end());
+            }
+
             expr.arguments()
                 .enumerate()
                 .map(|(i, arg)| self.analyse_expr_as_argument(env, &arg, callee_id, i))
@@ -6823,6 +6842,21 @@ impl<'db> Analyser<'db> {
             }
         }
     }
+}
+
+fn function_doc<T: IsFunction>(node: &T) -> Option<DocComment> {
+    if let Some(doc) = node.doc() {
+        return Some(doc);
+    }
+
+    let syntax = node.syntax();
+    if !matches!(
+        syntax.kind(),
+        SyntaxKind::FunctionExpression | SyntaxKind::LambdaExpression
+    ) {
+        return None;
+    }
+    parent_doc(syntax)
 }
 
 fn parent_doc(node: &SyntaxNode) -> Option<DocComment> {

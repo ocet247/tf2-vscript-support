@@ -109,7 +109,7 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         let _ = write!(
             label,
             ": {}",
-            host.type_to_str(&param.ty, TypeFormatFlags::all())
+            host.type_to_str(&param.ty, TypeFormatFlags::NO_LITERALS)
         );
 
         param_infos.push(ParameterInformation {

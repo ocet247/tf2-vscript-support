@@ -9,7 +9,7 @@ use crate::{
     class::ClassData,
     db::{VScriptDatabase, analysis},
     enum_::EnumData,
-    function::{FunctionData, FunctionFlags, FunctionImpl},
+    function::{FunctionData, FunctionImpl},
     generator::GeneratorData,
     symbol::{Symbol, SymbolTable},
     table::TableData,
@@ -152,7 +152,7 @@ impl SourceArena {
         self.functions.iter().filter_map(|(idx, s)| {
             let imp = s.imp.as_ref()?;
 
-            (!imp.flags.intersects(FunctionFlags::STALE)).then_some((idx, s, imp))
+            Some((idx, s, imp))
         })
     }
 }

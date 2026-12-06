@@ -392,6 +392,7 @@ impl SyntaxKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[allow(clippy::empty_enums)]
 pub enum SquirrelLanguage {}
 
 impl Language for SquirrelLanguage {

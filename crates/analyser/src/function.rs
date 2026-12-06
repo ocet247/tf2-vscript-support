@@ -19,7 +19,7 @@ pub enum FunctionBack {
 
 impl FunctionBack {
     // Only exists at building stage
-    const UNRESOLVED: Self = Self::Return(Type::Never);
+    pub(crate) const UNRESOLVED: Self = Self::Return(Type::Never);
 
     pub(crate) fn is_unresolved(&self) -> bool {
         *self == Self::UNRESOLVED
@@ -28,7 +28,7 @@ impl FunctionBack {
 
 impl Default for FunctionBack {
     fn default() -> Self {
-        Self::UNRESOLVED
+        Self::Return(Type::ANY)
     }
 }
 
@@ -56,7 +56,6 @@ bitflags::bitflags! {
     pub struct FunctionFlags: u8 {
         // The function body has rerun and replaced this function id with another one
         // Should only be a temporary fix
-        const STALE = 1 << 0;
         const NO_DISCARD = 1 << 1;
         const RETURN_EXPLICIT = 1 << 2;
         const YIELD_EXPLICIT = 1 << 3;

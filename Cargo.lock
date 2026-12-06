@@ -14,7 +14,6 @@ version = "0.1.0"
 dependencies = [
  "bitflags 2.11.0",
  "db",
- "dunce",
  "la-arena",
  "line-index",
  "log",
@@ -175,7 +174,6 @@ name = "db"
 version = "0.1.0"
 dependencies = [
  "dashmap",
- "dunce",
  "lsp-types",
  "salsa",
 ]
@@ -190,12 +188,6 @@ dependencies = [
  "quote",
  "syn",
 ]
-
-[[package]]
-name = "dunce"
-version = "1.0.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "either"
