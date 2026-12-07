@@ -4145,6 +4145,7 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_if(&mut self, env: &mut Env, s: &IfStatement) {
+        dbg!(&env);
         let cond = s.condition();
         if let Some(c) = &cond {
             self.analyse_expr(env, c);
@@ -4157,6 +4158,7 @@ impl<'db> Analyser<'db> {
             self.analyse_stmt(&mut then_env, &st);
         }
         let mut else_env = env.clone();
+        dbg!(&else_env);
         if let Some(c) = &cond {
             self.narrow(&mut else_env, c, false);
         }
@@ -6122,11 +6124,8 @@ impl<'db> Analyser<'db> {
         let is_and = matches!(expr.operator(), Some((BinaryOperator::LogicalAnd, _)));
 
         // lhs first: the rhs is only evaluated under the lhs's outcome.
-        let lhs_expr = expr.lhs();
-        let left = lhs_expr.as_ref().map(|l| self.analyse_expr(env, l));
-        let right = expr
-            .rhs()
-            .map(|r| self.narrowed_expr(env, lhs_expr.as_ref(), is_and, &r));
+        let left = expr.lhs().map(|l| self.analyse_expr(env, &l));
+        let right = expr.rhs().map(|r| self.analyse_expr(env, &r));
 
         let left_kind = left.map_or(Type::ANY, |l| l.0);
         let right_kind = right.map_or(Type::ANY, |r| r.0);

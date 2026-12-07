@@ -5,25 +5,12 @@ use sq_3_parser::{
 
 use crate::{
     Analysable,
-    analyser::{Analyser, Env, TypeWithRange},
+    analyser::{Analyser, Env},
     symbol::StringKind,
     types::{FloatValue, IntValue, Primitive, Type, Union},
 };
 
 impl Analyser<'_> {
-    pub(super) fn narrowed_expr(
-        &mut self,
-        env: &mut Env,
-        condition: Option<&Expr>,
-        truthy: bool,
-        expr: &Expr,
-    ) -> TypeWithRange {
-        if let Some(condition) = condition {
-            self.narrow(env, condition, truthy);
-        }
-        self.analyse_expr(env, expr)
-    }
-
     pub(super) fn narrow(&mut self, env: &mut Env, cond: &Expr, truthy: bool) {
         match cond {
             Expr::Parenthesised(expr) => {
