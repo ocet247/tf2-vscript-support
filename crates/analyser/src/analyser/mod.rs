@@ -3082,7 +3082,7 @@ impl<'db> Analyser<'db> {
         arguments: &[TypeWithRange],
     ) -> Option<Type> {
         match kind {
-            NativeFunction::CopySelf => return Some(context.clone()),
+            // NativeFunction::CopySelf => return Some(context.clone()),
             NativeFunction::GetRootTable => {
                 return Some(Type::Primitive(Primitive::Table(Some(self.root_table()))));
             }
@@ -3141,6 +3141,7 @@ impl<'db> Analyser<'db> {
             NativeFunction::FindEntity => {
                 return self.find_entity(arguments);
             }
+            _ => {}
         }
         None
     }
@@ -4145,7 +4146,6 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_if(&mut self, env: &mut Env, s: &IfStatement) {
-        dbg!(&env);
         let cond = s.condition();
         if let Some(c) = &cond {
             self.analyse_expr(env, c);
@@ -4158,7 +4158,6 @@ impl<'db> Analyser<'db> {
             self.analyse_stmt(&mut then_env, &st);
         }
         let mut else_env = env.clone();
-        dbg!(&else_env);
         if let Some(c) = &cond {
             self.narrow(&mut else_env, c, false);
         }

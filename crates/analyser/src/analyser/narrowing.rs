@@ -4,8 +4,9 @@ use sq_3_parser::{
 };
 
 use crate::{
-    Analysable,
+    Analysable, Diagnostic, DiagnosticSeverity,
     analyser::{Analyser, Env},
+    db::NativeFunction,
     symbol::StringKind,
     types::{FloatValue, IntValue, Primitive, Type, Union},
 };
@@ -77,7 +78,7 @@ impl Analyser<'_> {
         }
     }
 
-    pub(super) fn narrow_equality(&self, env: &mut Env, lhs: &Expr, rhs: &Expr, is_eq: bool) {
+    pub(super) fn narrow_equality(&mut self, env: &mut Env, lhs: &Expr, rhs: &Expr, is_eq: bool) {
         self.narrow_literal(env, lhs, rhs, is_eq);
         self.narrow_typeof(env, lhs, rhs, is_eq);
     }
@@ -111,14 +112,32 @@ impl Analyser<'_> {
         env.narrowed.insert(id, narrowed);
     }
 
-    fn narrow_typeof(&self, env: &mut Env, lhs: &Expr, rhs: &Expr, is_eq: bool) {
-        let (literal, operand) = match (lhs, rhs) {
+    fn narrow_typeof(&mut self, env: &mut Env, lhs: &Expr, rhs: &Expr, is_eq: bool) {
+        let (literal, operand, strict) = match (lhs, rhs) {
             (Expr::TypeOf(type_of), Expr::Literal(other))
             | (Expr::Literal(other), Expr::TypeOf(type_of)) => {
                 let Some(operand) = type_of.operand() else {
                     return;
                 };
-                (other, operand)
+                (other, operand, false)
+            }
+            (Expr::Call(call), Expr::Literal(other)) | (Expr::Literal(other), Expr::Call(call)) => {
+                let Some(callee) = call.callee() else {
+                    return;
+                };
+                let Some(ty) = self.type_at(callee.syntax().text_range()) else {
+                    return;
+                };
+                let Ok(id) = ty.to_function() else {
+                    return;
+                };
+                if self.db.check_native(id) != Some(NativeFunction::Type) {
+                    return;
+                }
+                let Some(operand) = call.arguments().next() else {
+                    return;
+                };
+                (other, operand, true)
             }
             _ => return,
         };
@@ -127,18 +146,41 @@ impl Analyser<'_> {
             return;
         };
 
-        let ty = self.type_at(literal.syntax().text_range());
+        let range = literal.syntax().text_range();
+
         let Some(Type::Primitive(Primitive::String {
-            kind: _,
+            kind,
             literal: Some(literal),
-        })) = ty
+        })) = self.type_at(range)
         else {
             return;
         };
+
+        // Check old kind for cases where this is called for truthy and not truthy to avoid duplication
+        if kind != StringKind::Type
+            && strict
+            && primitive_for_typeof(&self.get(literal).text).is_none()
+        {
+            self.diagnostics.push(Diagnostic {
+                message: "`type` function bypasses `_typeof` metamethod therefore \
+                    it's not possible to receive values other than the ones suggested"
+                    .to_owned(),
+                range: self.get(literal).unquoted_range,
+                severity: DiagnosticSeverity::Warning,
+            });
+        }
+
+        self.range_to_type.insert(
+            range,
+            Type::Primitive(Primitive::String {
+                kind: StringKind::Type,
+                literal: Some(literal),
+            }),
+        );
+
         let text = self.get(literal).text.as_ref();
 
         let current = self.symbol_value(env, id);
-
         let narrowed = if is_eq {
             add_typeof_to_type(&current, text)
         } else {

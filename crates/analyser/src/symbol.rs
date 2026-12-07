@@ -99,6 +99,8 @@ impl Default for SymbolKind {
 pub enum StringKind {
     Arbitrary,
 
+    Type,
+
     Script,
 
     Attribute,
@@ -130,6 +132,7 @@ pub enum StringKind {
 impl std::fmt::Display for StringKind {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Type => write!(f, "type"),
             Self::Arbitrary => write!(f, "arbitrary"),
             Self::Script => write!(f, "script"),
             Self::Attribute => write!(f, "attribute"),
@@ -197,6 +200,7 @@ impl StringKind {
         Some(match self {
             Self::Arbitrary | Self::Script => return None,
             Self::Attribute => &sl::ATTRIBUTE,
+            Self::Type => &sl::TYPE,
             Self::Input => &sl::INPUT,
             Self::Output => &sl::OUTPUT,
             Self::Classname | Self::ClassnameSearch => &sl::CLASSNAME,

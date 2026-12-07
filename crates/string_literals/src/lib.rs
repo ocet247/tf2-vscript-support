@@ -1,6 +1,8 @@
 pub type StringLiteralValues = (phf::Set<&'static str>, &'static [&'static str]);
 use string_literals_macros::{case_insensitive_map, case_insensitive_set, case_sensitive_set};
 
+pub static TYPE: [&StringLiteralValues; 1] = [&case_insensitive_set!("data/types.txt")];
+
 static ATTRIBUTE_VALUES: StringLiteralValues = case_sensitive_set!("data/attributes.txt");
 
 // I/O

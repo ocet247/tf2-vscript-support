@@ -81,14 +81,15 @@ pub struct Builtins {
     pub null: Builtin,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NativeFunction {
     GetRootTable,
     GetConstTable,
+    Type,
     SetDelegate,
     Bindenv,
     NewThread,
-    CopySelf,
+    // CopySelf,
     Array,
     ArrayExtend,
     ArrayReturnItem,
@@ -471,6 +472,16 @@ impl Database {
         }
     }
 
+    fn init_lib_file(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
+        let relative_path = PathBuf::from(relative_path_str);
+        let url = path_to_url(lib_url, &relative_path)?;
+        let path = url.to_file_path().ok()?;
+        let text = std::fs::read_to_string(path).ok()?;
+        let lib = self.open_file(url, text);
+        lib.set_text(self).with_durability(salsa::Durability::HIGH);
+        Some(lib)
+    }
+
     fn fill_builtins_native_functions(
         &self,
         builtins: File,
@@ -488,9 +499,9 @@ impl Database {
                 NativeFunction::ArrayReturnItem,
                 ["array", "remove"].as_slice(),
             ),
-            (NativeFunction::CopySelf, ["array", "filter"].as_slice()),
-            (NativeFunction::CopySelf, ["array", "map"].as_slice()),
-            (NativeFunction::CopySelf, ["array", "slice"].as_slice()),
+            // (NativeFunction::CopySelf, ["array", "filter"].as_slice()),
+            // (NativeFunction::CopySelf, ["array", "map"].as_slice()),
+            // (NativeFunction::CopySelf, ["array", "slice"].as_slice()),
         ] {
             let Some(symbol) = self.find_symbol(builtins, sym_path) else {
                 continue;
@@ -510,16 +521,6 @@ impl Database {
         }
     }
 
-    fn init_lib_file(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
-        let relative_path = PathBuf::from(relative_path_str);
-        let url = path_to_url(lib_url, &relative_path)?;
-        let path = url.to_file_path().ok()?;
-        let text = std::fs::read_to_string(path).ok()?;
-        let lib = self.open_file(url, text);
-        lib.set_text(self).with_durability(salsa::Durability::HIGH);
-        Some(lib)
-    }
-
     fn fill_squirrel_native_functions(
         &self,
         lib: File,
@@ -530,6 +531,7 @@ impl Database {
             (NativeFunction::NewThread, ["newthread"].as_slice()),
             (NativeFunction::GetRootTable, ["getroottable"].as_slice()),
             (NativeFunction::GetConstTable, ["getconsttable"].as_slice()),
+            (NativeFunction::Type, ["type"].as_slice()),
         ] {
             let Some(symbol) = self.find_symbol(lib, sym_path) else {
                 continue;

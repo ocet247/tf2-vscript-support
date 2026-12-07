@@ -1,0 +1,15 @@
+# Squirrel standard types
+# Blank lines and lines starting with # are ignored.
+
+null
+integer
+float
+string
+table
+class
+instance
+generator
+thread
+weakref
+function
+native function

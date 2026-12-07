@@ -767,7 +767,6 @@ function _div(other);
  * @param {any} other
  * @returns {any}
  */
- */
 function _modulo(other);
 
 /**
