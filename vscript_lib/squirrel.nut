@@ -720,6 +720,7 @@ function _set(key, value);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} key
+ * @returns {any}
  */
 function _get(key);
 
@@ -728,6 +729,7 @@ function _get(key);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @returns {any}
  */
 function _add(other);
 
@@ -736,6 +738,7 @@ function _add(other);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @returns {any}
  */
 function _sub(other);
 
@@ -744,6 +747,7 @@ function _sub(other);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @returns {any}
  */
 function _mul(other);
 
@@ -752,6 +756,7 @@ function _mul(other);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @returns {any}
  */
 function _div(other);
 
@@ -760,6 +765,8 @@ function _div(other);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @returns {any}
+ */
  */
 function _modulo(other);
 
@@ -767,6 +774,7 @@ function _modulo(other);
  * Invoked by the unary minus operator.
  * @suggestion {table|class}
  * @type {function}
+ * @returns {any}
  */
 function _unm();
 
@@ -774,7 +782,7 @@ function _unm();
  * Invoked by the typeof operator.
  * @suggestion {table|class}
  * @type {function}
- * @return {string}
+ * @return {any}
  */
 function _typeof();
 
@@ -792,6 +800,7 @@ function _cmp(other);
  * @suggestion {table|class}
  * @type {function}
  * @param {any} other
+ * @return {any}
  */
 function _call(other);
 
