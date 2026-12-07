@@ -197,8 +197,8 @@ fn type_hints(
     })
 }
 
-fn expr_obviously_has_type(host: &AnalysisHost, expr: &Expr, typ: &Type) -> bool {
-    let Ok(primitive) = Primitive::try_from(typ) else {
+fn expr_obviously_has_type(host: &AnalysisHost, expr: &Expr, ty: &Type) -> bool {
+    let Ok(primitive) = Primitive::try_from(ty) else {
         return false;
     };
 

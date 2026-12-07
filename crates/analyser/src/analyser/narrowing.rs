@@ -201,8 +201,8 @@ impl Analyser<'_> {
     }
 }
 
-fn remove_primitive_from_type(typ: &Type, remove_primitive: Primitive) -> Type {
-    match typ {
+fn remove_primitive_from_type(ty: &Type, remove_primitive: Primitive) -> Type {
+    match ty {
         Type::Primitive(prim) if *prim == remove_primitive =>
         // Type::Never,
         {
@@ -225,16 +225,16 @@ fn remove_primitive_from_type(typ: &Type, remove_primitive: Primitive) -> Type {
                 }),
             }
         }
-        _ => typ.clone(),
+        _ => ty.clone(),
     }
 }
 
-fn map_type(typ: &Type, f: impl Fn(&Primitive) -> Option<Primitive>) -> Type {
-    match typ {
+fn map_type(ty: &Type, f: impl Fn(&Primitive) -> Option<Primitive>) -> Type {
+    match ty {
         //                                          Type::Never
         Type::Primitive(prim) => f(prim).map_or(Type::ANY, Type::Primitive),
         Type::Union(union) => rebuild_union(union.primitives.iter().filter_map(f).collect()),
-        Type::Enum(_) | Type::Never => typ.clone(),
+        Type::Enum(_) | Type::Never => ty.clone(),
     }
 }
 
@@ -279,7 +279,7 @@ fn primitive_matches_typeof(prim: &Primitive, text: &str) -> bool {
     )
 }
 
-fn add_typeof_to_type(typ: &Type, text: &str) -> Type {
+fn add_typeof_to_type(ty: &Type, text: &str) -> Type {
     // `any` (alone or inside a union) could be anything, so it becomes the checked type.
     let any_replacement = primitive_for_typeof(text);
 
@@ -293,11 +293,11 @@ fn add_typeof_to_type(typ: &Type, text: &str) -> Type {
         }
     };
 
-    map_type(typ, keep)
+    map_type(ty, keep)
 }
 
-fn remove_typeof_from_type(typ: &Type, text: &str) -> Type {
-    map_type(typ, |p| (!primitive_matches_typeof(p, text)).then_some(*p))
+fn remove_typeof_from_type(ty: &Type, text: &str) -> Type {
+    map_type(ty, |p| (!primitive_matches_typeof(p, text)).then_some(*p))
 }
 
 const fn to_truthy_primitive(prim: &Primitive) -> Option<Primitive> {
@@ -338,10 +338,10 @@ fn rebuild_union(primitives: Vec<Primitive>) -> Type {
     iter.fold(first, |acc, next| acc.merge(&next))
 }
 
-pub(super) fn remove_falsy_from_type(typ: &Type) -> Type {
-    map_type(typ, to_truthy_primitive)
+pub(super) fn remove_falsy_from_type(ty: &Type) -> Type {
+    map_type(ty, to_truthy_primitive)
 }
 
-pub(super) fn remove_truthy_from_type(typ: &Type) -> Type {
-    map_type(typ, to_falsy_primitive)
+pub(super) fn remove_truthy_from_type(ty: &Type) -> Type {
+    map_type(ty, to_falsy_primitive)
 }

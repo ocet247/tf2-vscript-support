@@ -263,8 +263,8 @@ pub trait Analysable {
         self.arena().all_functions()
     }
 
-    fn to_function_id(&self, typ: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
-        typ.primitives().iter().find_map(|&p| match p {
+    fn to_function_id(&self, ty: &Type, offset: TextSize) -> Option<FunctionIdResolution> {
+        ty.primitives().iter().find_map(|&p| match p {
             Primitive::Class(Some(id)) => {
                 let Some(member) =
                     self.find_member_id(TableOrClass::Class(id), "constructor", offset)
@@ -793,8 +793,8 @@ pub trait Analysable {
         last
     }
 
-    fn type_to_symbols(&self, typ: &Type) -> Vec<SymbolId> {
-        let primitives = typ.primitives();
+    fn type_to_symbols(&self, ty: &Type) -> Vec<SymbolId> {
+        let primitives = ty.primitives();
         let has_multiple_types = primitives.len() > 1;
         primitives
             .iter()
@@ -830,26 +830,7 @@ pub trait Analysable {
     }
 
     fn symbol_of_expr(&self, expr: &Expr) -> Option<SymbolId> {
-        match expr {
-            Expr::Name(name) => self.symbol_at(name.identifier()?.text_range()),
-            Expr::RootAccess(access) => self.symbol_at(get_name(access)?.0),
-            Expr::MemberAccess(access) => self.symbol_at(get_name(&access.member_part()?)?.0),
-            Expr::ElementAccess(access) => {
-                let Expr::Literal(lit) = access.index()?.expression()? else {
-                    return None;
-                };
-                let (kind, token) = lit.token()?;
-                if !matches!(
-                    kind,
-                    LiteralExpressionKind::String | LiteralExpressionKind::VerbatimString
-                ) {
-                    return None;
-                }
-                self.symbol_at(token_name_range(&token))
-            }
-            Expr::Parenthesised(e) => self.symbol_of_expr(&e.inner()?),
-            _ => None,
-        }
+        self.symbol_at(name_range_of_expr(expr)?)
     }
 
     fn symbol_of_member_name(&self, name: &MemberName) -> Option<SymbolId> {
@@ -973,18 +954,18 @@ pub trait Analysable {
         }
     }
 
-    fn type_to_str(&self, typ: &Type, expand: TypeFormatFlags) -> Box<str> {
-        self.type_to_str_inner(typ, expand, &mut Visiting::default())
+    fn type_to_str(&self, ty: &Type, expand: TypeFormatFlags) -> Box<str> {
+        self.type_to_str_inner(ty, expand, &mut Visiting::default())
     }
 
     #[allow(private_interfaces)]
     fn type_to_str_inner(
         &self,
-        typ: &Type,
+        ty: &Type,
         expand: TypeFormatFlags,
         visiting: &mut Visiting,
     ) -> Box<str> {
-        match typ {
+        match ty {
             Type::Never => "never".into(),
             Type::Enum(_) => "enum".into(),
             Type::Primitive(prim) => self.primitive_to_str_inner(prim, expand, visiting),
@@ -1001,13 +982,13 @@ pub trait Analysable {
 
     #[must_use]
     fn symbol_detail(&self, id: SymbolId) -> String {
-        let typ = &self.get(id).ty;
-        match Primitive::try_from(typ) {
+        let ty = &self.get(id).ty;
+        match Primitive::try_from(ty) {
             Ok(Primitive::Function(Some(id))) => {
                 self.function_markdown(FunctionMarkdown::OnlyTypes, id)
             }
             _ => self
-                .type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                .type_to_str(ty, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
                 .into_string(),
         }
     }
@@ -1028,11 +1009,11 @@ pub trait Analysable {
             let members: Vec<_> = to_flat_symbol_table(members)
                 .into_iter()
                 .filter_map(|(name, id)| {
-                    let typ = &self.get(id).ty;
-                    if matches!(Primitive::try_from(typ), Ok(Primitive::Function(_))) {
+                    let ty = &self.get(id).ty;
+                    if matches!(Primitive::try_from(ty), Ok(Primitive::Function(_))) {
                         return None;
                     }
-                    Some((quote_if_cant_use_identifier(name.as_ref()), typ))
+                    Some((quote_if_cant_use_identifier(name.as_ref()), ty))
                 })
                 .collect();
 
@@ -1044,11 +1025,11 @@ pub trait Analysable {
 
             str.push_str(" {\n");
 
-            for (name, typ) in members.into_iter().take(MARKDOWN_MEMBER_LIMIT) {
+            for (name, ty) in members.into_iter().take(MARKDOWN_MEMBER_LIMIT) {
                 let _ = writeln!(
                     str,
                     "\t{name}: {},",
-                    self.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                    self.type_to_str(ty, TypeFormatFlags::NO_LITERALS)
                 );
             }
 
@@ -1222,12 +1203,12 @@ pub trait Analysable {
                     label.push_str("...vargv");
                     let symbol = self.get(id);
                     if let Type::Primitive(Primitive::Array(Some(id))) = &symbol.ty {
-                        let typ = &self.get(*id).kind;
+                        let ty = &self.get(*id).kind;
 
                         let _ = write!(
                             label,
                             ": {}",
-                            self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
+                            self.type_to_str_inner(ty, TypeFormatFlags::NO_LITERALS, visiting)
                         );
                     }
                 }
@@ -1449,6 +1430,29 @@ pub fn token_name_range(token: &SyntaxToken) -> TextRange {
             )
         }
         _ => token_range,
+    }
+}
+
+pub fn name_range_of_expr(expr: &Expr) -> Option<TextRange> {
+    match expr {
+        Expr::Name(name) => Some(name.identifier()?.text_range()),
+        Expr::RootAccess(access) => Some(get_name(access)?.0),
+        Expr::MemberAccess(access) => Some(get_name(&access.member_part()?)?.0),
+        Expr::ElementAccess(access) => {
+            let Expr::Literal(lit) = access.index()?.expression()? else {
+                return None;
+            };
+            let (kind, token) = lit.token()?;
+            if !matches!(
+                kind,
+                LiteralExpressionKind::String | LiteralExpressionKind::VerbatimString
+            ) {
+                return None;
+            }
+            Some(token_name_range(&token))
+        }
+        Expr::Parenthesised(e) => name_range_of_expr(&e.inner()?),
+        _ => None,
     }
 }
 

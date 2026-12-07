@@ -188,7 +188,7 @@ impl From<&Symbol> for DisplayType {
     fn from(value: &Symbol) -> Self {
         match &value.ty {
             Type::Enum(_) => Self::Enum,
-            typ => match Primitive::try_from(typ) {
+            ty => match Primitive::try_from(ty) {
                 Ok(Primitive::Class(_)) => Self::Class,
                 Ok(Primitive::Function(_)) => Self::Function,
                 _ => match value.kind {
@@ -374,7 +374,7 @@ impl Type {
     pub fn this_to_concrete(&self, this: &Self) -> Self {
         if self.type_flags().intersects(TypeFlags::THIS) {
             self.remove_this()
-                .map_or_else(|| this.clone(), |typ| this.merge(&typ))
+                .map_or_else(|| this.clone(), |ty| this.merge(&ty))
         } else {
             self.clone()
         }

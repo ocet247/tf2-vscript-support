@@ -44,6 +44,7 @@ use crate::{
     generator::GeneratorData,
     get_name,
     imports::would_cycle,
+    name_range_of_expr,
     symbol::{LocalKind, StringKind, Symbol, SymbolFlags, SymbolKind, SymbolTable, insert_symbol},
     table::TableData,
     types::{
@@ -565,14 +566,14 @@ impl<'db> Analyser<'db> {
         let expr = class.extends().and_then(|e| e.expression());
 
         let inherits = if let Some(expr) = expr {
-            let typ = self.analyse_expr(env, &expr).0;
-            match typ.to_class() {
+            let ty = self.analyse_expr(env, &expr).0;
+            match ty.to_class() {
                 Ok(id) => Inherits::Yes(id),
                 Err(ToPrimitiveError::WrongType) => {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Trying to inherit from '{}'",
-                            self.type_to_str(&typ, TypeFormatFlags::empty())
+                            self.type_to_str(&ty, TypeFormatFlags::empty())
                         ),
                         range: expr.syntax().text_range(),
                         ..Default::default()
@@ -844,12 +845,12 @@ impl<'db> Analyser<'db> {
         locals.or_else(consts).or_else(members).or_else(root)
     }
 
-    fn doc_type_single(&mut self, env: &mut Env, typ: &DocType, offset: TextSize) -> Option<Type> {
-        Some(match typ {
+    fn doc_type_single(&mut self, env: &mut Env, ty: &DocType, offset: TextSize) -> Option<Type> {
+        Some(match ty {
             DocType::Name(name) => {
                 let identifier = name.identifier()?;
                 let text = identifier.text();
-                let typ = match text {
+                let ty = match text {
                     "any" => Type::ANY,
                     "int" | "integer" => Type::INTEGER,
                     "float" => Type::FLOAT,
@@ -892,7 +893,7 @@ impl<'db> Analyser<'db> {
                     }
                 };
 
-                for symbol in self.type_to_symbols(&typ) {
+                for symbol in self.type_to_symbols(&ty) {
                     self.new_reference(
                         ReferenceType::Declaration,
                         name.syntax().text_range(),
@@ -900,13 +901,13 @@ impl<'db> Analyser<'db> {
                     );
                 }
 
-                typ
+                ty
             }
             DocType::Array(array) => {
-                let typ = self
+                let ty = self
                     .doc_type(env, array.types(), offset)
                     .unwrap_or(Type::ANY);
-                Type::Primitive(Primitive::Array(Some(self.array(typ))))
+                Type::Primitive(Primitive::Array(Some(self.array(ty))))
             }
             DocType::Function(func) => {
                 let id = self.doc_function_signature(env, func, offset);
@@ -925,7 +926,7 @@ impl<'db> Analyser<'db> {
         let mut params_state = ParamsState::NoDefault;
 
         for (count, param) in func.parameters().enumerate() {
-            let typ = self
+            let ty = self
                 .doc_type(env, param.types(), offset)
                 .unwrap_or(Type::ANY);
 
@@ -940,7 +941,7 @@ impl<'db> Analyser<'db> {
             );
 
             if param.ellipsis_token().is_some() {
-                let array = self.array(typ);
+                let array = self.array(ty);
                 let symbol = self.symbol(
                     env,
                     Symbol {
@@ -971,7 +972,7 @@ impl<'db> Analyser<'db> {
                 env,
                 Symbol {
                     name,
-                    ty: typ,
+                    ty: ty,
                     kind: SymbolKind::SignatureParameter,
                     name_range,
                     node: SyntaxNodePtr::new(param.syntax()),
@@ -1047,13 +1048,13 @@ impl<'db> Analyser<'db> {
         let first = types.next()?;
 
         let mut last_type = self.doc_type_single(env, &first, offset);
-        for typ in types {
-            let Some(next_type) = self.doc_type_single(env, &typ, offset) else {
+        for ty in types {
+            let Some(next_type) = self.doc_type_single(env, &ty, offset) else {
                 continue;
             };
 
-            if let Some(typ) = last_type {
-                last_type = Some(typ.merge(&next_type));
+            if let Some(ty) = last_type {
+                last_type = Some(ty.merge(&next_type));
             } else {
                 last_type = Some(next_type);
             }
@@ -2179,12 +2180,12 @@ impl<'db> Analyser<'db> {
                 Some((Type::STRING.add_any(), Type::ANY))
             }
             Primitive::Array(kind) => {
-                let typ = kind.map_or(Type::ANY, |id| self.get(id).kind.clone());
-                Some((Type::INTEGER, typ))
+                let ty = kind.map_or(Type::ANY, |id| self.get(id).kind.clone());
+                Some((Type::INTEGER, ty))
             }
             Primitive::Generator(id) => {
-                let typ = id.map_or(Type::ANY, |id| self.get(id).yielding.clone());
-                Some((Type::INTEGER, typ))
+                let ty = id.map_or(Type::ANY, |id| self.get(id).yielding.clone());
+                Some((Type::INTEGER, ty))
             }
             Primitive::String { .. } => Some((Type::INTEGER, Type::INTEGER)),
             Primitive::Class(_) => Some((Type::STRING.add_any(), Type::ANY)),
@@ -2199,7 +2200,7 @@ impl<'db> Analyser<'db> {
                     &arguments,
                     should_error.then_some("iterating"),
                 )
-                .map(|typ| (Type::STRING.add_any(), typ))
+                .map(|ty| (Type::STRING.add_any(), ty))
             }
         }
     }
@@ -2359,7 +2360,7 @@ impl<'db> Analyser<'db> {
                 }
 
                 Some(match &self.get(id).back {
-                    FunctionBack::Return(typ) => typ.this_to_concrete(context),
+                    FunctionBack::Return(ty) => ty.this_to_concrete(context),
                     FunctionBack::Generator(idx) => Type::Primitive(Primitive::Generator(Some(
                         GeneratorId::new(id.file(), idx.clone()),
                     ))),
@@ -2548,11 +2549,11 @@ impl<'db> Analyser<'db> {
 
                     let doc_type = doc_type.this_to_concrete(&self.current_this());
 
-                    // let typ = self.update_type(
-                    //     &self.get(symbol).typ.clone(),
+                    // let ty = self.update_type(
+                    //     &self.get(symbol).ty.clone(),
                     //     self.get(symbol).is_type_explicit,
                     //     NewType::Explicit {
-                    //         typ: doc_type,
+                    //         ty: doc_type,
                     //         value_range: self.get(symbol).node.text_range(),
                     //     },
                     //     CheckTypeSource::Variable,
@@ -2730,11 +2731,11 @@ impl<'db> Analyser<'db> {
             param.description = desc.content();
         }
 
-        let Some(typ) = tag.ty() else {
+        let Some(ty) = tag.ty() else {
             return;
         };
 
-        let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
+        let Some(doc_type) = self.doc_type(env, ty.types(), offset) else {
             return;
         };
 
@@ -2761,9 +2762,9 @@ impl<'db> Analyser<'db> {
     ) {
         self.imp_mut(idx).flags |= FunctionFlags::THROW_EXPLICIT;
 
-        let Some(typ) = tag.ty() else { return };
+        let Some(ty) = tag.ty() else { return };
 
-        if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
+        if let Some(doc_type) = self.doc_type(env, ty.types(), offset) {
             self.arena[idx].throws = Some(doc_type);
         }
     }
@@ -2841,11 +2842,11 @@ impl<'db> Analyser<'db> {
             symbol.description = desc.content();
         }
 
-        let Some(typ) = tag.ty() else {
+        let Some(ty) = tag.ty() else {
             return;
         };
 
-        let Some(doc_type) = self.doc_type(env, typ.types(), offset) else {
+        let Some(doc_type) = self.doc_type(env, ty.types(), offset) else {
             return;
         };
 
@@ -2916,11 +2917,11 @@ impl<'db> Analyser<'db> {
             flags: SymbolFlags::default(),
         };
 
-        if let Some(typ) = tag
+        if let Some(ty) = tag
             .ty()
             .and_then(|t| self.doc_type(env, t.types(), tag.syntax().text_range().start()))
         {
-            symbol.ty = typ.this_to_concrete(&self.current_this());
+            symbol.ty = ty.this_to_concrete(&self.current_this());
             symbol.flags |= SymbolFlags::TYPE_EXPLICIT;
         }
 
@@ -3898,16 +3899,16 @@ impl<'db> Analyser<'db> {
             return None;
         };
 
-        let mut typ = TypeWithRange(self.symbol_value(env, symbol_id), range);
+        let mut ty = TypeWithRange(self.symbol_value(env, symbol_id), range);
         self.new_reference(ReferenceType::Read, range, symbol_id);
 
         for segment in parts {
             let arguments = [
-                TypeWithRange(Type::STRING, typ.1),
+                TypeWithRange(Type::STRING, ty.1),
                 TypeWithRange(Type::ANY, segment.syntax().text_range()),
             ];
 
-            let NewSlotResult::CanAdd(this) = self.new_slot(env, &typ, &arguments) else {
+            let NewSlotResult::CanAdd(this) = self.new_slot(env, &ty, &arguments) else {
                 return None;
             };
 
@@ -3922,19 +3923,19 @@ impl<'db> Analyser<'db> {
                 .get(&name)
                 .copied()?;
 
-            typ = TypeWithRange(self.symbol_value(env, id), range);
+            ty = TypeWithRange(self.symbol_value(env, id), range);
             self.new_reference(ReferenceType::Read, range, id);
         }
 
         let range = name.name()?.identifier()?.text_range();
 
         let arguments = [
-            TypeWithRange(Type::STRING, typ.1),
+            TypeWithRange(Type::STRING, ty.1),
             // Possibly figure out the shape of the function before sending it?
             TypeWithRange(Type::FUNCTION, range),
         ];
 
-        if let NewSlotResult::CanAdd(container) = self.new_slot(env, &typ, &arguments) {
+        if let NewSlotResult::CanAdd(container) = self.new_slot(env, &ty, &arguments) {
             Some(container)
         } else {
             None
@@ -4077,21 +4078,15 @@ impl<'db> Analyser<'db> {
         };
 
         self.analyse_expr_inner::<true>(env, &expr, None, None);
-        self.check_no_discard(&expr);
     }
 
     fn check_no_discard(&mut self, expr: &Expr) {
-        let Expr::Call(call) = expr else { return };
-        let Some(callee) = call.callee().and_then(|c| c.expression()) else {
+        let range = expr.syntax().text_range();
+        let Some(ty) = self.type_at(range) else {
             return;
         };
 
-        let Some(typ) = self.type_at(callee.syntax().text_range()) else {
-            return;
-        };
-
-        let Some(resolution) = self.to_function_id(&typ, callee.syntax().text_range().start())
-        else {
+        let Some(resolution) = self.to_function_id(&ty, range.start()) else {
             return;
         };
 
@@ -4121,7 +4116,7 @@ impl<'db> Analyser<'db> {
 
         self.diagnostics.push(Diagnostic {
             message,
-            range: expr.syntax().text_range(),
+            range: name_range_of_expr(expr).unwrap_or(range),
             severity: DiagnosticSeverity::Warning,
         });
     }
@@ -4319,8 +4314,8 @@ impl<'db> Analyser<'db> {
         let (key_type, value_type) = stmt
             .iterable()
             .and_then(|iterable| {
-                let typ = self.analyse_expr(env, &iterable);
-                self.iterable(env, &typ)
+                let ty = self.analyse_expr(env, &iterable);
+                self.iterable(env, &ty)
             })
             .unwrap_or_else(|| (Type::STRING.add_any(), Type::ANY));
 
@@ -4794,7 +4789,13 @@ impl<'db> Analyser<'db> {
             Expr::Base(expr) => self.base_expression(expr),
             Expr::MemberAccess(expr) => self.analyse_member_access(env, expr),
             Expr::ElementAccess(expr) => self.analyse_element_access(env, expr),
-            Expr::Call(expr) => self.analyse_call(env, expr),
+            Expr::Call(expr) => {
+                let ty = self.analyse_call(env, expr);
+                if IS_STATEMENT && let Some(callee) = expr.callee().and_then(|c| c.expression()) {
+                    self.check_no_discard(&callee);
+                }
+                ty
+            }
             Expr::Clone(expr) => self.analyse_clone(env, expr),
             Expr::Binary(expr) => self.analyse_binary::<IS_STATEMENT>(env, expr),
             Expr::Conditional(expr) => self.analyse_conditional(env, expr),
@@ -5205,8 +5206,8 @@ impl<'db> Analyser<'db> {
                 }
                 self.symbol_value(env, id)
             }
-            typ => {
-                let index_flags = typ.type_flags();
+            ty => {
+                let index_flags = ty.type_flags();
                 if index_flags.intersects(TypeFlags::STRING) {
                     return Type::ANY;
                 }
@@ -5247,7 +5248,7 @@ impl<'db> Analyser<'db> {
                         message: format!(
                             "Trying to index into '{}' using '{}'",
                             self.type_to_str(&ot, TypeFormatFlags::empty()),
-                            self.type_to_str(&typ, TypeFormatFlags::empty())
+                            self.type_to_str(&ty, TypeFormatFlags::empty())
                         ),
                         range: index.syntax().text_range(),
                         severity: DiagnosticSeverity::Error,
@@ -6327,8 +6328,8 @@ impl<'db> Analyser<'db> {
             Type::Primitive(Primitive::Float(value)) if let Some(v) = value.get() => {
                 Type::Primitive(Primitive::Float(FloatValue::new(-v)))
             }
-            typ => {
-                if typ.type_flags().intersects(TypeFlags::NUMBER) {
+            ty => {
+                if ty.type_flags().intersects(TypeFlags::NUMBER) {
                     operand.0
                 } else {
                     self.call_metamethod(env, &operand, "_unm", &Vec::new(), true, "negation")

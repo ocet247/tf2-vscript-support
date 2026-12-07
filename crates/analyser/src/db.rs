@@ -286,9 +286,9 @@ impl VScriptDatabase for Database {
         let vscript_lib = self.vscript_lib()?;
 
         let symbol = self.find_symbol(vscript_lib, &[class])?;
-        let typ = &symbol.get_data(self).ty;
+        let ty = &symbol.get_data(self).ty;
 
-        let Ok(id) = typ.to_class() else {
+        let Ok(id) = ty.to_class() else {
             log::warn!("Trying to get type of '{class}' but it doesn't point to a class");
             return None;
         };
@@ -459,10 +459,10 @@ impl Database {
             .unwrap_or_else(|| panic!("Builtin '{name}' not found"));
 
         let source = analysis(self, file);
-        let typ = &source.arena[symbol.idx()].ty;
+        let ty = &source.arena[symbol.idx()].ty;
 
-        let Ok(id) = typ.to_class() else {
-            panic!("'{name}' member is not of type 'class', {typ:?}");
+        let Ok(id) = ty.to_class() else {
+            panic!("'{name}' member is not of type 'class', {ty:?}");
         };
 
         Builtin {
