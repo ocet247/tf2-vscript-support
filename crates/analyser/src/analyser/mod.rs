@@ -972,7 +972,7 @@ impl<'db> Analyser<'db> {
                 env,
                 Symbol {
                     name,
-                    ty: ty,
+                    ty,
                     kind: SymbolKind::SignatureParameter,
                     name_range,
                     node: SyntaxNodePtr::new(param.syntax()),
@@ -2362,7 +2362,7 @@ impl<'db> Analyser<'db> {
                 Some(match &self.get(id).back {
                     FunctionBack::Return(ty) => ty.this_to_concrete(context),
                     FunctionBack::Generator(idx) => Type::Primitive(Primitive::Generator(Some(
-                        GeneratorId::new(id.file(), idx.clone()),
+                        GeneratorId::new(id.file(), *idx),
                     ))),
                 })
             }
@@ -3070,7 +3070,7 @@ impl<'db> Analyser<'db> {
                         let new = self.arena[id].returning.merge(&Type::NULL);
                         self.arena[id].returning = new;
                     }
-                };
+                }
             }
         }
     }
@@ -3141,7 +3141,7 @@ impl<'db> Analyser<'db> {
             NativeFunction::FindEntity => {
                 return self.find_entity(arguments);
             }
-            _ => {}
+            NativeFunction::Type => {}
         }
         None
     }
@@ -4649,6 +4649,28 @@ impl<'db> Analyser<'db> {
     }
 
     fn analyse_yield(&mut self, env: &mut Env, stmt: &YieldStatement) {
+        let Some(function) = self.current_function() else {
+            self.diagnostics.push(Diagnostic {
+                message: "Yielding outside of the function renders the file non-functional"
+                    .to_owned(),
+                range: stmt.syntax().text_range(),
+                severity: DiagnosticSeverity::Error,
+            });
+            if let Some(value) = stmt.value() {
+                self.analyse_expr(env, &value);
+            }
+            return;
+        };
+
+        if let FunctionBack::Return(ty) = self.arena[function].back.clone() {
+            let gen_idx = self.arena.alloc(GeneratorData {
+                returning: ty,
+                yielding: Type::Never,
+            });
+
+            self.arena[function].back = FunctionBack::Generator(gen_idx);
+        }
+
         let value = stmt.value().map_or_else(
             || TypeWithRange(Type::NULL, stmt.syntax().text_range()),
             |v| {
@@ -4661,53 +4683,25 @@ impl<'db> Analyser<'db> {
             },
         );
 
-        let Some(function) = self.current_function() else {
-            self.diagnostics.push(Diagnostic {
-                message: "Yielding in the source file execution scope".to_owned(),
-                range: stmt.syntax().text_range(),
-                severity: DiagnosticSeverity::Warning,
-            });
+        // self.arena[function].back = FunctionBack::Generator(gen_idx);
+
+        let FunctionBack::Generator(idx) = self.arena[function].back.clone() else {
             return;
         };
 
-        // if self
-        //     .imp(function)
-        //     .flags
-        //     .intersects(FunctionFlags::RETURN_EXPLICIT)
-        // {
-        //     self.diagnostics.push(Diagnostic {
-        //         message: "Yielding while having an explicit return value".to_owned(),
-        //         range: stmt.syntax().text_range(),
-        //         severity: DiagnosticSeverity::Warning,
-        //     });
-        //     return;
-        // }
+        let is_explicit = self
+            .imp(function)
+            .flags
+            .intersects(FunctionFlags::YIELD_EXPLICIT);
 
-        match self.arena[function].back.clone() {
-            FunctionBack::Return(ty) => {
-                let gen_idx = self.arena.alloc(GeneratorData {
-                    returning: ty,
-                    yielding: value.0,
-                });
+        let new = self.update_type(
+            &self.arena[idx].yielding.clone(),
+            is_explicit,
+            &value,
+            TypeCheckContext::Yield,
+        );
 
-                self.arena[function].back = FunctionBack::Generator(gen_idx);
-            }
-            FunctionBack::Generator(idx) => {
-                let is_explicit = self
-                    .imp(function)
-                    .flags
-                    .intersects(FunctionFlags::YIELD_EXPLICIT);
-
-                let new = self.update_type(
-                    &self.arena[idx].yielding.clone(),
-                    is_explicit,
-                    &value,
-                    TypeCheckContext::Yield,
-                );
-
-                self.arena[idx].yielding = new;
-            }
-        }
+        self.arena[idx].yielding = new;
     }
 
     fn analyse_continue(&mut self, env: &mut Env, stmt: &ContinueStatement) {
