@@ -1,8 +1,8 @@
 use analyser::{
-    Analysable, AnalysisHost, DisplayType, FindSymbol, FunctionBack, FunctionId, HasTypeFlags,
-    ImportMembers, ParamsState, Primitive, ScopeId, StringKind, Symbol, SymbolFlags, SymbolKind,
-    Type, TypeFlags, TypeFormatFlags, VScriptDatabase, can_use_identifier, class_suggestions,
-    parse, table_suggestions,
+    Analysable, AnalysisHost, ArenaId, DisplayType, FindSymbol, FunctionBack, FunctionId,
+    GeneratorId, HasTypeFlags, ImportMembers, ParamsState, Primitive, ScopeId, StringKind, Symbol,
+    SymbolFlags, SymbolKind, Type, TypeFlags, TypeFormatFlags, VScriptDatabase, can_use_identifier,
+    class_suggestions, parse, table_suggestions,
 };
 use line_index::LineIndex;
 use lsp_types::{
@@ -1516,25 +1516,36 @@ fn completion_doc_auto_generated(
         }
 
         match &func.back {
-            FunctionBack::Return(typ) => {
-                if *typ != Type::NULL {
+            FunctionBack::Return(ty) => {
+                if *ty != Type::NULL {
                     stop_idx += 1;
 
                     let _ = write!(
                         text,
                         "\n * @returns {{${{{stop_idx}:{}}}}}",
-                        host.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                        host.type_to_str(ty, TypeFormatFlags::NO_LITERALS)
                     );
                 }
             }
-            FunctionBack::Yield(typ) => {
+            FunctionBack::Generator(idx) => {
+                let data = host.get(GeneratorId::new(id.file(), *idx));
                 stop_idx += 1;
 
                 let _ = write!(
                     text,
                     "\n * @yields {{${{{stop_idx}:{}}}}}",
-                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS)
+                    host.type_to_str(&data.yielding, TypeFormatFlags::NO_LITERALS)
                 );
+
+                if data.returning != Type::NULL {
+                    stop_idx += 1;
+
+                    let _ = write!(
+                        text,
+                        "\n * @returns {{${{{stop_idx}:{}}}}}",
+                        host.type_to_str(&data.returning, TypeFormatFlags::NO_LITERALS)
+                    );
+                }
             }
         }
 

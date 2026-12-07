@@ -206,8 +206,17 @@ impl VScriptDatabase for Database {
     }
 
     fn get_script(&self, path_text: &str) -> Result<File, String> {
-        let ScriptsState::Specified(scripts_url) = &self.scripts_state else {
-            return Err("No script directory specified".into());
+        let scripts_url = match &self.scripts_state {
+            ScriptsState::NoRootSpecified => {
+                return Err("No tf2 root installation directory specified".to_owned());
+            }
+            ScriptsState::InvalidRoot => {
+                return Err("Invalid tf2 root installation directory".to_owned());
+            }
+            ScriptsState::NoScriptDirectory => {
+                return Err("No 'tf/scripts/vscripts' found in the tf2 root".to_owned());
+            }
+            ScriptsState::Specified(scripts_url) => scripts_url,
         };
 
         let path = path_text.replace('\\', "/");

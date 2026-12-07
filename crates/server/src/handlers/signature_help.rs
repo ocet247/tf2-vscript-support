@@ -1,6 +1,6 @@
 use analyser::{
-    Analysable, AnalysisHost, FunctionBack, FunctionIdResolution, ParamsState, Primitive, Type,
-    TypeFormatFlags, VScriptDatabase, parse,
+    Analysable, AnalysisHost, FunctionIdResolution, ParamsState, Primitive, Type, TypeFormatFlags,
+    VScriptDatabase, parse,
 };
 use lsp_types::{
     Documentation, MarkupContent, MarkupKind, ParameterInformation, ParameterLabel, SignatureHelp,
@@ -166,23 +166,8 @@ pub fn handle_signature_help<Db: VScriptDatabase>(
         label.push('!');
     }
 
-    match &func.back {
-        FunctionBack::Return(typ) => {
-            if *typ != Type::NULL {
-                let _ = write!(
-                    label,
-                    " -> {}",
-                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
-                );
-            }
-        }
-        FunctionBack::Yield(typ) => {
-            let _ = write!(
-                label,
-                " ~> {}",
-                host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
-            );
-        }
+    if let Some(back_str) = host.materialise_function_back(id) {
+        label.push_str(&back_str);
     }
 
     Ok(Some(SignatureHelp {

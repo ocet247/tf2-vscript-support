@@ -138,6 +138,9 @@ pub enum SyntaxKind {
     DocGeneratorArrow,
     DocFunctionParameter,
     DocFunctionReturn,
+    DocGeneratorYield,
+    DocGeneratorReturn,
+    DocGeneratorInfo,
     DocIdentifier,
     DocText,
 

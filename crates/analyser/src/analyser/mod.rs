@@ -7,10 +7,10 @@ use rustc_hash::FxHashMap;
 use sq_3_parser::{
     AstChildren, AstNode, SyntaxKind, SyntaxNode, SyntaxNodePtr, SyntaxToken, TextRange, TextSize,
     ast::{
-        self, ArrayLiteralExpression, ArrowKind, BaseExpression, BinaryExpression, BinaryOperator,
+        self, ArrayLiteralExpression, BaseExpression, BinaryExpression, BinaryOperator,
         BlockStatement, BreakStatement, CallExpression, ClassExpression, ClassStatement,
         CloneExpression, ConditionalExpression, ConstStatement, ContinueStatement,
-        DeleteExpression, DoWhileStatement, DocComment, DocType, DocTypeFunction,
+        DeleteExpression, DoWhileStatement, DocComment, DocFunctionBack, DocType, DocTypeFunction,
         ElementAccessExpression, EnumStatement, Expr, ExpressionStatement, ExpressionWrapper,
         ForEachStatement, ForInitialiserKind, ForStatement, FunctionBody, FunctionExpression,
         FunctionStatement, HasBody, HasDoc, HasDocDescription, HasDocName, HasDocType, HasDocTypes,
@@ -601,10 +601,6 @@ impl<'db> Analyser<'db> {
         ArrayId::new(self.file, self.arena.alloc(ArrayData { kind }))
     }
 
-    fn generator(&mut self, ret: Type) -> GeneratorId {
-        GeneratorId::new(self.file, self.arena.alloc(GeneratorData { ret }))
-    }
-
     fn string(&mut self, token_result: &(StringNameKind, SyntaxToken)) -> StringLiteralId {
         let (left_offset, right_offset, text) = match token_result.0 {
             StringNameKind::Normal => {
@@ -1015,13 +1011,28 @@ impl<'db> Analyser<'db> {
 
         self.arena[idx].params_state = params_state;
 
-        let back = func.ret().map_or(FunctionBack::Return(Type::NULL), |ret| {
-            let ret_type = self.doc_type(env, ret.types(), offset).unwrap_or(Type::ANY);
-            match ret.arrow_token() {
-                Some((ArrowKind::Generator, _)) => FunctionBack::Yield(ret_type),
-                _ => FunctionBack::Return(ret_type),
-            }
-        });
+        let back = func
+            .back()
+            .map_or(FunctionBack::Return(Type::NULL), |ret| match ret {
+                DocFunctionBack::Return(ret) => {
+                    let ret_type = self.doc_type(env, ret.types(), offset).unwrap_or(Type::ANY);
+                    FunctionBack::Return(ret_type)
+                }
+                DocFunctionBack::Generator(info) => {
+                    let yielding = info
+                        .yields()
+                        .and_then(|y| self.doc_type(env, y.types(), offset))
+                        .unwrap_or(Type::ANY);
+                    let returning = info
+                        .returns()
+                        .and_then(|r| self.doc_type(env, r.types(), offset))
+                        .unwrap_or(Type::NULL);
+                    FunctionBack::Generator(self.arena.alloc(GeneratorData {
+                        yielding,
+                        returning,
+                    }))
+                }
+            });
         self.arena[idx].back = back;
 
         FunctionId::new(self.file, idx)
@@ -1507,7 +1518,7 @@ impl<'db> Analyser<'db> {
                         i + 1
                     ),
                     range: self.get(act_param).name_range,
-                    severity: DiagnosticSeverity::Information,
+                    severity: DiagnosticSeverity::Hint,
                 });
             }
 
@@ -1549,13 +1560,32 @@ impl<'db> Analyser<'db> {
                     ok = false;
                 }
             }
-            (FunctionBack::Yield(exp_ret), FunctionBack::Yield(act_ret)) => {
-                if !self.type_accepts(&exp_ret, &act_ret) {
+            (FunctionBack::Generator(exp_idx), FunctionBack::Generator(act_idx)) => {
+                let exp_yld = &self.arena[exp_idx].yielding;
+                let act_yld = &self.arena[act_idx].yielding;
+
+                if !self.type_accepts(exp_yld, act_yld) {
                     self.diagnostics.push(Diagnostic {
                         message: format!(
                             "Generator yields '{}', which is incompatible with the expected yield type '{}'",
-                            self.type_to_str(&act_ret, TypeFormatFlags::NO_LITERALS),
-                            self.type_to_str(&exp_ret, TypeFormatFlags::NO_LITERALS),
+                            self.type_to_str(act_yld, TypeFormatFlags::NO_LITERALS),
+                            self.type_to_str(exp_yld, TypeFormatFlags::NO_LITERALS),
+                        ),
+                        range: error_range,
+                        severity: DiagnosticSeverity::Warning,
+                    });
+                    ok = false;
+                }
+
+                let exp_ret = &self.arena[exp_idx].returning;
+                let act_ret = &self.arena[act_idx].returning;
+
+                if !self.type_accepts(exp_ret, act_ret) {
+                    self.diagnostics.push(Diagnostic {
+                        message: format!(
+                            "Generator returns '{}', which is incompatible with the expected return type '{}'",
+                            self.type_to_str(act_ret, TypeFormatFlags::NO_LITERALS),
+                            self.type_to_str(exp_ret, TypeFormatFlags::NO_LITERALS),
                         ),
                         range: error_range,
                         severity: DiagnosticSeverity::Warning,
@@ -2153,7 +2183,7 @@ impl<'db> Analyser<'db> {
                 Some((Type::INTEGER, typ))
             }
             Primitive::Generator(id) => {
-                let typ = id.map_or(Type::ANY, |id| self.get(id).ret.clone());
+                let typ = id.map_or(Type::ANY, |id| self.get(id).yielding.clone());
                 Some((Type::INTEGER, typ))
             }
             Primitive::String { .. } => Some((Type::INTEGER, Type::INTEGER)),
@@ -2330,9 +2360,9 @@ impl<'db> Analyser<'db> {
 
                 Some(match &self.get(id).back {
                     FunctionBack::Return(typ) => typ.this_to_concrete(context),
-                    FunctionBack::Yield(typ) => {
-                        Type::Primitive(Primitive::Generator(Some(self.generator(typ.clone()))))
-                    }
+                    FunctionBack::Generator(idx) => Type::Primitive(Primitive::Generator(Some(
+                        GeneratorId::new(id.file(), idx.clone()),
+                    ))),
                 })
             }
             Primitive::Class(id) => {
@@ -2631,29 +2661,31 @@ impl<'db> Analyser<'db> {
             return;
         }
 
-        if self
-            .imp(idx)
-            .flags
-            .intersects(FunctionFlags::YIELD_EXPLICIT)
-        {
-            self.diagnostics.push(Diagnostic {
-                message: "Function cannot both yield and return. This tag is being ignored"
-                    .to_owned(),
-                range: tag.syntax().text_range(),
-                severity: DiagnosticSeverity::Information,
-            });
-            return;
-        }
+        // if self
+        //     .imp(idx)
+        //     .flags
+        //     .intersects(FunctionFlags::YIELD_EXPLICIT)
+        // {
+        //     self.diagnostics.push(Diagnostic {
+        //         message: "Function cannot both yield and return. This tag is being ignored"
+        //             .to_owned(),
+        //         range: tag.syntax().text_range(),
+        //         severity: DiagnosticSeverity::Information,
+        //     });
+        //     return;
+        // }
 
-        let Some(typ) = tag.ty() else {
-            return;
-        };
+        self.imp_mut(idx).flags |= FunctionFlags::RETURN_EXPLICIT;
+        let doc_type = tag
+            .ty()
+            .and_then(|ty| self.doc_type(env, ty.types(), offset))
+            .unwrap_or(Type::ANY);
 
-        let doc_type = self.doc_type(env, typ.types(), offset);
-
-        if let Some(typ) = doc_type {
-            self.imp_mut(idx).flags |= FunctionFlags::RETURN_EXPLICIT;
-            self.arena[idx].back = FunctionBack::Return(typ);
+        match self.arena[idx].back.clone() {
+            FunctionBack::Return(_) => self.arena[idx].back = FunctionBack::Return(doc_type),
+            FunctionBack::Generator(idx) => {
+                self.arena[idx].returning = doc_type;
+            }
         }
     }
 
@@ -2756,27 +2788,39 @@ impl<'db> Analyser<'db> {
             return;
         }
 
-        if self
-            .imp(idx)
-            .flags
-            .intersects(FunctionFlags::RETURN_EXPLICIT)
-        {
-            self.diagnostics.push(Diagnostic {
-                message: "Function cannot both yield and return. This tag is being ignored"
-                    .to_owned(),
-                range: tag.syntax().text_range(),
-                severity: DiagnosticSeverity::Information,
-            });
-            return;
-        }
+        // if self
+        //     .imp(idx)
+        //     .flags
+        //     .intersects(FunctionFlags::RETURN_EXPLICIT)
+        // {
+        //     self.diagnostics.push(Diagnostic {
+        //         message: "Function cannot both yield and return. This tag is being ignored"
+        //             .to_owned(),
+        //         range: tag.syntax().text_range(),
+        //         severity: DiagnosticSeverity::Information,
+        //     });
+        //     return;
+        // }
 
         self.imp_mut(idx).flags |= FunctionFlags::YIELD_EXPLICIT;
-        self.arena[idx].back = FunctionBack::Yield(Type::ANY);
 
-        let Some(typ) = tag.ty() else { return };
+        let yielding = tag
+            .ty()
+            .and_then(|ty| self.doc_type(env, ty.types(), offset))
+            .unwrap_or(Type::ANY);
 
-        if let Some(doc_type) = self.doc_type(env, typ.types(), offset) {
-            self.arena[idx].back = FunctionBack::Yield(doc_type);
+        match self.arena[idx].back.clone() {
+            FunctionBack::Generator(gen_idx) => {
+                self.arena[gen_idx].yielding = yielding;
+            }
+            FunctionBack::Return(ty) => {
+                let gen_idx = self.arena.alloc(GeneratorData {
+                    yielding,
+                    returning: ty,
+                });
+
+                self.arena[idx].back = FunctionBack::Generator(gen_idx);
+            }
         }
     }
 
@@ -2961,11 +3005,6 @@ impl<'db> Analyser<'db> {
             .flags
             .intersects(FunctionFlags::RETURN_EXPLICIT);
 
-        let is_yield_explicit = self
-            .imp(idx)
-            .flags
-            .intersects(FunctionFlags::YIELD_EXPLICIT);
-
         let mut env = Env::new();
         match body {
             FunctionBody::Expr(expr) => {
@@ -2979,7 +3018,7 @@ impl<'db> Analyser<'db> {
                 let ret = match &self.arena[idx].back {
                     FunctionBack::Return(ret) => ret.clone(),
                     // Lambdas can't be generators -> omit error?
-                    FunctionBack::Yield(_) => return,
+                    FunctionBack::Generator { .. } => return,
                 };
 
                 let new =
@@ -2998,7 +3037,7 @@ impl<'db> Analyser<'db> {
                     return;
                 }
 
-                let new = match &self.arena[idx].back.clone() {
+                match self.arena[idx].back.clone() {
                     FunctionBack::Return(ret) => {
                         // In cases where we cannot prove whether the env is reachable or not
                         // we don't want to trigger false errors
@@ -3012,9 +3051,10 @@ impl<'db> Analyser<'db> {
                             return;
                         }
                         let new = ret.merge(&Type::NULL);
-                        FunctionBack::Return(new)
+
+                        self.arena[idx].back = FunctionBack::Return(new);
                     }
-                    FunctionBack::Yield(yld) => {
+                    FunctionBack::Generator(id) => {
                         // Same as above
                         // let new = self.update_type(
                         //     yld,
@@ -3022,15 +3062,14 @@ impl<'db> Analyser<'db> {
                         //     &TypeWithRange(Type::NULL, stmt.syntax().text_range()),
                         //     CheckTypeSource::Yield,
                         // );
-                        if is_yield_explicit {
+                        if is_return_explicit {
                             return;
                         }
-                        let new = yld.merge(&Type::NULL);
-                        FunctionBack::Yield(new)
+
+                        let new = self.arena[id].returning.merge(&Type::NULL);
+                        self.arena[id].returning = new;
                     }
                 };
-
-                self.arena[idx].back = new;
             }
         }
     }
@@ -4589,29 +4628,26 @@ impl<'db> Analyser<'db> {
         //     self.arena[function].back = FunctionBack::Return(value.0);
         //     return;
         // }
+        let is_explicit = self
+            .imp(function)
+            .flags
+            .intersects(FunctionFlags::RETURN_EXPLICIT);
 
-        match &self.arena[function].back {
+        match self.arena[function].back.clone() {
             FunctionBack::Return(ret) => {
-                let is_explicit = self
-                    .imp(function)
-                    .flags
-                    .intersects(FunctionFlags::RETURN_EXPLICIT);
-
-                let new =
-                    self.update_type(&ret.clone(), is_explicit, &value, TypeCheckContext::Return);
+                let new = self.update_type(&ret, is_explicit, &value, TypeCheckContext::Return);
 
                 self.arena[function].back = FunctionBack::Return(new);
             }
-            FunctionBack::Yield(ret) => {
-                let is_explicit = self
-                    .imp(function)
-                    .flags
-                    .intersects(FunctionFlags::YIELD_EXPLICIT);
+            FunctionBack::Generator(idx) => {
+                let new = self.update_type(
+                    &self.arena[idx].returning.clone(),
+                    is_explicit,
+                    &value,
+                    TypeCheckContext::Yield,
+                );
 
-                let new =
-                    self.update_type(&ret.clone(), is_explicit, &value, TypeCheckContext::Yield);
-
-                self.arena[function].back = FunctionBack::Yield(new);
+                self.arena[idx].returning = new;
             }
         }
     }
@@ -4638,31 +4674,44 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        if self
-            .imp(function)
-            .flags
-            .intersects(FunctionFlags::RETURN_EXPLICIT)
-        {
-            self.diagnostics.push(Diagnostic {
-                message: "Yielding while having an explicit return value".to_owned(),
-                range: stmt.syntax().text_range(),
-                severity: DiagnosticSeverity::Warning,
-            });
-            return;
+        // if self
+        //     .imp(function)
+        //     .flags
+        //     .intersects(FunctionFlags::RETURN_EXPLICIT)
+        // {
+        //     self.diagnostics.push(Diagnostic {
+        //         message: "Yielding while having an explicit return value".to_owned(),
+        //         range: stmt.syntax().text_range(),
+        //         severity: DiagnosticSeverity::Warning,
+        //     });
+        //     return;
+        // }
+
+        match self.arena[function].back.clone() {
+            FunctionBack::Return(ty) => {
+                let gen_idx = self.arena.alloc(GeneratorData {
+                    returning: ty,
+                    yielding: value.0,
+                });
+
+                self.arena[function].back = FunctionBack::Generator(gen_idx);
+            }
+            FunctionBack::Generator(idx) => {
+                let is_explicit = self
+                    .imp(function)
+                    .flags
+                    .intersects(FunctionFlags::YIELD_EXPLICIT);
+
+                let new = self.update_type(
+                    &self.arena[idx].yielding.clone(),
+                    is_explicit,
+                    &value,
+                    TypeCheckContext::Yield,
+                );
+
+                self.arena[idx].yielding = new;
+            }
         }
-
-        let yields = match &self.arena[function].back {
-            FunctionBack::Return(ty) | FunctionBack::Yield(ty) => ty.clone(),
-        };
-
-        let is_explicit = self
-            .imp(function)
-            .flags
-            .intersects(FunctionFlags::YIELD_EXPLICIT);
-
-        let new = self.update_type(&yields, is_explicit, &value, TypeCheckContext::Yield);
-
-        self.arena[function].back = FunctionBack::Yield(new);
     }
 
     fn analyse_continue(&mut self, env: &mut Env, stmt: &ContinueStatement) {
@@ -6515,7 +6564,10 @@ impl<'db> Analyser<'db> {
         };
         let ty = self.analyse_expr(env, &operand).0;
         match ty.to_generator() {
-            Ok(id) => self.get(id).ret.clone(),
+            Ok(id) => {
+                let data = self.get(id);
+                data.yielding.merge(&data.returning)
+            }
             Err(ToPrimitiveError::WrongType) => {
                 self.diagnostics.push(Diagnostic {
                     message: "Only generators can be resumed".to_owned(),

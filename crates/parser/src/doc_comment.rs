@@ -1,6 +1,9 @@
 use rowan::{TextRange, TextSize};
 
-use crate::{Event, Marker, SyntaxError, SyntaxKind};
+use crate::{
+    Event, Marker, SyntaxError,
+    SyntaxKind::{self},
+};
 
 #[derive(Debug, Default)]
 pub struct DocComment<'a> {
@@ -458,9 +461,28 @@ impl<'a> DocComment<'a> {
         self.next();
         self.next();
         self.finish_token(start, arrow);
+
+        if arrow == SyntaxKind::DocArrow {
+            self.skip_trivia();
+            self.parse_types();
+            self.finish(ret_m, SyntaxKind::DocFunctionReturn);
+            return SyntaxKind::DocTypeFunction;
+        }
+
+        let gen_yield_m = self.start();
         self.skip_trivia();
         self.parse_types();
-        self.finish(ret_m, SyntaxKind::DocFunctionReturn);
+        self.finish(gen_yield_m, SyntaxKind::DocGeneratorYield);
+        self.skip_trivia();
+        if self.peek() == Some(',') {
+            self.char_token(SyntaxKind::DocComma);
+            let gen_ret_m = self.start();
+            self.skip_trivia();
+            self.parse_types();
+            self.finish(gen_ret_m, SyntaxKind::DocGeneratorReturn);
+        }
+
+        self.finish(ret_m, SyntaxKind::DocGeneratorInfo);
 
         SyntaxKind::DocTypeFunction
     }

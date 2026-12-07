@@ -26,7 +26,7 @@ use sq_3_parser::{
 };
 
 use crate::{
-    arena::{ArrayId, ClassId, EnumId, GeneratorId, SourceArena, TableId},
+    arena::SourceArena,
     class::Inherits,
     db::{top_const_members, top_root_members, top_source_and_root_members, top_source_members},
     function::FunctionImpl,
@@ -36,7 +36,9 @@ use crate::{
     types::primitive_to_str_generic,
 };
 
-pub use arena::{ArenaId, FunctionId, ScopeId, SymbolId};
+pub use arena::{
+    ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, ScopeId, SymbolId, TableId,
+};
 pub use db::{
     Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
     VScriptDbInitConfig, analysis, class_suggestions, parse, table_suggestions,
@@ -63,6 +65,7 @@ pub enum DiagnosticSeverity {
     Error,
     Warning,
     Information,
+    Hint,
     UnnecessaryWarn,
     UnnecessaryHint,
     Deprecated,
@@ -935,21 +938,38 @@ pub trait Analysable {
                 if expand.contains(TypeFormatFlags::GENERATOR_YIELD_TYPE)
                     && !visiting.generators.contains(id) =>
             {
-                let ty = &self.get(*id).ret;
-
-                if *ty == Type::ANY {
-                    return "generator".into();
-                }
-
                 visiting.generators.push(*id);
-                let s = format!(
-                    "generator<{}>",
-                    self.type_to_str_inner(ty, expand, visiting)
-                );
+
+                let mut s = String::from("generator<");
+                let insides = self.generator_to_str_inner(*id, expand, visiting);
+                s.push_str(&insides);
+                s.push('>');
+
                 visiting.generators.pop();
                 s.into_boxed_str()
             }
             _ => primitive_to_str_generic(primitive).into(),
+        }
+    }
+
+    #[allow(private_interfaces)]
+    fn generator_to_str_inner(
+        &self,
+        id: GeneratorId,
+        expand: TypeFormatFlags,
+        visiting: &mut Visiting,
+    ) -> Box<str> {
+        let data = self.get(id);
+
+        match (&data.yielding, &data.returning) {
+            // (&Type::ANY, &Type::NULL) => None,
+            (_, &Type::NULL) => self.type_to_str_inner(&data.yielding, expand, visiting),
+            (_, _) => format!(
+                "{}, {}",
+                self.type_to_str_inner(&data.yielding, expand, visiting),
+                self.type_to_str_inner(&data.returning, expand, visiting)
+            )
+            .into_boxed_str(),
         }
     }
 
@@ -1220,24 +1240,10 @@ pub trait Analysable {
             label.push('!');
         }
 
-        match &func.back {
-            FunctionBack::Return(typ) => {
-                if *typ != Type::NULL {
-                    let _ = write!(
-                        label,
-                        " -> {}",
-                        self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
-                    );
-                }
-            }
-            FunctionBack::Yield(typ) => {
-                let _ = write!(
-                    label,
-                    " ~> {}",
-                    self.type_to_str_inner(typ, TypeFormatFlags::NO_LITERALS, visiting)
-                );
-            }
+        if let Some(back_str) = self.materialise_function_back(id) {
+            label.push_str(&back_str);
         }
+
         visiting.functions.pop();
 
         label
@@ -1298,6 +1304,34 @@ pub trait Analysable {
 
         let ty = self.type_at(parent.text_range()).unwrap_or(declared);
         Some((id, ty))
+    }
+
+    fn materialise_function_back(&self, id: FunctionId) -> Option<String> {
+        match &self.get(id).back {
+            FunctionBack::Return(ty) => {
+                if *ty == Type::NULL {
+                    return None;
+                }
+
+                Some(format!(
+                    " -> {}",
+                    self.type_to_str(ty, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
+                ))
+            }
+            FunctionBack::Generator(idx) => {
+                let id = GeneratorId::new(id.file(), *idx);
+                let mut result = String::from(" ~> ");
+
+                let insides = self.generator_to_str_inner(
+                    id,
+                    TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS,
+                    &mut Visiting::default(),
+                );
+                result.push_str(&insides);
+
+                Some(result)
+            }
+        }
     }
 
     fn materialise_function_params(&self, id: FunctionId) -> String {

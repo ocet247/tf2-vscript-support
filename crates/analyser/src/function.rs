@@ -1,7 +1,8 @@
+use la_arena::Idx;
 use line_index::TextRange;
 use sq_3_parser::SyntaxNodePtr;
 
-use crate::{arena::SymbolId, types::Type};
+use crate::{arena::SymbolId, generator::GeneratorData, types::Type};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub enum ParamsState {
@@ -14,7 +15,8 @@ pub enum ParamsState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FunctionBack {
     Return(Type),
-    Yield(Type),
+    Generator(Idx<GeneratorData>),
+    // Yield { yielding: Type, returning: Type },
 }
 
 impl FunctionBack {

@@ -111,6 +111,7 @@ fn compute_semantic_diagnostics<Db: VScriptDatabase>(db: &Db, file: File) -> Vec
                 analyser::DiagnosticSeverity::Information => {
                     (DiagnosticSeverity::INFORMATION, None)
                 }
+                analyser::DiagnosticSeverity::Hint => (DiagnosticSeverity::HINT, None),
                 analyser::DiagnosticSeverity::UnnecessaryWarn => (
                     DiagnosticSeverity::WARNING,
                     Some(vec![DiagnosticTag::UNNECESSARY]),

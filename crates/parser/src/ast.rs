@@ -1116,6 +1116,20 @@ impl DocTypeName {
 ast_node!(DocTypeArray, DocTypeArray);
 impl HasDocTypes for DocTypeArray {}
 
+ast_node!(DocTypeFunction, DocTypeFunction);
+
+impl DocTypeFunction {
+    #[must_use]
+    pub fn parameters(&self) -> AstChildren<DocFunctionParameter> {
+        support::children(self.syntax())
+    }
+
+    #[must_use]
+    pub fn back(&self) -> Option<DocFunctionBack> {
+        support::child(&self.0)
+    }
+}
+
 ast_node!(DocFunctionParameter, DocFunctionParameter);
 impl HasDocTypes for DocFunctionParameter {}
 
@@ -1136,31 +1150,29 @@ impl DocFunctionParameter {
     }
 }
 
+ast_enum!(DocFunctionBack {
+    Return(DocFunctionReturn),
+    Generator(DocGeneratorInfo),
+});
+
 ast_node!(DocFunctionReturn, DocFunctionReturn);
 impl HasDocTypes for DocFunctionReturn {}
 
-ast_token_enum!(ArrowKind {
-    DocArrow => Normal,
-    DocGeneratorArrow => Generator,
-});
+ast_node!(DocGeneratorYield, DocGeneratorYield);
+impl HasDocTypes for DocGeneratorYield {}
 
-impl DocFunctionReturn {
+ast_node!(DocGeneratorReturn, DocGeneratorReturn);
+impl HasDocTypes for DocGeneratorReturn {}
+
+ast_node!(DocGeneratorInfo, DocGeneratorInfo);
+impl DocGeneratorInfo {
     #[must_use]
-    pub fn arrow_token(&self) -> Option<(ArrowKind, SyntaxToken)> {
-        ArrowKind::token(&self.0)
-    }
-}
-
-ast_node!(DocTypeFunction, DocTypeFunction);
-
-impl DocTypeFunction {
-    #[must_use]
-    pub fn parameters(&self) -> AstChildren<DocFunctionParameter> {
-        support::children(self.syntax())
+    pub fn yields(&self) -> Option<DocGeneratorYield> {
+        support::child(&self.0)
     }
 
     #[must_use]
-    pub fn ret(&self) -> Option<DocFunctionReturn> {
+    pub fn returns(&self) -> Option<DocGeneratorReturn> {
         support::child(&self.0)
     }
 }

@@ -1,5 +1,5 @@
 use analyser::{
-    Analysable, AnalysisHost, ArenaId, FunctionBack, FunctionIdResolution, HasTypeFlags, LocalKind,
+    Analysable, AnalysisHost, ArenaId, FunctionId, FunctionIdResolution, HasTypeFlags, LocalKind,
     Primitive, SymbolId, SymbolKind, Type, TypeFlags, TypeFormatFlags, VScriptDatabase, parse,
 };
 use line_index::{LineIndex, TextRange};
@@ -396,7 +396,7 @@ fn return_value_hints(
     host: &AnalysisHost,
     range: TextRange,
 ) -> impl Iterator<Item = InlayHint> {
-    host.all_functions().filter_map(move |(_, func, imp)| {
+    host.all_functions().filter_map(move |(idx, _, imp)| {
         let parameter_list = imp
             .node
             .to_node(root)
@@ -410,24 +410,7 @@ fn return_value_hints(
 
         let position = positions::position(line_idx, offset)?;
 
-        let text = match &func.back {
-            FunctionBack::Return(typ) => {
-                if *typ == Type::NULL {
-                    return None;
-                }
-
-                format!(
-                    "-> {}",
-                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
-                )
-            }
-            FunctionBack::Yield(typ) => {
-                format!(
-                    "~> {}",
-                    host.type_to_str(typ, TypeFormatFlags::NO_LITERALS_AND_FUNCTIONS)
-                )
-            }
-        };
+        let text = host.materialise_function_back(FunctionId::new(host.file(), idx))?;
 
         Some(InlayHint {
             position,
