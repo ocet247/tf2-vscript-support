@@ -1,5 +1,10 @@
 # Changelog
 
+## [3.6.8]
+- Allow generators to have both yield and return type
+- Fix metamethods returning not returning `any`, causing warnings
+- Fix logical operators narrowing unintentionally
+
 ## [3.6.7]
 - Improve generator display
 - Fix stack overflow now for sure?
