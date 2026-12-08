@@ -1433,6 +1433,7 @@ pub fn token_name_range(token: &SyntaxToken) -> TextRange {
     }
 }
 
+#[must_use]
 pub fn name_range_of_expr(expr: &Expr) -> Option<TextRange> {
     match expr {
         Expr::Name(name) => Some(name.identifier()?.text_range()),

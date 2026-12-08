@@ -134,6 +134,8 @@ pub enum SyntaxKind {
     DocCloseBracket,
     DocOpenParenthesis,
     DocCloseParenthesis,
+    DocOpenAngle,
+    DocCloseAngle,
     DocArrow,
     DocGeneratorArrow,
     DocFunctionParameter,
@@ -255,6 +257,9 @@ pub enum SyntaxKind {
     DocTypeName,
     DocTypeArray,
     DocTypeFunction,
+
+    DocGeneric,
+    DocGenericParam,
 
     UnknownTag,
     ParamTag,

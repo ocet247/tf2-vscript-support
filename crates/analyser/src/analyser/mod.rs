@@ -862,7 +862,41 @@ impl<'db> Analyser<'db> {
                     "table" => Type::TABLE,
                     "class" => Type::CLASS,
                     "function" => Type::FUNCTION,
-                    "generator" => Type::GENERATOR,
+                    "generator" => {
+                        let Some(generic) = name.generic() else {
+                            return Some(Type::GENERATOR);
+                        };
+
+                        let mut params = generic.params();
+                        let Some(yielding) = params
+                            .next()
+                            .and_then(|p| self.doc_type(env, p.types(), offset))
+                        else {
+                            return Some(Type::GENERATOR);
+                        };
+
+                        let Some(returning) = params
+                            .next()
+                            .and_then(|p| self.doc_type(env, p.types(), offset))
+                        else {
+                            let idx = self.arena.alloc(GeneratorData {
+                                yielding,
+                                returning: Type::NULL,
+                            });
+                            return Some(Type::Primitive(Primitive::Generator(Some(
+                                GeneratorId::new(self.file, idx),
+                            ))));
+                        };
+
+                        let idx = self.arena.alloc(GeneratorData {
+                            yielding,
+                            returning,
+                        });
+
+                        Type::Primitive(Primitive::Generator(Some(GeneratorId::new(
+                            self.file, idx,
+                        ))))
+                    }
                     "thread" => Type::THREAD,
                     "weakref" => Type::WEAKREF,
                     "this" => Type::THIS,
@@ -4662,14 +4696,18 @@ impl<'db> Analyser<'db> {
             return;
         };
 
-        if let FunctionBack::Return(ty) = self.arena[function].back.clone() {
-            let gen_idx = self.arena.alloc(GeneratorData {
-                returning: ty,
-                yielding: Type::Never,
-            });
+        let idx = match self.arena[function].back.clone() {
+            FunctionBack::Return(ty) => {
+                let gen_idx = self.arena.alloc(GeneratorData {
+                    returning: ty,
+                    yielding: Type::Never,
+                });
 
-            self.arena[function].back = FunctionBack::Generator(gen_idx);
-        }
+                self.arena[function].back = FunctionBack::Generator(gen_idx);
+                gen_idx
+            }
+            FunctionBack::Generator(idx) => idx,
+        };
 
         let value = stmt.value().map_or_else(
             || TypeWithRange(Type::NULL, stmt.syntax().text_range()),
@@ -4682,12 +4720,6 @@ impl<'db> Analyser<'db> {
                 }
             },
         );
-
-        // self.arena[function].back = FunctionBack::Generator(gen_idx);
-
-        let FunctionBack::Generator(idx) = self.arena[function].back.clone() else {
-            return;
-        };
 
         let is_explicit = self
             .imp(function)

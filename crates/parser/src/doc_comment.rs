@@ -372,7 +372,33 @@ impl<'a> DocComment<'a> {
                 }
                 _ => {
                     let ident = self.identifier("Expected type's name".to_owned());
-                    if ident.is_empty() {
+                    self.skip_trivia();
+                    if self.peek() == Some('<') {
+                        let gen_m = self.start();
+                        self.char_token(SyntaxKind::DocOpenAngle);
+                        loop {
+                            let m = self.start();
+                            self.parse_types();
+                            self.finish(m, SyntaxKind::DocGenericParam);
+                            self.skip_trivia();
+
+                            match self.peek() {
+                                Some(',') => {
+                                    self.char_token(SyntaxKind::DocComma);
+                                }
+                                Some(ch) if ch.is_alphabetic() || ch == '_' => {
+                                    self.errors.push(SyntaxError {
+                                        message: "Expected ',' between generics".to_owned(),
+                                        range: self.next_char_range(),
+                                    });
+                                }
+                                _ => break,
+                            }
+                        }
+                        self.expect('>', SyntaxKind::DocCloseAngle);
+                        self.finish(gen_m, SyntaxKind::DocGeneric);
+                        self.finish(m, SyntaxKind::DocTypeName);
+                    } else if ident.is_empty() {
                         self.drop(m);
                     } else {
                         self.finish(m, SyntaxKind::DocTypeName);
@@ -381,6 +407,7 @@ impl<'a> DocComment<'a> {
             }
 
             self.skip_trivia();
+
             match self.peek() {
                 Some('|') => {
                     self.char_token(SyntaxKind::DocPipe);

@@ -1111,6 +1111,11 @@ impl DocTypeName {
     pub fn identifier(&self) -> Option<SyntaxToken> {
         support::token(&self.0, SyntaxKind::DocIdentifier)
     }
+
+    #[must_use]
+    pub fn generic(&self) -> Option<DocGeneric> {
+        support::child(&self.0)
+    }
 }
 
 ast_node!(DocTypeArray, DocTypeArray);
@@ -1174,6 +1179,17 @@ impl DocGeneratorInfo {
     #[must_use]
     pub fn returns(&self) -> Option<DocGeneratorReturn> {
         support::child(&self.0)
+    }
+}
+
+ast_node!(DocGeneric, DocGeneric);
+ast_node!(DocGenericParam, DocGenericParam);
+impl HasDocTypes for DocGenericParam {}
+
+impl DocGeneric {
+    #[must_use]
+    pub fn params(&self) -> AstChildren<DocGenericParam> {
+        support::children(&self.0)
     }
 }
 
