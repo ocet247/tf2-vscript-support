@@ -24,7 +24,10 @@ enum ScriptsState {
     NoRootSpecified,
     InvalidRoot,
     NoScriptDirectory,
-    Specified(Url),
+    Specified {
+        scripts_url: Url,
+        custom_urls: Vec<Url>,
+    },
 }
 
 #[salsa::db]
@@ -207,7 +210,7 @@ impl VScriptDatabase for Database {
     }
 
     fn get_script(&self, path_text: &str) -> Result<File, String> {
-        let scripts_url = match &self.scripts_state {
+        let (scripts_url, custom_urls) = match &self.scripts_state {
             ScriptsState::NoRootSpecified => {
                 return Err("No tf2 root installation directory specified".to_owned());
             }
@@ -217,7 +220,10 @@ impl VScriptDatabase for Database {
             ScriptsState::NoScriptDirectory => {
                 return Err("No 'tf/scripts/vscripts' found in the tf2 root".to_owned());
             }
-            ScriptsState::Specified(scripts_url) => scripts_url,
+            ScriptsState::Specified {
+                scripts_url,
+                custom_urls,
+            } => (scripts_url, custom_urls),
         };
 
         let path = path_text.replace('\\', "/");
@@ -247,40 +253,51 @@ impl VScriptDatabase for Database {
             path.push_str(".nut");
         }
 
-        let url = scripts_url
-            .join(&path)
-            .map_err(|_| "Invalid script path".to_owned())?;
+        for scripts_url in custom_urls.iter().chain(std::iter::once(scripts_url)) {
+            let Ok(url) = scripts_url.join(&path) else {
+                continue;
+            };
 
-        self.get_files()
-            .get(&url)
-            .map(|entry| *entry.value())
-            .ok_or_else(|| format!("Script not found: {path}"))
+            if let Some(entry) = self.get_files().get(&url) {
+                return Ok(*entry.value());
+            }
+        }
+
+        Err(format!("Script not found: {path}"))
     }
 
     fn script_literals(&self) -> Vec<String> {
-        let ScriptsState::Specified(scripts_url) = &self.scripts_state else {
+        let ScriptsState::Specified {
+            scripts_url,
+            custom_urls,
+        } = &self.scripts_state
+        else {
             return Vec::new();
         };
 
-        let prefix = scripts_url.path();
+        let mut literals = Vec::new();
 
-        self.get_files()
-            .iter()
-            .filter_map(|entry| {
+        for prefix in custom_urls.iter().chain(std::iter::once(scripts_url)) {
+            for entry in self.get_files().iter() {
                 let url = entry.key();
-
-                let relative = url.path().strip_prefix(prefix)?;
+                let Some(relative) = url.path().strip_prefix(prefix.path()) else {
+                    continue;
+                };
 
                 if !std::path::Path::new(relative)
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("nut"))
                 {
-                    return None;
+                    continue;
                 }
 
-                Some(relative[..relative.len() - 4].to_owned())
-            })
-            .collect()
+                literals.push(relative[..relative.len() - 4].to_owned());
+            }
+        }
+
+        literals.sort();
+        literals.dedup();
+        literals
     }
 
     fn instance_from_vscript_lib(&self, class: &str) -> Option<Type> {
@@ -375,6 +392,31 @@ impl Database {
         this
     }
 
+    fn load_script_dir(&mut self, scripts_dir: &Path, scripts_url: &Url) {
+        for entry in walkdir::WalkDir::new(scripts_dir)
+            .into_iter()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("nut"))
+        {
+            let path = entry.path();
+
+            let Ok(relative_path) = path.strip_prefix(scripts_dir) else {
+                continue;
+            };
+
+            let Some(url) = path_to_url(scripts_url, relative_path) else {
+                continue;
+            };
+
+            let Ok(text) = std::fs::read_to_string(path) else {
+                continue;
+            };
+
+            self.open_file(url, text);
+        }
+    }
+
     fn load_all_scripts(&mut self) {
         let Some(root_url) = self.config.tf2_root_url.as_ref() else {
             self.scripts_state = ScriptsState::NoRootSpecified;
@@ -386,40 +428,72 @@ impl Database {
             return;
         };
 
+        let Ok(custom_url) = root_url.join("tf/custom/") else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
         let Ok(scripts_dir) = scripts_url.to_file_path() else {
             self.scripts_state = ScriptsState::InvalidRoot;
             return;
         };
 
-        if !scripts_dir.exists() {
+        let Ok(custom_dir) = custom_url.to_file_path() else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
+        let mut custom_urls = Vec::new();
+        if custom_dir.exists()
+            && let Ok(entries) = std::fs::read_dir(&custom_dir)
+        {
+            let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
+            entries.sort_by_key(|entry| entry.file_name());
+
+            for entry in entries {
+                let path = entry.path();
+                if !path.is_dir() {
+                    continue;
+                }
+
+                let relative_path = PathBuf::from(entry.file_name()).join("scripts/vscripts");
+
+                let Some(mut custom_scripts_url) = path_to_url(&custom_url, &relative_path) else {
+                    continue;
+                };
+                if let Ok(mut segments) = custom_scripts_url.path_segments_mut() {
+                    segments.pop_if_empty();
+                    segments.push("");
+                }
+                let custom_scripts_dir = custom_scripts_url.to_file_path().ok();
+
+                if let Some(custom_scripts_dir) = custom_scripts_dir
+                    && custom_scripts_dir.is_dir()
+                {
+                    custom_urls.push(custom_scripts_url);
+                }
+            }
+        }
+
+        if scripts_dir.is_dir() {
+            self.load_script_dir(&scripts_dir, &scripts_url);
+        }
+        for custom_url in &custom_urls {
+            let Ok(custom_scripts_dir) = custom_url.to_file_path() else {
+                continue;
+            };
+            self.load_script_dir(&custom_scripts_dir, custom_url);
+        }
+
+        if !scripts_dir.is_dir() && custom_urls.is_empty() {
             self.scripts_state = ScriptsState::NoScriptDirectory;
             return;
         }
 
-        for entry in walkdir::WalkDir::new(&scripts_dir)
-            .into_iter()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_file())
-            .filter(|e| e.path().extension().and_then(|e| e.to_str()) == Some("nut"))
-        {
-            let path = entry.path();
-
-            let Ok(relative_path) = path.strip_prefix(&scripts_dir) else {
-                continue;
-            };
-
-            let Some(url) = path_to_url(&scripts_url, relative_path) else {
-                continue;
-            };
-
-            let Ok(text) = std::fs::read_to_string(path) else {
-                continue;
-            };
-
-            self.open_file(url, text);
-        }
-
-        self.scripts_state = ScriptsState::Specified(scripts_url);
+        self.scripts_state = ScriptsState::Specified {
+            scripts_url,
+            custom_urls,
+        };
     }
 
     fn init_builtins(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
