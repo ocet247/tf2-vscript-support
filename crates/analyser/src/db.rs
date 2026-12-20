@@ -23,10 +23,10 @@ enum ScriptsState {
     #[default]
     NoRootSpecified,
     InvalidRoot,
-    NoScriptDirectory,
     Specified {
-        scripts_url: Url,
-        custom_urls: Vec<Url>,
+        scripts_url: Option<Url>,
+        custom_urls: Option<Vec<Url>>,
+        downloads_url: Option<Url>,
     },
 }
 
@@ -210,20 +210,18 @@ impl VScriptDatabase for Database {
     }
 
     fn get_script(&self, path_text: &str) -> Result<File, String> {
-        let (scripts_url, custom_urls) = match &self.scripts_state {
+        let (scripts_url, custom_urls, downloads_url) = match &self.scripts_state {
             ScriptsState::NoRootSpecified => {
                 return Err("No tf2 root installation directory specified".to_owned());
             }
             ScriptsState::InvalidRoot => {
                 return Err("Invalid tf2 root installation directory".to_owned());
             }
-            ScriptsState::NoScriptDirectory => {
-                return Err("No 'tf/scripts/vscripts' found in the tf2 root".to_owned());
-            }
             ScriptsState::Specified {
                 scripts_url,
                 custom_urls,
-            } => (scripts_url, custom_urls),
+                downloads_url,
+            } => (scripts_url, custom_urls, downloads_url),
         };
 
         let path = path_text.replace('\\', "/");
@@ -253,7 +251,12 @@ impl VScriptDatabase for Database {
             path.push_str(".nut");
         }
 
-        for scripts_url in custom_urls.iter().chain(std::iter::once(scripts_url)) {
+        for scripts_url in custom_urls
+            .iter()
+            .flatten()
+            .chain(scripts_url.iter())
+            .chain(downloads_url.iter())
+        {
             let Ok(url) = scripts_url.join(&path) else {
                 continue;
             };
@@ -270,6 +273,7 @@ impl VScriptDatabase for Database {
         let ScriptsState::Specified {
             scripts_url,
             custom_urls,
+            downloads_url,
         } = &self.scripts_state
         else {
             return Vec::new();
@@ -277,7 +281,12 @@ impl VScriptDatabase for Database {
 
         let mut literals = Vec::new();
 
-        for prefix in custom_urls.iter().chain(std::iter::once(scripts_url)) {
+        for prefix in custom_urls
+            .iter()
+            .flatten()
+            .chain(scripts_url.iter())
+            .chain(downloads_url.iter())
+        {
             for entry in self.get_files().iter() {
                 let url = entry.key();
                 let Some(relative) = url.path().strip_prefix(prefix.path()) else {
@@ -428,12 +437,22 @@ impl Database {
             return;
         };
 
+        let Ok(downloads_url) = root_url.join("tf/download/scripts/vscripts/") else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
         let Ok(custom_url) = root_url.join("tf/custom/") else {
             self.scripts_state = ScriptsState::InvalidRoot;
             return;
         };
 
         let Ok(scripts_dir) = scripts_url.to_file_path() else {
+            self.scripts_state = ScriptsState::InvalidRoot;
+            return;
+        };
+
+        let Ok(downloads_dir) = downloads_url.to_file_path() else {
             self.scripts_state = ScriptsState::InvalidRoot;
             return;
         };
@@ -475,7 +494,8 @@ impl Database {
             }
         }
 
-        if scripts_dir.is_dir() {
+        let scripts_url = scripts_dir.is_dir().then_some(scripts_url);
+        if let Some(scripts_url) = &scripts_url {
             self.load_script_dir(&scripts_dir, &scripts_url);
         }
         for custom_url in &custom_urls {
@@ -485,14 +505,15 @@ impl Database {
             self.load_script_dir(&custom_scripts_dir, custom_url);
         }
 
-        if !scripts_dir.is_dir() && custom_urls.is_empty() {
-            self.scripts_state = ScriptsState::NoScriptDirectory;
-            return;
+        let downloads_url = downloads_dir.is_dir().then_some(downloads_url);
+        if let Some(downloads_url) = &downloads_url {
+            self.load_script_dir(&downloads_dir, downloads_url);
         }
 
         self.scripts_state = ScriptsState::Specified {
             scripts_url,
-            custom_urls,
+            custom_urls: (!custom_urls.is_empty()).then_some(custom_urls),
+            downloads_url,
         };
     }
 
