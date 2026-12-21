@@ -1,8 +1,6 @@
 /**
  * Squirrel Standard Library Signatures
  * Generated from https://developer.valvesoftware.com/wiki/Team_Fortress_2/Scripting/Script_Functions
- * Only for reference, do not modify
- * @native
  */
 
 /**

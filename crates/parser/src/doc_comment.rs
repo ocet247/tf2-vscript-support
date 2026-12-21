@@ -328,7 +328,6 @@ impl<'a> DocComment<'a> {
             }
             "override" => SyntaxKind::OverrideTag,
             "nodiscard" => SyntaxKind::NoDiscardTag,
-            "native" => SyntaxKind::NativeTag,
             "deprecated" => SyntaxKind::DeprecatedTag,
             "hide" => SyntaxKind::HideTag,
             "const" => SyntaxKind::ConstTag,

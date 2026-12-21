@@ -1203,7 +1203,6 @@ ast_enum!(Tag {
     Yield(YieldTag),
     Override(OverrideTag),
     NoDiscard(NoDiscardTag),
-    Native(NativeTag),
     Var(VarTag),
     Hide(HideTag),
     Deprecated(DeprecatedTag),
@@ -1268,10 +1267,6 @@ impl IsTag for OverrideTag {}
 ast_node!(NoDiscardTag, NoDiscardTag);
 impl HasDocDescription for NoDiscardTag {}
 impl IsTag for NoDiscardTag {}
-
-ast_node!(NativeTag, NativeTag);
-impl HasDocDescription for NativeTag {}
-impl IsTag for NativeTag {}
 
 ast_node!(VarTag, VarTag);
 impl HasDocDescription for VarTag {}

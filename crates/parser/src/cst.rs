@@ -271,7 +271,6 @@ pub enum SyntaxKind {
     YieldTag,
     OverrideTag,
     NoDiscardTag,
-    NativeTag,
     VarTag,
     HideTag,
     DeprecatedTag,

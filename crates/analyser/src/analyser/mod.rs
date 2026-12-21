@@ -381,11 +381,9 @@ impl<'db> Analyser<'db> {
         };
 
         let mut env = Env::new();
-        let mut is_native = false;
         if let Some(doc) = node.doc() {
             for tag in doc.tags() {
                 match tag {
-                    Tag::Native(_) => is_native = true,
                     Tag::Var(tag) => {
                         this.var_tag(&mut env, &tag);
                     }
@@ -424,7 +422,12 @@ impl<'db> Analyser<'db> {
             this.check_function_signature(&env, expected, actual, range);
         }
 
-        if !is_native && this.db.config().unused_variables != UnusedVariables::Off {
+        let show_unused = Some(file) != db.builtins_lib()
+            && Some(file) != db.squirrel_lib()
+            && Some(file) != db.vscript_lib()
+            && Some(file) != db.folded_lib();
+
+        if !show_unused && this.db.config().unused_variables != UnusedVariables::Off {
             this.unused_variables_diagnostics();
         }
 
@@ -465,7 +468,7 @@ impl<'db> Analyser<'db> {
         self.range_to_symbol.insert(range, id);
 
         let symbol = self.get(id);
-        if symbol.flags.intersects(SymbolFlags::DEPRECATED) {
+        if symbol.flags.intersects(SymbolFlags::DEPRECATED) && ty != ReferenceType::Declaration {
             self.diagnostics.push(Diagnostic {
                 message: format!("'{}' is deprecated", symbol.name),
                 range,
