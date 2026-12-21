@@ -1,5 +1,6 @@
 use analyser::{
-    Analysable, AnalysisHost, METAMETHODS, SymbolKind, VScriptDatabase, parse, token_name_range,
+    Analysable, AnalysisHost, ArenaId, METAMETHODS, SymbolKind, VScriptDatabase, parse,
+    token_name_range,
 };
 use lsp_types::{PrepareRenameResponse, TextDocumentPositionParams};
 
@@ -31,13 +32,19 @@ pub fn handle_prepare_rename<Db: VScriptDatabase>(
         return Ok(None);
     };
 
+    if db.is_stdlib_file(symbol_id.file()) {
+        return Err(anyhow::format_err!(
+            "Cannot rename standard library symbols"
+        ));
+    }
+
     let symbol = host.get(symbol_id);
     if matches!(symbol.kind, SymbolKind::Property { .. }) {
-        let name = file.text(db)[range.start().into()..range.end().into()].to_string();
+        let name = symbol.name.as_ref();
 
         if name == "constructor" || METAMETHODS.contains(&name) {
             return Err(anyhow::format_err!(
-                "Renaming a metamethod or constructor is not allowed because it might break implicit behavior."
+                "Renaming a metamethod or constructor is not allowed because it might break implicit behaviour"
             ));
         }
     }

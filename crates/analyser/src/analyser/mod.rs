@@ -422,12 +422,7 @@ impl<'db> Analyser<'db> {
             this.check_function_signature(&env, expected, actual, range);
         }
 
-        let show_unused = Some(file) != db.builtins_lib()
-            && Some(file) != db.squirrel_lib()
-            && Some(file) != db.vscript_lib()
-            && Some(file) != db.folded_lib();
-
-        if !show_unused && this.db.config().unused_variables != UnusedVariables::Off {
+        if !db.is_stdlib_file(file) && this.db.config().unused_variables != UnusedVariables::Off {
             this.unused_variables_diagnostics();
         }
 

@@ -125,6 +125,7 @@ pub trait VScriptDatabase: BaseDatabase {
     /// If the script path is absent, has a bad extension, or can't be opened.
     fn get_script(&self, path: &str) -> Result<File, String>;
     fn script_literals(&self) -> Vec<String>;
+    fn is_stdlib_file(&self, file: File) -> bool;
 }
 
 fn path_to_url(base: &Url, path: &Path) -> Option<Url> {
@@ -322,6 +323,13 @@ impl VScriptDatabase for Database {
 
         Some(Type::Primitive(Primitive::Instance(Some(id))))
     }
+
+    fn is_stdlib_file(&self, file: File) -> bool {
+        Some(file) == self.builtins_lib()
+            || Some(file) == self.squirrel_lib()
+            || Some(file) == self.vscript_lib()
+            || Some(file) == self.folded_lib()
+    }
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -357,6 +365,7 @@ pub const BUILTINS: &str = include_str!("../data/builtins.nut");
 pub const SQUIRREL: &str = include_str!("../data/squirrel.nut");
 pub const VSCRIPT: &str = include_str!("../data/vscript.nut");
 pub const FOLDED: &str = include_str!("../data/folded.nut");
+pub const STDLIB_SCHEME: &str = "squirrel-stdlib";
 
 impl Database {
     #[must_use]
@@ -549,7 +558,7 @@ impl Database {
     }
 
     fn init_lib_file(&mut self, name: &str, text: &str) -> Option<File> {
-        let url = Url::parse(&format!("squirrel-stdlib:///{name}")).ok()?;
+        let url = Url::parse(&format!("{STDLIB_SCHEME}:///{name}")).ok()?;
 
         let file = self.open_file(url, text.to_owned());
         file.set_text(self).with_durability(salsa::Durability::HIGH);
