@@ -70,9 +70,6 @@ jobs:
             BIN="$BIN.exe"
           fi
           cp target/${{ matrix.rust-target }}/release/$BIN editors/code/server/
-      - name: Move Standard Library
-        shell: bash
-        run: cp -r ./vscript_lib editors/code/vscript_lib
       - name: Copy LICENSE
         run: cp LICENSE editors/code/LICENSE
       - name: Copy README
