@@ -13,6 +13,7 @@ mod rename;
 mod selection_range;
 mod semantic_tokens;
 mod signature_help;
+mod std_lib_content;
 mod workspace_symbol;
 
 pub use completion::handle_completion;
@@ -30,4 +31,5 @@ pub use rename::handle_rename;
 pub use selection_range::handle_selection_range;
 pub use semantic_tokens::{handle_semantic_tokens_full, handle_semantic_tokens_range};
 pub use signature_help::handle_signature_help;
+pub use std_lib_content::handle_stdlib_content;
 pub use workspace_symbol::handle_workspace_symbol;

@@ -13,10 +13,7 @@ mod session;
 mod vendored;
 use std::panic::RefUnwindSafe;
 
-use analyser::{
-    Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig,
-};
+use analyser::{Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig};
 use anyhow::Result;
 use db::Url;
 use lsp_server::Connection;
@@ -36,7 +33,7 @@ use lsp_types::{
         Completion, DocumentDiagnosticRequest, DocumentHighlightRequest, DocumentLinkRequest,
         DocumentSymbolRequest, GotoDefinition, GotoTypeDefinition, HoverRequest,
         InlayHintRefreshRequest, InlayHintRequest, PrepareRenameRequest, References, Rename,
-        SelectionRangeRequest, SemanticTokensFullRequest, SemanticTokensRangeRequest,
+        Request, SelectionRangeRequest, SemanticTokensFullRequest, SemanticTokensRangeRequest,
         SignatureHelpRequest, WorkspaceDiagnosticRefresh, WorkspaceDiagnosticRequest,
         WorkspaceSymbolRequest,
     },
@@ -57,11 +54,8 @@ fn main() -> Result<()> {
 
     let (id, init_result) = connection.initialize_start()?;
     let params: InitializeParams = serde_json::from_value(init_result)?;
-    let a = &params.capabilities.general;
-    eprintln!("{a:?}");
 
-    let init_config = extract_init_config(&params);
-    let mut db = Database::new(init_config);
+    let mut db = Database::new();
 
     let config = extract_config(params.initialization_options.as_ref());
     db.update_config(config);
@@ -156,6 +150,20 @@ fn main() -> Result<()> {
     Ok(())
 }
 
+pub enum StdlibContentRequest {}
+
+#[derive(serde::Deserialize, serde::Serialize)]
+pub struct StdlibContentParams {
+    pub url: Url,
+}
+
+impl Request for StdlibContentRequest {
+    type Params = StdlibContentParams;
+    type Result = Option<String>;
+
+    const METHOD: &'static str = "squirrel/stdlibContent";
+}
+
 const RETRY: bool = true;
 const NO_RETRY: bool = false;
 
@@ -185,6 +193,7 @@ fn on_requests<Db: VScriptDatabase + Clone + RefUnwindSafe>(
         .on::<InlayHintRequest, NO_RETRY>(handlers::handle_inlay_hint)
         .on::<SelectionRangeRequest, NO_RETRY>(handlers::handle_selection_range)
         .on::<DocumentHighlightRequest, NO_RETRY>(handlers::handle_document_highlight)
+        .on::<StdlibContentRequest, RETRY>(handlers::handle_stdlib_content)
 }
 
 fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
@@ -281,17 +290,6 @@ fn on_notifications<Db: VScriptDatabase + Clone + RefUnwindSafe>(
         .on_mut::<DidSaveTextDocument>(|_s, _p| Ok(()))
         .on::<SetTrace, NO_RETRY>(|_s, _p| Ok(()))
         .on::<LogTrace, NO_RETRY>(|_s, _p| Ok(()))
-}
-
-fn extract_init_config(params: &InitializeParams) -> VScriptDbInitConfig {
-    let options = params.initialization_options.as_ref();
-
-    VScriptDbInitConfig {
-        std_lib_url: options
-            .and_then(|o| o.get("stdLibUrl"))
-            .and_then(|v| v.as_str())
-            .and_then(|s| Url::parse(s).ok()),
-    }
 }
 
 fn extract_config(options: Option<&Value>) -> VScriptDbConfig {

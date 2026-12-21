@@ -40,8 +40,8 @@ pub use arena::{
     ArenaId, ArrayId, ClassId, EnumId, FunctionId, GeneratorId, ScopeId, SymbolId, TableId,
 };
 pub use db::{
-    Database, UnreachableCode, UnusedVariables, VScriptDatabase, VScriptDbConfig,
-    VScriptDbInitConfig, analysis, class_suggestions, parse, table_suggestions,
+    BUILTINS, Database, FOLDED, SQUIRREL, UnreachableCode, UnusedVariables, VSCRIPT,
+    VScriptDatabase, VScriptDbConfig, analysis, class_suggestions, parse, table_suggestions,
 };
 pub use function::{FunctionBack, FunctionData, FunctionFlags, ParamsState};
 pub use imports::dependents;

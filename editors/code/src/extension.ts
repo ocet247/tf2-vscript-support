@@ -92,11 +92,11 @@ export function activate(context: vscode.ExtensionContext) {
     const returnValueHints = config.get<boolean>('inlayHints.returnValueHints') ?? true;
     const workspaceDiagnostics = config.get<boolean>('workspaceDiagnostics') ?? false;
 
-    const stdLibPath = inDebug() ?
-        path.join(context.extensionPath, "..", "..", "vscript_lib") :
-        path.join(context.extensionPath, "vscript_lib");
+    // const stdLibPath = inDebug() ?
+    //     path.join(context.extensionPath, "..", "..", "vscript_lib") :
+    //     path.join(context.extensionPath, "vscript_lib");
 
-    const stdLibUrl = toDirectoryUrl(stdLibPath);
+    // const stdLibUrl = toDirectoryUrl(stdLibPath);
 
     const serverOptions: ServerOptions = { run, debug: run };
 
@@ -106,7 +106,7 @@ export function activate(context: vscode.ExtensionContext) {
             fileEvents: workspace.createFileSystemWatcher('**/*.nut')
         },
         initializationOptions: {
-            stdLibUrl,
+            // stdLibUrl,
             tf2RootUrl,
             unusedVariables,
             unreachableCode,
@@ -127,7 +127,7 @@ export function activate(context: vscode.ExtensionContext) {
         clientOptions
     );
 
-    client.start();
+    const clientReady = client.start();
 
     context.subscriptions.push(
         vscode.commands.registerCommand('tf2vscript.selectTF2Root', selectTF2Root)
@@ -149,6 +149,35 @@ export function activate(context: vscode.ExtensionContext) {
                 );
             }
         })
+    );
+
+    // context.subscriptions.push(
+    //     vscode.workspace.registerFileSystemProvider(
+    //         'squirrel-stdlib',
+    //         new StdlibFileSystemProvider(),
+    //         {
+    //             isReadonly: true,
+    //             isCaseSensitive: true,
+    //         }
+    //     )
+    // );
+
+    context.subscriptions.push(
+        vscode.workspace.registerTextDocumentContentProvider(
+            'squirrel-stdlib',
+            {
+                async provideTextDocumentContent(uri) {
+                    await clientReady;
+
+                    const content = await client.sendRequest<string | null>(
+                        'squirrel/stdlibContent',
+                        { url: uri.toString() }
+                    );
+
+                    return content ?? '';
+                }
+            }
+        )
     );
 
     if (inDebug()) {

@@ -41,6 +41,8 @@ macro_rules! impl_handlers {
                 R: $method_trait,
             {
                 let callback: Callback<Db> = Arc::new(move |db, params| {
+                    log::debug!("Request {} params: {}", R::METHOD, params);
+
                     let parsed: R::Params = serde_json::from_value(params)?;
                     let result = handler(db, parsed)?;
                     Ok($serialize(result))

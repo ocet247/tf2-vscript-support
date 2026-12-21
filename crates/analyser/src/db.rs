@@ -324,11 +324,6 @@ impl VScriptDatabase for Database {
     }
 }
 
-#[derive(Debug, Default, Clone)]
-pub struct VScriptDbInitConfig {
-    pub std_lib_url: Option<Url>,
-}
-
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum UnusedVariables {
     Warn,
@@ -358,45 +353,34 @@ pub struct VScriptDbConfig {
     pub workspace_diagnostics: bool,
 }
 
+pub const BUILTINS: &str = include_str!("../../../vscript_lib/builtins.nut");
+pub const SQUIRREL: &str = include_str!("../../../vscript_lib/squirrel.nut");
+pub const VSCRIPT: &str = include_str!("../../../vscript_lib/vscript.nut");
+pub const FOLDED: &str = include_str!("../../../vscript_lib/folded.nut");
+
 impl Database {
     #[must_use]
-    pub fn new(config: VScriptDbInitConfig) -> Self {
+    pub fn new() -> Self {
         let mut this = Self::default();
         this.workspace = Some(Workspace::new(&this, Vec::new()));
 
         let mut native_functions = FxHashMap::default();
-        let Some(lib_path) = config.std_lib_url else {
-            log::error!("Missing stdLibPath initialization option");
-            return this;
-        };
 
-        match this.init_builtins(&lib_path, "builtins.nut") {
-            Some(builtins) => this.fill_builtins_native_functions(builtins, &mut native_functions),
-            None => log::error!("Missing 'builtins.nut' in the standard library directory"),
+        this.builtints_lib = this.init_builtins("builtins.nut", BUILTINS, &mut native_functions);
+
+        this.squirrel_lib = this.init_lib_file("squirrel.nut", SQUIRREL);
+        if let Some(lib) = this.squirrel_lib {
+            this.fill_squirrel_native_functions(lib, &mut native_functions);
         }
 
-        match this.init_lib_file(&lib_path, "squirrel.nut") {
-            Some(lib) => {
-                this.squirrel_lib = Some(lib);
-                this.fill_squirrel_native_functions(lib, &mut native_functions);
-            }
-            None => log::error!("Missing 'squirrel.nut' in the standard library directory"),
-        }
-
-        match this.init_lib_file(&lib_path, "vscript.nut") {
-            Some(lib) => {
-                this.vscript_lib = Some(lib);
-                this.fill_vscript_native_functions(lib, &mut native_functions);
-            }
-            None => log::error!("Missing 'vscript.nut' in the standard library directory"),
+        this.vscript_lib = this.init_lib_file("vscript.nut", VSCRIPT);
+        if let Some(lib) = this.vscript_lib {
+            this.fill_vscript_native_functions(lib, &mut native_functions);
         }
 
         this.native_functions = Arc::new(native_functions);
 
-        match this.init_lib_file(&lib_path, "folded.nut") {
-            Some(file) => this.folded_lib = Some(file),
-            None => log::error!("Missing 'folded.nut' in the standard library directory"),
-        }
+        this.folded_lib = this.init_lib_file("folded.nut", FOLDED);
 
         this
     }
@@ -517,18 +501,15 @@ impl Database {
         };
     }
 
-    fn init_builtins(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
-        let relative_path = PathBuf::from(relative_path_str);
-        let url = path_to_url(lib_url, &relative_path)?;
-        let path = url.to_file_path().ok()?;
-        let text = std::fs::read_to_string(path).ok()?;
-        let builtins = self.open_file(url, text);
+    fn init_builtins(
+        &mut self,
+        name: &str,
+        text: &str,
+        native_functions: &mut FxHashMap<FunctionId, NativeFunction>,
+    ) -> Option<File> {
+        let builtins = self.init_lib_file(name, text)?;
 
-        builtins
-            .set_text(self)
-            .with_durability(salsa::Durability::HIGH);
-
-        self.builtints_lib = Some(builtins);
+        self.fill_lib_native_functions(builtins, native_functions);
 
         self.builtins = Some(Arc::new(Builtins {
             integer: self.init_builtin(builtins, "integer"),
@@ -567,17 +548,16 @@ impl Database {
         }
     }
 
-    fn init_lib_file(&mut self, lib_url: &Url, relative_path_str: &str) -> Option<File> {
-        let relative_path = PathBuf::from(relative_path_str);
-        let url = path_to_url(lib_url, &relative_path)?;
-        let path = url.to_file_path().ok()?;
-        let text = std::fs::read_to_string(path).ok()?;
-        let lib = self.open_file(url, text);
-        lib.set_text(self).with_durability(salsa::Durability::HIGH);
-        Some(lib)
+    fn init_lib_file(&mut self, name: &str, text: &str) -> Option<File> {
+        let url = Url::parse(&format!("squirrel-stdlib:///{name}")).ok()?;
+
+        let file = self.open_file(url, text.to_owned());
+        file.set_text(self).with_durability(salsa::Durability::HIGH);
+
+        Some(file)
     }
 
-    fn fill_builtins_native_functions(
+    fn fill_lib_native_functions(
         &self,
         builtins: File,
         map: &mut FxHashMap<FunctionId, NativeFunction>,
