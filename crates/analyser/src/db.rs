@@ -353,10 +353,10 @@ pub struct VScriptDbConfig {
     pub workspace_diagnostics: bool,
 }
 
-pub const BUILTINS: &str = include_str!("../../../vscript_lib/builtins.nut");
-pub const SQUIRREL: &str = include_str!("../../../vscript_lib/squirrel.nut");
-pub const VSCRIPT: &str = include_str!("../../../vscript_lib/vscript.nut");
-pub const FOLDED: &str = include_str!("../../../vscript_lib/folded.nut");
+pub const BUILTINS: &str = include_str!("../data/builtins.nut");
+pub const SQUIRREL: &str = include_str!("../data/squirrel.nut");
+pub const VSCRIPT: &str = include_str!("../data/vscript.nut");
+pub const FOLDED: &str = include_str!("../data/folded.nut");
 
 impl Database {
     #[must_use]
