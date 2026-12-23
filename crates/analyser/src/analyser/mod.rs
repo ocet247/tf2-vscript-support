@@ -539,7 +539,13 @@ impl<'db> Analyser<'db> {
         self.symbol(env, symbol)
     }
 
-    fn assign_symbol(&mut self, env: &mut Env, symbol_id: SymbolId, new: &TypeWithRange) {
+    fn assign_symbol(
+        &mut self,
+        env: &mut Env,
+        symbol_id: SymbolId,
+        name_range: TextRange,
+        new: &TypeWithRange,
+    ) {
         let symbol = self.get(symbol_id);
         let is_explicit = symbol.flags.intersects(SymbolFlags::TYPE_EXPLICIT);
 
@@ -558,6 +564,7 @@ impl<'db> Analyser<'db> {
         }
 
         env.narrowed.insert(symbol_id, new.0.clone());
+        self.range_to_type.insert(name_range, new.0.clone());
     }
 
     fn class(&mut self, env: &mut Env, class: &impl IsClass) -> ClassId {
@@ -5915,7 +5922,7 @@ impl<'db> Analyser<'db> {
                     }
                 }
 
-                self.assign_symbol(env, symbol_id, &right);
+                self.assign_symbol(env, symbol_id, name_range, &right);
             }
             AssignmentLeftHandSide::NonStringName {
                 parent,
@@ -6246,7 +6253,7 @@ impl<'db> Analyser<'db> {
                     }
                 }
 
-                self.assign_symbol(env, symbol_id, &ty);
+                self.assign_symbol(env, symbol_id, name_range, &ty);
 
                 ty.0
             }
